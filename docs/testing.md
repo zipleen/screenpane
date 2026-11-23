@@ -22,10 +22,10 @@ headers (7.1 in trixie - unverified exact version), ALSA, Vulkan and OpenXR head
 architectures (`debian:trixie` is multi-arch). Not tested yet (no Docker on the Mac VM).
 
 1. Put your public key(s) in `SSH_AUTHORIZED_KEYS` in `docker-compose.yml`.
-2. Start it:
+2. Start it from the repo folder (with `git submodule update --init` done), with your host user id:
 
 ```sh
-docker compose up -d --build
+DEV_UID=$(id -u) docker compose up -d --build
 ```
 
 3. Log in (key only; no passwords, no root login):
@@ -34,10 +34,13 @@ docker compose up -d --build
 ssh -p 2222 dev@<host>
 ```
 
-- The workspace is in the `work` volume (`~/work`); clone the repo there with its submodule
-  (`git clone --recurse-submodules`). Build output is in `~/target` (`CARGO_TARGET_DIR`).
+- Host folders, no Docker volumes: the repo folder (`SCREENPANE_SRC`, default the compose folder) is
+  `~/work/screenpane` in the container, so edits on either side are the same files. Build output, cargo caches and
+  the ssh host key are in `SCREENPANE_DATA` (default `./.docker-data`, ignored by git). Build output is `~/target`
+  (`CARGO_TARGET_DIR`), not inside the repo.
+- `DEV_UID` must be your host user id, or files the container writes in the repo belong to another user.
 - `dev` has passwordless sudo **inside the container only**, to add packages while we work.
-- The SSH host key is kept in the `ssh-host-keys` volume, so its fingerprint stays the same; the container log
+- The SSH host key is kept in `.docker-data/ssh-host-keys`, so its fingerprint stays the same; the container log
   prints it on start (`docker compose logs build`).
 - arm64 (Raspberry Pi) has the Frame's CPU architecture: release binaries may run on the Frame if its glibc is
   the same or newer (unverified). x86-64 builds are for compile checks and tests only.
