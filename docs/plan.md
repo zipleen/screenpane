@@ -13,7 +13,7 @@ It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's lib
   Result: 4K canvas (4 tiles of 3840x544), 36-45 pictures/s per tile, decode 2.8 ms per tile (decoder spike doc).
   Follow-up: the session dropped after 40 s (cause unknown); no reconnect yet.
 
-## M1 — first XR picture (about 1 week)
+## M1 — first XR picture (in progress: pipeline runs, see docs/m1-xr-picture.md)
 - `screenpane-xr`: OpenXR session on SteamVR, one quad layer 2 m in front, recentre.
 - `screenpane-render`: upload 3 planes per tile into Vulkan images, YCbCr->RGB shader, one 4:4:4 texture.
 - `screenpane-decode`: 4 tile decoders pinned to cpu2-7; option to dump each tile's Annex B stream (for `hevcbench`).

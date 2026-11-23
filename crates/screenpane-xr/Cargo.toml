@@ -1,0 +1,17 @@
+[package]
+name = "screenpane-xr"
+version = "0.1.0"
+description = "OpenXR session on SteamVR with Vulkan, and one quad layer that shows the Mac screen"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+ash = "0.38"
+# "static": build the OpenXR loader into the binary (the Frame has only SteamVR's private copy of the .so).
+openxr = { version = "0.22", features = ["static"] }
+screenpane-render = { path = "../screenpane-render" }
+tracing = "0.1.44"

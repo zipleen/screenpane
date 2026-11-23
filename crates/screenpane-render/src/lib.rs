@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! screenpane-render: turns decoded tiles (Y, Cb, Cr planes, 4:4:4, one byte per sample) into one RGBA image and
+//! copies it into a swapchain image.
+//!
+//! Flow per update: the CPU copies changed tiles into a mapped staging buffer; a command buffer copies them into
+//! three R8 plane images, a compute shader converts the canvas to RGBA8 (BT.709, full range), and the result is
+//! copied into the target image, which ends in `COLOR_ATTACHMENT_OPTIMAL` (what OpenXR expects on release).
+//! One update at a time: `begin_update` waits for the previous one (simple; M1).
+
+use std::io::Cursor;
+
+use anyhow::{Context, Result, bail};
+use ash::vk;
+
+static SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv444_to_rgb.comp.spv"));
+
+/// The Vulkan objects the renderer needs. Made by the XR side (OpenXR chooses the instance and device).
+#[derive(Clone)]
+pub struct VkContext {
+    pub instance: ash::Instance,
+    pub physical_device: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub queue_family_index: u32,
+}
+
+impl VkContext {
+    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+        let props = unsafe { self.instance.get_physical_device_memory_properties(self.physical_device) };
+        (0..props.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags))
+            .with_context(|| format!("no Vulkan memory type with {flags:?}"))
+    }
+}
+
+/// Geometry of the tiled canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasLayout {
+    /// Width of the canvas and of every tile, in pixels.
+    pub width: u32,
+    /// Coded height of one tile (Apple: 544 at 4K, with padded rows).
+    pub tile_height: u32,
+    pub tiles: u32,
+    /// Visible canvas height (Apple: 2160 at 4K). At most `tiles * tile_height`.
+    pub height: u32,
+}
+
+impl CanvasLayout {
+    fn plane_height(&self) -> u32 {
+        self.tiles * self.tile_height
+    }
+    fn plane_bytes(&self) -> usize {
+        self.width as usize * self.plane_height() as usize
+    }
+}
+
+/// One plane of a decoded tile: `height` rows of `width` bytes, `stride` bytes apart.
+pub struct PlaneData<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct Image {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+
+pub struct Converter {
+    vk: VkContext,
+    layout: CanvasLayout,
+    planes: [Image; 3],
+    rgba: Image,
+    staging: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
+    staging_ptr: *mut u8,
+    sampler: vk::Sampler,
+    set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    cmd_pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// Tiles copied into staging since the last submit.
+    dirty: Vec<bool>,
+    /// Images were never written: their layout is UNDEFINED.
+    fresh: bool,
+}
+
+// The raw staging pointer is only used from the thread that owns the Converter.
+unsafe impl Send for Converter {}
+
+impl Converter {
+    pub fn new(vk: &VkContext, layout: CanvasLayout) -> Result<Self> {
+        if layout.height > layout.plane_height() || layout.width == 0 || layout.tiles == 0 {
+            bail!("bad canvas layout {layout:?}");
+        }
+        let d = &vk.device;
+        unsafe {
+            let plane = |format| make_image(vk, layout.width, layout.plane_height(), format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+            let planes = [plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?];
+            let rgba = make_image(vk, layout.width, layout.height, vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
+
+            let size = (3 * layout.plane_bytes()) as u64;
+            let staging = d.create_buffer(&vk::BufferCreateInfo::default().size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
+            let req = d.get_buffer_memory_requirements(staging);
+            let staging_memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+                .memory_type_index(vk.memory_type(req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?), None)?;
+            d.bind_buffer_memory(staging, staging_memory, 0)?;
+            let staging_ptr = d.map_memory(staging_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            // Black: Y = 0, Cb = Cr = 128 (the canvas shows black until each tile's first picture).
+            let pb = layout.plane_bytes();
+            std::ptr::write_bytes(staging_ptr, 0, pb);
+            std::ptr::write_bytes(staging_ptr.add(pb), 128, 2 * pb);
+
+            let sampler = d.create_sampler(&vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE), None)?;
+            let binding = |b, ty| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty)
+                .descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE);
+            let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(2, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(3, vk::DescriptorType::STORAGE_IMAGE),
+            ]), None)?;
+            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
+            ]), None)?;
+            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool)
+                .set_layouts(&[set_layout]))?[0];
+            let sampled: Vec<[vk::DescriptorImageInfo; 1]> = planes.iter().map(|p| [vk::DescriptorImageInfo {
+                sampler, image_view: p.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }]).collect();
+            let storage = [vk::DescriptorImageInfo {
+                sampler: vk::Sampler::null(), image_view: rgba.view, image_layout: vk::ImageLayout::GENERAL }];
+            let mut writes: Vec<vk::WriteDescriptorSet> = sampled.iter().enumerate().map(|(i, info)|
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(info)).collect();
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&storage));
+            d.update_descriptor_sets(&writes, &[]);
+
+            let pipeline_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&[set_layout])
+                .push_constant_ranges(&[vk::PushConstantRange {
+                    stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }]), None)?;
+            let code = ash::util::read_spv(&mut Cursor::new(SHADER))?;
+            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+            let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default()
+                .stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module).name(c"main"))
+                .layout(pipeline_layout)], None)
+                .map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(module, None);
+
+            let cmd_pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default()
+                .queue_family_index(vk.queue_family_index)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?;
+            let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool)
+                .command_buffer_count(1))?[0];
+            let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+
+            Ok(Self {
+                vk: vk.clone(), layout, planes, rgba, staging, staging_memory, staging_ptr, sampler, set_layout, pool,
+                set, pipeline_layout, pipeline, cmd_pool, cmd, fence, dirty: vec![true; layout.tiles as usize],
+                fresh: true,
+            })
+        }
+    }
+
+    pub fn layout(&self) -> CanvasLayout {
+        self.layout
+    }
+
+    /// Waits until the previous update finished on the GPU, so the staging buffer can be written again.
+    pub fn wait_idle(&self) -> Result<()> {
+        unsafe { self.vk.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
+        Ok(())
+    }
+
+    /// Copies one tile's three planes into the staging buffer. Call `wait_idle` first.
+    pub fn put_tile(&mut self, tile: u32, planes: [PlaneData<'_>; 3]) -> Result<()> {
+        let l = self.layout;
+        if tile >= l.tiles {
+            bail!("tile {tile} out of range ({} tiles)", l.tiles);
+        }
+        for (p, plane) in planes.iter().enumerate() {
+            if plane.width != l.width || plane.height != l.tile_height {
+                bail!("tile {tile} plane {p} is {}x{}, expected {}x{}", plane.width, plane.height, l.width, l.tile_height);
+            }
+            let w = l.width as usize;
+            let base = p * l.plane_bytes() + tile as usize * l.tile_height as usize * w;
+            for row in 0..plane.height as usize {
+                let src = &plane.data[row * plane.stride..row * plane.stride + w];
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.staging_ptr.add(base + row * w), w) };
+            }
+        }
+        self.dirty[tile as usize] = true;
+        Ok(())
+    }
+
+    /// Records and submits: upload dirty tiles, convert, copy into `target` (an image of at least the canvas size,
+    /// usage TRANSFER_DST). `target` ends in COLOR_ATTACHMENT_OPTIMAL. `bgr`: the target is B8G8R8A8.
+    pub fn submit(&mut self, target: vk::Image, bgr: bool) -> Result<()> {
+        let d = &self.vk.device;
+        let l = self.layout;
+        let color = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0,
+            layer_count: 1 };
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let barrier = |image, old, new, src: vk::AccessFlags, dst: vk::AccessFlags| vk::ImageMemoryBarrier::default()
+            .image(image).old_layout(old).new_layout(new).src_access_mask(src).dst_access_mask(dst)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(color);
+        unsafe {
+            d.reset_fences(&[self.fence])?;
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+
+            // 1. Staging -> plane images, for the dirty tiles only.
+            let plane_old = if self.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
+            let to_dst: Vec<_> = self.planes.iter().map(|p| barrier(p.image, plane_old,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::SHADER_READ, vk::AccessFlags::TRANSFER_WRITE)).collect();
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(), &[], &[], &to_dst);
+            for (p, plane) in self.planes.iter().enumerate() {
+                let regions: Vec<vk::BufferImageCopy> = (0..l.tiles).filter(|&t| self.dirty[t as usize] || self.fresh)
+                    .map(|t| vk::BufferImageCopy {
+                        buffer_offset: (p * l.plane_bytes() + (t * l.tile_height * l.width) as usize) as u64,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: layers,
+                        image_offset: vk::Offset3D { x: 0, y: (t * l.tile_height) as i32, z: 0 },
+                        image_extent: vk::Extent3D { width: l.width, height: l.tile_height, depth: 1 },
+                    }).collect();
+                if !regions.is_empty() {
+                    d.cmd_copy_buffer_to_image(self.cmd, self.staging, plane.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
+                }
+            }
+            let to_read: Vec<_> = self.planes.iter().map(|p| barrier(p.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ)).collect();
+            let rgba_old = if self.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
+            let mut pre_compute = to_read;
+            pre_compute.push(barrier(self.rgba.image, rgba_old, vk::ImageLayout::GENERAL,
+                vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::SHADER_WRITE));
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(), &[], &[], &pre_compute);
+
+            // 2. Convert.
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[self.set], &[]);
+            let params: [u32; 4] = [l.width, l.height, bgr as u32, 0];
+            let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            d.cmd_push_constants(self.cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            d.cmd_dispatch(self.cmd, l.width.div_ceil(16), l.height.div_ceil(16), 1);
+
+            // 3. RGBA -> target.
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(), &[], &[], &[
+                    barrier(self.rgba.image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ),
+                    barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+                ]);
+            d.cmd_copy_image(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[vk::ImageCopy {
+                    src_subresource: layers, src_offset: vk::Offset3D::default(),
+                    dst_subresource: layers, dst_offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D { width: l.width, height: l.height, depth: 1 },
+                }]);
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[
+                    barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_READ),
+                ]);
+            d.end_command_buffer(self.cmd)?;
+            d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence)?;
+        }
+        self.dirty.iter_mut().for_each(|t| *t = false);
+        self.fresh = false;
+        Ok(())
+    }
+}
+
+impl Converter {
+    /// Debug: copies the last converted RGBA image back to the CPU (`width * height * 4` bytes, row by row).
+    /// Waits for the GPU. Call after at least one `submit`.
+    pub fn read_rgba(&self) -> Result<Vec<u8>> {
+        if self.fresh {
+            bail!("nothing converted yet");
+        }
+        let d = &self.vk.device;
+        let l = self.layout;
+        let size = l.width as u64 * l.height as u64 * 4;
+        unsafe {
+            self.wait_idle()?;
+            let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
+            let req = d.get_buffer_memory_requirements(buf);
+            let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+                .memory_type_index(self.vk.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT)?), None)?;
+            d.bind_buffer_memory(buf, mem, 0)?;
+            d.reset_fences(&[self.fence])?;
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            // After `submit` the RGBA image is in TRANSFER_SRC_OPTIMAL.
+            d.cmd_copy_image_to_buffer(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: l.width, height: l.height, depth: 1 },
+                }]);
+            d.end_command_buffer(self.cmd)?;
+            d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence)?;
+            self.wait_idle()?;
+            let ptr = d.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *const u8;
+            let out = std::slice::from_raw_parts(ptr, size as usize).to_vec();
+            d.unmap_memory(mem);
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+            Ok(out)
+        }
+    }
+}
+
+impl Drop for Converter {
+    fn drop(&mut self) {
+        let d = &self.vk.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            d.destroy_fence(self.fence, None);
+            d.destroy_command_pool(self.cmd_pool, None);
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.pipeline_layout, None);
+            d.destroy_descriptor_pool(self.pool, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+            d.destroy_sampler(self.sampler, None);
+            d.unmap_memory(self.staging_memory);
+            d.destroy_buffer(self.staging, None);
+            d.free_memory(self.staging_memory, None);
+            for img in self.planes.iter().chain(std::iter::once(&self.rgba)) {
+                d.destroy_image_view(img.view, None);
+                d.destroy_image(img.image, None);
+                d.free_memory(img.memory, None);
+            }
+        }
+    }
+}
+
+unsafe fn make_image(vk: &VkContext, width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags)
+    -> Result<Image> {
+    let d = &vk.device;
+    unsafe {
+        let image = d.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 }).mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED), None)?;
+        let req = d.get_image_memory_requirements(image);
+        let memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+            .memory_type_index(vk.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?), None)?;
+        d.bind_image_memory(image, memory, 0)?;
+        let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
+            .view_type(vk::ImageViewType::TYPE_2D).format(format)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }), None)?;
+        Ok(Image { image, memory, view })
+    }
+}

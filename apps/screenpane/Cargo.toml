@@ -9,9 +9,13 @@ repository.workspace = true
 
 [dependencies]
 pippin-core = { path = "../../crates/pippin-core" }
+screenpane-decode = { path = "../../crates/screenpane-decode" }
+screenpane-render = { path = "../../crates/screenpane-render" }
+screenpane-xr = { path = "../../crates/screenpane-xr" }
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 crossbeam-channel = "0.5.17"
+libc = "0.2.190"
 parking_lot = "0.12.5"
 rpassword = "7.5.4"
 tracing = "0.1.44"

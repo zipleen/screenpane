@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2-dev \
         libvulkan-dev vulkan-tools glslang-tools glslc \
         libopenxr-dev libopenxr-loader1 \
+        libx11-dev libxrandr-dev libxxf86vm-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Build user with passwordless sudo inside the container only (to add packages while we work).
