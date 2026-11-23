@@ -1,0 +1,33 @@
+# ScreenPane build environment (docker/Dockerfile). Works on arm64 (Raspberry Pi) and x86-64.
+#   docker compose up -d --build
+#   ssh -p 2222 dev@<host>
+# The workspace lives in the `work` volume (~/work in the container); clone the repo there.
+services:
+  build:
+    build:
+      context: ./docker
+      args:
+        RUST_VERSION: "1.100.0"
+    image: screenpane-build
+    container_name: screenpane-build
+    hostname: screenpane-build
+    restart: unless-stopped
+    ports:
+      - "2222:22"
+    environment:
+      # Public key(s) allowed to log in as `dev`, one per line. Public keys only, never a private key.
+      SSH_AUTHORIZED_KEYS: |
+        ssh-ed25519 AAAA...replace-with-your-public-key... you@example
+    volumes:
+      - work:/home/dev/work
+      - target:/home/dev/target
+      - cargo-registry:/home/dev/.cargo/registry
+      - cargo-git:/home/dev/.cargo/git
+      - ssh-host-keys:/etc/ssh/keys
+
+volumes:
+  work:
+  target:
+  cargo-registry:
+  cargo-git:
+  ssh-host-keys:

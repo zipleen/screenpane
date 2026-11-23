@@ -16,6 +16,33 @@
 export CARGO_TARGET_DIR="$HOME/Library/Caches/screenpane-target"
 ```
 
+## Build container (Raspberry Pi arm64 or x86-64)
+`docker-compose.yml` + `docker/Dockerfile`: Debian trixie, Rust 1.100.0 (rustup), clang/libclang, FFmpeg dev
+headers (7.1 in trixie - unverified exact version), ALSA, Vulkan and OpenXR headers, glslc. Same file on both
+architectures (`debian:trixie` is multi-arch). Not tested yet (no Docker on the Mac VM).
+
+1. Put your public key(s) in `SSH_AUTHORIZED_KEYS` in `docker-compose.yml`.
+2. Start it:
+
+```sh
+docker compose up -d --build
+```
+
+3. Log in (key only; no passwords, no root login):
+
+```sh
+ssh -p 2222 dev@<host>
+```
+
+- The workspace is in the `work` volume (`~/work`); clone the repo there with its submodule
+  (`git clone --recurse-submodules`). Build output is in `~/target` (`CARGO_TARGET_DIR`).
+- `dev` has passwordless sudo **inside the container only**, to add packages while we work.
+- The SSH host key is kept in the `ssh-host-keys` volume, so its fingerprint stays the same; the container log
+  prints it on start (`docker compose logs build`).
+- arm64 (Raspberry Pi) has the Frame's CPU architecture: release binaries may run on the Frame if its glibc is
+  the same or newer (unverified). x86-64 builds are for compile checks and tests only.
+- What it cannot do: SteamVR, the XR display and the Frame's Wi-Fi path. Real runs stay on the Frame.
+
 ## Build and run on the Frame
 `tools/frame.sh` copies the workspace with tar over ssh (not rsync: macOS openrsync misreads remote paths), then builds.
 
