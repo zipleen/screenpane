@@ -28,10 +28,11 @@ It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's lib
 - Loss: test `--after-loss conceal`, Wi-Fi 6E/7 close to the router.
 - Packaging: shows in the Frame's library and starts in XR (non-Steam shortcut first; Flatpak if it can reach SteamVR).
 
-## Candidates to check later
-- stereokit-rust (Rust bindings for StereoKit, an OpenXR toolkit with UI: windows, buttons, menus) could give menu
-  handling and controller/hand interaction for M2/M3 without our own UI code. Not checked yet: license, aarch64 Linux
-  support, and whether it can show our own Vulkan texture at 4K (user idea, 2026-11-23).
+## XR stack and fallback
+- Default: all Rust, `openxr` + `ash` (+ maybe `egui` for menus), as in ADR 0002.
+- Fallback: if M1 gets stuck on low-level OpenXR or Vulkan work, use StereoKit, through stereokit-rust or a small
+  C++ front end. It could also give menus and controller/hand interaction for M2/M3. Not checked yet: license,
+  aarch64 Linux support, and whether it can show our own Vulkan texture at 4K (user idea, 2026-11-23).
 
 ## Open questions
 - Can a Flatpak app reach the SteamVR OpenXR runtime on the Frame? (unverified)

@@ -56,6 +56,12 @@ Rules:
   If they turn out useful to pippin too, offer them upstream later.
 - Swift: no Swift code is planned. The `#if canImport` rule in AGENTS.md applies only if Swift comes back.
 
+XR and UI stack (user, 2026-11-23):
+- All Rust: `openxr` + `ash` for the XR session, swapchains and rendering; `egui` for menus is an option (unverified
+  that it fits an OpenXR quad layer well).
+- Fallback: if M1 (first XR picture) gets stuck on low-level OpenXR or Vulkan work, use StereoKit, through its
+  Rust bindings (stereokit-rust) or with a small C++ front end over our Rust core.
+
 ## Consequences
 - Builds need: Rust >= 1.95, clang/libclang (bindgen), FFmpeg headers, ALSA, libfdk-aac (optional), Vulkan and
   OpenXR headers. All present on the Frame except the Vulkan/OpenXR dev headers (unverified).
