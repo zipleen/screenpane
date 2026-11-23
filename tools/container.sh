@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copy this working tree into the build container and run cargo there (pippin's core is Linux-only).
+# The tree goes to ~/src in the container, not to the mounted repo (~/work/screenpane), so the host checkout
+# is never overwritten.
+#   tools/container.sh build | check | test | clippy | cargo <args...>
+# CONTAINER (default dev@192.168.2.55) and CONTAINER_PORT (default 2222) select the container.
+set -eu
+CONTAINER=${CONTAINER:-dev@192.168.2.55}
+PORT=${CONTAINER_PORT:-2222}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cmd=${1:-build}; [ $# -gt 0 ] && shift
+case $cmd in
+  build) args="build --release -j 3" ;;
+  check) args="check --all-targets -j 3" ;;
+  test) args="test -j 3" ;;
+  clippy) args="clippy --all-targets -j 3" ;;
+  cargo) args="$*" ;;
+  *) echo "unknown command $cmd" >&2; exit 2 ;;
+esac
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude target --exclude tests --exclude .docker-data \
+  --exclude .DS_Store .) | ssh -p "$PORT" "$CONTAINER" 'mkdir -p ~/src && cd ~/src && tar xf -'
+ssh -p "$PORT" "$CONTAINER" ". ~/.profile; cd ~/src && cargo $args"

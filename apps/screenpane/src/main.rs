@@ -19,7 +19,7 @@ use pippin_core::rtp::assembler::HoldMode;
 use pippin_core::rtp::rtcp::Recovery;
 use pippin_core::session::{self, AfterLoss, Event, EventSink, Fps, OperatingPoint, Session};
 use pippin_core::video::decoder::DecoderKind;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Parser)]
 #[command(version, about = "ScreenPane M0: connect to a Mac in High Performance mode and log decode stats")]
@@ -119,12 +119,12 @@ fn main() -> Result<()> {
         audio: None,
     };
     let (w, h) = cli.pixels;
-    let display = DisplayRequest::for_pixels(w, h, cli.scale);
-    info!("asking for a virtual display of {}x{} points at {}x ({}x{} pixels)", display.width, display.height,
-        display.scale, w, h);
+    let request = DisplayRequest::for_pixels(w, h, cli.scale);
+    info!("asking for a virtual display of {}x{} points at {}x ({}x{} pixels)", request.width, request.height,
+        request.scale, w, h);
 
     let (tx, rx) = unbounded();
-    let session = Session::start(cfg, display, Arc::new(ChannelSink(tx)));
+    let session = Session::start(cfg, request, Arc::new(ChannelSink(tx)));
     let result = run(&session, &rx, cli.seconds);
     session.shutdown();
     result

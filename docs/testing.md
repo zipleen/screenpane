@@ -46,6 +46,14 @@ ssh -p 2222 dev@<host>
   the same or newer (unverified). x86-64 builds are for compile checks and tests only.
 - What it cannot do: SteamVR, the XR display and the Frame's Wi-Fi path. Real runs stay on the Frame.
 
+### Build in the container from the Mac
+`tools/container.sh build` copies the Mac's working tree to `~/src` in the container (not to the mounted host
+checkout) and runs `cargo build --release` there. Also `check`, `test`, `clippy`, `cargo <args>`.
+
+Checked 2026-11-23 (Raspberry Pi container, arm64): the release binary runs on the Frame as is. It needs at most
+`GLIBC_2.34` (Frame: glibc 2.39) and links `libavcodec.so.61` (container FFmpeg 7.1, Frame FFmpeg 7.0, same ABI
+major version). All libraries were found on the Frame (`ldd`).
+
 ## Build and run on the Frame
 `tools/frame.sh` copies the workspace with tar over ssh (not rsync: macOS openrsync misreads remote paths), then builds.
 
