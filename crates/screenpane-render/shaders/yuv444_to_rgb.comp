@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // YCbCr 4:4:4 (three R8 planes) to RGBA8. BT.709, full range: the same matrix as pippin's renderer
-// (vendor/pippin/src/ui/render.rs). The output holds sRGB-encoded values; it is copied bit for bit into an sRGB
+// (vendor/pippin/src/ui/render.rs), but neutral chroma is 128/255, not 0.5 (8-bit code 128; pippin's 0.5 tints
+// grey by about 1 level towards magenta). The output holds sRGB-encoded values; it is copied bit for bit into an sRGB
 // swapchain image, so the compositor decodes them correctly.
 #version 450
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -21,8 +22,9 @@ void main() {
         return;
     }
     float y = texelFetch(y_tex, at, 0).r;
-    float cb = texelFetch(cb_tex, at, 0).r - 0.5;
-    float cr = texelFetch(cr_tex, at, 0).r - 0.5;
+    const float mid = 128.0 / 255.0;
+    float cb = texelFetch(cb_tex, at, 0).r - mid;
+    float cr = texelFetch(cr_tex, at, 0).r - mid;
     vec3 rgb = clamp(vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb), 0.0, 1.0);
     imageStore(out_img, at, p.bgr == 1u ? vec4(rgb.bgr, 1.0) : vec4(rgb, 1.0));
 }

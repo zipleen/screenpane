@@ -11,3 +11,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 ash = "0.38"
+
+[dev-dependencies]
+pippin-core = { path = "../pippin-core" }
+screenpane-decode = { path = "../screenpane-decode" }

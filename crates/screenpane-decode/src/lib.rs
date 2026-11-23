@@ -158,7 +158,7 @@ impl ClipPlayer {
         let stop = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
         let tiles = opts.files.len();
-        let assembly = Arc::new(Mutex::new(Assembly::default()));
+        let assembly = Arc::new(Mutex::new(Assembly::<Picture>::default()));
         let mut threads = Vec::new();
         for (tile, file) in opts.files.iter().enumerate() {
             let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
@@ -208,27 +208,52 @@ impl ClipPlayer {
     }
 }
 
-/// Collects the tiles of each frame number until all are there.
-#[derive(Default)]
-struct Assembly {
-    frames: std::collections::BTreeMap<u64, Vec<(usize, Picture)>>,
+/// Collects the tiles of each frame number until all are there, so the renderer only gets whole frames.
+/// Generic over the tile item so the rules are unit tested without a decoder.
+pub struct Assembly<T> {
+    frames: std::collections::BTreeMap<u64, Vec<(usize, T)>>,
+    /// Newest frame given out. Tiles of this frame or older are stale.
+    last_done: Option<u64>,
 }
 
-impl Assembly {
-    fn add(&mut self, frame: u64, tile: usize, tiles: usize, pic: Picture) -> Option<Vec<(usize, Picture)>> {
+impl<T> Default for Assembly<T> {
+    fn default() -> Self {
+        Self { frames: Default::default(), last_done: None }
+    }
+}
+
+impl<T> Assembly<T> {
+    /// Most incomplete frames kept. Older ones are dropped (a tile skipped them), to bound memory.
+    pub const MAX_PENDING: usize = 8;
+
+    /// Adds `tile` of `frame`. Returns all `tiles` tiles of `frame`, sorted by tile, when it is complete.
+    /// A tile given twice for one frame replaces the first. Tiles of frames older than the last complete frame are
+    /// dropped, and so are older incomplete frames when a frame completes.
+    pub fn add(&mut self, frame: u64, tile: usize, tiles: usize, item: T) -> Option<Vec<(usize, T)>> {
+        if self.last_done.is_some_and(|d| frame <= d) {
+            return None;
+        }
         let set = self.frames.entry(frame).or_default();
-        set.push((tile, pic));
+        match set.iter_mut().find(|(t, _)| *t == tile) {
+            Some(slot) => slot.1 = item,
+            None => set.push((tile, item)),
+        }
         if set.len() < tiles {
-            // Drop frames that can no longer complete (a tile skipped them), to bound memory.
-            while self.frames.len() > 8 {
+            while self.frames.len() > Self::MAX_PENDING {
                 self.frames.pop_first();
             }
             return None;
         }
-        let done = self.frames.remove(&frame);
-        // Older incomplete frames are stale now.
+        let mut done = self.frames.remove(&frame)?;
+        done.sort_by_key(|(t, _)| *t);
         self.frames.retain(|&f, _| f > frame);
-        done
+        self.last_done = Some(frame);
+        Some(done)
+    }
+
+    /// Incomplete frames held now.
+    pub fn pending(&self) -> usize {
+        self.frames.len()
     }
 }
 
@@ -299,5 +324,56 @@ mod tests {
         assert_eq!(aus.len(), 2);
         assert_eq!(aus[0].len(), 4 * 4 + 2 + 2 + 2 + 3);
         assert_eq!(aus[1].len(), 2 * 4 + 3 + 3);
+    }
+
+    fn tiles_of(v: Option<Vec<(usize, char)>>) -> Option<Vec<usize>> {
+        v.map(|v| v.into_iter().map(|(t, _)| t).collect())
+    }
+
+    #[test]
+    fn assembly_gives_whole_frames_only() {
+        let mut a = Assembly::default();
+        assert_eq!(a.add(1, 2, 3, 'a'), None);
+        assert_eq!(a.add(1, 0, 3, 'b'), None);
+        let done = a.add(1, 1, 3, 'c').unwrap();
+        assert_eq!(done, vec![(0, 'b'), (1, 'c'), (2, 'a')]); // sorted by tile
+        assert_eq!(a.pending(), 0);
+    }
+
+    #[test]
+    fn assembly_repeated_tile_replaces_and_does_not_count_twice() {
+        let mut a = Assembly::default();
+        assert_eq!(a.add(1, 0, 2, 'a'), None);
+        assert_eq!(a.add(1, 0, 2, 'b'), None);
+        assert_eq!(a.add(1, 1, 2, 'c'), Some(vec![(0, 'b'), (1, 'c')]));
+    }
+
+    #[test]
+    fn assembly_drops_stale_frames() {
+        let mut a = Assembly::default();
+        assert_eq!(a.add(1, 0, 2, 'a'), None); // frame 1 never completes
+        assert_eq!(a.add(2, 0, 2, 'b'), None);
+        assert_eq!(tiles_of(a.add(2, 1, 2, 'c')), Some(vec![0, 1]));
+        assert_eq!(a.pending(), 0, "frame 1 is older than the completed frame 2");
+        assert_eq!(a.add(1, 1, 2, 'd'), None, "a late tile of an old frame is dropped");
+        assert_eq!(a.add(2, 0, 2, 'e'), None, "frame 2 was given out already");
+        assert_eq!(a.pending(), 0);
+        // Newer frames that are still incomplete are kept.
+        assert_eq!(a.add(4, 0, 2, 'f'), None);
+        assert_eq!(a.add(3, 0, 2, 'g'), None);
+        assert_eq!(tiles_of(a.add(3, 1, 2, 'h')), Some(vec![0, 1]));
+        assert_eq!(tiles_of(a.add(4, 1, 2, 'i')), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn assembly_bounds_incomplete_frames() {
+        let mut a = Assembly::default();
+        for f in 0..20 {
+            assert_eq!(a.add(f, 0, 2, 'x'), None);
+            assert!(a.pending() <= Assembly::<char>::MAX_PENDING);
+        }
+        // The newest frames are the ones kept.
+        assert!(a.add(19, 1, 2, 'y').is_some());
+        assert!(a.add(11, 1, 2, 'z').is_none(), "older than the completed frame 19");
     }
 }

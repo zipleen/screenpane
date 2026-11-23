@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Regression tests for the picture pipeline: decode the committed test streams (`fixtures/tiles-1080p`, made by
+//! `tools/make-fixtures.sh`) with pippin's decoder, convert them on the CPU and on the GPU, and check the known
+//! pattern. If these pass, the main feature (tiles in, one RGB canvas out) still works.
+//!
+//! GPU: uses `Headless` (the real GPU on the Frame, lavapipe in the build container). With no Vulkan device the
+//! GPU test prints a message and passes, unless `SCREENPANE_REQUIRE_GPU=1`.
+//!
+//! Fixture pattern (keep in step with `tools/make-fixtures.sh`): 4 tiles of 1920x272, 8 frames. Tile k has one
+//! colour (`COLOURS[k]`), a white 64x64 square at x = 220 + 120 f, y = 100 in frame f, and a black 32x32
+//! square at (1800, 40).
+
+use std::path::PathBuf;
+
+use pippin_core::video::decoder::{Decoder, DecoderKind, DecoderOptions, Layout, Picture};
+use screenpane_render::cpu::tile_to_rgba;
+use screenpane_render::headless::Headless;
+use screenpane_render::{CanvasLayout, Converter, PlaneData};
+
+const TILES: usize = 4;
+const FRAMES: usize = 8;
+const WIDTH: u32 = 1920;
+const TILE_HEIGHT: u32 = 272;
+/// Apple's 1080p canvas: 4 tiles of 272 rows, 1080 visible.
+const HEIGHT: u32 = 1080;
+const COLOURS: [[u8; 3]; TILES] = [[0xC8, 0x28, 0x28], [0x28, 0xA0, 0x3C], [0x28, 0x46, 0xC8], [0xDC, 0xC8, 0x3C]];
+/// Allowed difference to the fixture colours (x265 at crf 2 is not lossless).
+const COLOUR_TOLERANCE: u8 = 4;
+/// Allowed difference between the GPU and the CPU reference.
+const GPU_TOLERANCE: u8 = 2;
+
+fn fixture(tile: usize) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../fixtures/tiles-1080p/band{tile}.hevc"))
+}
+
+/// Decodes one fixture tile; returns its pictures in order.
+fn decode_tile(tile: usize) -> Vec<Picture> {
+    let path = fixture(tile);
+    let data = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let aus = screenpane_decode::access_units(&data);
+    assert_eq!(aus.len(), FRAMES, "{}: access units", path.display());
+    // One thread: no frame threading, so every access unit gives its picture at once (no flush needed).
+    let mut dec = Decoder::new(&DecoderOptions { kind: DecoderKind::Software, threads: 1, vaapi_device: None })
+        .expect("software HEVC decoder");
+    let mut pics = Vec::new();
+    for (n, au) in aus.iter().enumerate() {
+        assert!(dec.decode(au, n as i64, &mut |p| pics.push(p)), "tile {tile}: decoder rejected access unit {n}");
+    }
+    pics
+}
+
+fn planes(pic: &Picture) -> [PlaneData<'_>; 3] {
+    [0, 1, 2].map(|i| {
+        let p = pic.plane(i);
+        PlaneData { data: p.data, stride: p.stride as usize, width: p.width, height: p.height }
+    })
+}
+
+fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * width + x) * 4) as usize;
+    [rgba[i], rgba[i + 1], rgba[i + 2]]
+}
+
+fn near(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= tolerance)
+}
+
+/// x of the white square's left edge in frame `f`.
+fn square_x(f: usize) -> u32 {
+    220 + 120 * f as u32
+}
+
+#[test]
+fn every_fixture_tile_decodes_to_planar_444() {
+    for tile in 0..TILES {
+        let pics = decode_tile(tile);
+        assert_eq!(pics.len(), FRAMES, "tile {tile}: pictures");
+        for (f, p) in pics.iter().enumerate() {
+            assert_eq!(p.pts, f as i64, "tile {tile}: picture order");
+            assert_eq!((p.width, p.height), (WIDTH, TILE_HEIGHT), "tile {tile} frame {f}: size");
+            assert_eq!(p.layout, Layout::Planar, "tile {tile} frame {f}: layout");
+            assert_eq!((p.chroma_width, p.chroma_height), (WIDTH, TILE_HEIGHT), "tile {tile} frame {f}: 4:4:4");
+            assert!(!p.damaged, "tile {tile} frame {f}: damaged");
+        }
+    }
+}
+
+#[test]
+fn cpu_conversion_shows_the_pattern() {
+    for (tile, &colour) in COLOURS.iter().enumerate() {
+        let pics = decode_tile(tile);
+        for (f, pic) in pics.iter().enumerate() {
+            let rgba = tile_to_rgba(&planes(pic));
+            let at = |x, y| pixel(&rgba, WIDTH, x, y);
+            for (x, y) in [(10, 10), (WIDTH - 10, TILE_HEIGHT - 10), (square_x(f) - 8, 132)] {
+                assert!(near(at(x, y), colour, COLOUR_TOLERANCE),
+                    "tile {tile} frame {f}: ({x}, {y}) is {:?}, expected {colour:?}", at(x, y));
+            }
+            let (x, y) = (square_x(f) + 32, 132);
+            assert!(near(at(x, y), [255; 3], COLOUR_TOLERANCE),
+                "tile {tile} frame {f}: white square not at x = {}: ({x}, {y}) is {:?}", square_x(f), at(x, y));
+            assert!(near(at(1816, 56), [0; 3], COLOUR_TOLERANCE), "tile {tile} frame {f}: black square {:?}",
+                at(1816, 56));
+        }
+    }
+}
+
+#[test]
+fn gpu_conversion_matches_cpu_reference() {
+    let gpu = match Headless::new() {
+        Ok(g) => g,
+        Err(e) if std::env::var("SCREENPANE_REQUIRE_GPU").as_deref() != Ok("1") => {
+            eprintln!("SKIPPED: no Vulkan device ({e:#}); set SCREENPANE_REQUIRE_GPU=1 to fail instead");
+            return;
+        }
+        Err(e) => panic!("no Vulkan device: {e:#}"),
+    };
+    eprintln!("Vulkan device: {}", gpu.device_name);
+    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT };
+    let target = gpu.target(WIDTH, HEIGHT).expect("target image");
+    let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
+    let tiles: Vec<Vec<Picture>> = (0..TILES).map(decode_tile).collect();
+
+    // Two frames, so the second submit takes the "not fresh" path (layouts from the previous update).
+    for f in [3, 6] {
+        conv.wait_idle().unwrap();
+        let mut expected = Vec::with_capacity((WIDTH * TILE_HEIGHT) as usize * 4 * TILES);
+        for (t, pics) in tiles.iter().enumerate() {
+            let p = planes(&pics[f]);
+            expected.extend(tile_to_rgba(&p));
+            conv.put_tile(t as u32, p).unwrap();
+        }
+        expected.truncate((WIDTH * HEIGHT * 4) as usize);
+        conv.submit(target.image(), false).unwrap();
+        let got = conv.read_rgba().unwrap();
+        assert_eq!(got.len(), expected.len());
+
+        let mut worst = (0u8, 0usize);
+        for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            let d = g.abs_diff(e);
+            if d > worst.0 {
+                worst = (d, i);
+            }
+        }
+        let (d, i) = worst;
+        let (x, y) = ((i / 4) as u32 % WIDTH, (i / 4) as u32 / WIDTH);
+        assert!(d <= GPU_TOLERANCE, "frame {f}: GPU differs from CPU by {d} at ({x}, {y}), channel {}", i % 4);
+        // Sanity: the white square of tile 2 is where the CPU test expects it.
+        assert!(near(pixel(&got, WIDTH, square_x(f) + 32, 2 * TILE_HEIGHT + 132), [255; 3], COLOUR_TOLERANCE));
+        if let Some(ms) = conv.take_gpu_ms() {
+            eprintln!("frame {f}: GPU {ms:.2} ms");
+        }
+    }
+    drop(conv);
+    drop(target);
+}
+
+/// Replays a local recording of a real Apple stream: `tests/recordings/<name>.hevc` (pippin's `PIPPIN_DUMP_HEVC`
+/// output) with `<name>.idx` next to it (one line per access unit: `tile offset length time_us`; needs the
+/// upstream patch in `docs/upstream/`). Recordings are private screen content: never commit them.
+/// Run on the Frame: `cargo test -p screenpane-render --test pipeline -- --ignored`.
+#[test]
+#[ignore = "needs a local recording in tests/recordings/"]
+fn replays_local_recordings() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/recordings");
+    let mut found = 0;
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "hevc") {
+            continue;
+        }
+        let index = std::fs::read_to_string(path.with_extension("idx"))
+            .unwrap_or_else(|e| panic!("{}: no index file: {e}", path.display()));
+        let data = std::fs::read(&path).unwrap();
+        // One decoder for all tiles, one access unit at a time, as pippin does (session/media.rs).
+        let mut dec = Decoder::new(&DecoderOptions { kind: DecoderKind::Software, threads: 4, vaapi_device: None })
+            .expect("software HEVC decoder");
+        let (mut units, mut pictures, mut damaged) = (0, 0, 0);
+        let mut size: Option<(u32, u32)> = None;
+        for (line_no, line) in index.lines().enumerate() {
+            let f: Vec<u64> = line.split_whitespace().map(|v| v.parse().expect("number in index")).collect();
+            let [tile, offset, len, _time_us] = f[..] else { panic!("{}:{}: bad line", path.display(), line_no + 1) };
+            let au = &data[offset as usize..(offset + len) as usize];
+            assert!(dec.decode(au, units, &mut |p| {
+                pictures += 1;
+                damaged += p.damaged as u32;
+                let s = (p.width, p.height);
+                assert_eq!(*size.get_or_insert(s), s, "tile {tile}: picture size changed");
+            }), "{}: access unit {units} (tile {tile}) rejected", path.display());
+            units += 1;
+        }
+        eprintln!("{}: {units} access units, {pictures} pictures, {damaged} damaged, size {size:?}",
+            path.display());
+        assert!(pictures > 0 && damaged == 0);
+        found += 1;
+    }
+    assert!(found > 0, "no .hevc recordings in {}", dir.display());
+}

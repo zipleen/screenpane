@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copy this working tree into the build container and run cargo there (pippin's core is Linux-only).
 # The tree goes to ~/src in the container, not to the mounted repo (~/work/screenpane), so the host checkout
-# is never overwritten.
+# is never overwritten. Excludes with ^ match only at the top: bsdtar matches a plain pattern at any depth, which
+# would also drop crates/*/tests.
 #   tools/container.sh build | check | test | clippy | cargo <args...>
 # CONTAINER (default dev@192.168.2.55) and CONTAINER_PORT (default 2222) select the container.
 set -eu
@@ -18,6 +19,6 @@ case $cmd in
   cargo) args="$*" ;;
   *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude target --exclude tests --exclude .docker-data \
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude '^./.docker-data' \
   --exclude .DS_Store .) | ssh -p "$PORT" "$CONTAINER" 'mkdir -p ~/src && cd ~/src && tar xf -'
 ssh -p "$PORT" "$CONTAINER" ". ~/.profile; cd ~/src && cargo $args"

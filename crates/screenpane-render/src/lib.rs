@@ -12,6 +12,9 @@ use std::io::Cursor;
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
+pub mod cpu;
+pub mod headless;
+
 static SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv444_to_rgb.comp.spv"));
 
 /// The Vulkan objects the renderer needs. Made by the XR side (OpenXR chooses the instance and device).

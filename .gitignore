@@ -1,7 +1,7 @@
 .DS_Store
 
 # Local test tools and raw results (not in git; the findings are in docs/)
-tests/
+/tests/
 
 # Build container data (docker-compose.yml): build output, cargo caches, ssh host key
 .docker-data/
