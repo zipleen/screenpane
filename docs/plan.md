@@ -1,0 +1,34 @@
+# ScreenPane plan
+
+Goal: an app that is easy to install on the Steam Frame and gives Apple High Performance screen sharing in XR,
+like visionOS Mac Virtual Display. Base: pippin (ADR 0003). Layout: ADR 0002.
+It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's library), not a Linux desktop window
+(user, 2026-11-23: "I would not like this to run on the linux desktop - it has to be a frame native app").
+
+## M0 — workspace (1 day)
+- Add upstream pippin as the submodule `vendor/pippin`, pinned (no fork).
+- `crates/pippin-core`: shim crate that compiles pippin's core modules with `#[path]` (ADR 0002).
+- Empty workspace with `apps/screenpane` that connects with `pippin-core` and prints stats (no picture).
+- Build and run on the Frame over ssh. Done when: `screenpane` connects to the Mac and logs decode stats.
+
+## M1 — first XR picture (about 1 week)
+- `screenpane-xr`: OpenXR session on SteamVR, one quad layer 2 m in front, recentre.
+- `screenpane-render`: upload 3 planes per tile into Vulkan images, YCbCr->RGB shader, one 4:4:4 texture.
+- `screenpane-decode`: 4 tile decoders pinned to cpu2-7; option to dump each tile's Annex B stream (for `hevcbench`).
+- Ask the Mac for 3840x2160 (no window limit in XR). Done when: 4K at 60 fps shows, with decode p95 and
+  glass-to-glass latency measured (closes the 4K question of the decoder spike).
+
+## M2 — input (about 1 week)
+- Controller ray to pointer on the quad, triggers to clicks, stick to scroll.
+- Keyboard: SteamVR overlay keyboard or a Bluetooth keyboard (decide after a test).
+- Done when: you can use the Mac from the Frame without taking the headset off.
+
+## M3 — like visionOS (later)
+- Two virtual displays, curved (cylinder) layer, size and distance control, audio.
+- Loss: test `--after-loss conceal`, Wi-Fi 6E/7 close to the router.
+- Packaging: shows in the Frame's library and starts in XR (non-Steam shortcut first; Flatpak if it can reach SteamVR).
+
+## Open questions
+- Can a Flatpak app reach the SteamVR OpenXR runtime on the Frame? (unverified)
+- Vulkan and OpenXR dev headers on SteamOS (read-only root): toolbox, Flatpak SDK, or vendored headers?
+- Would pippin's owner want a library target (so the shim can go)?

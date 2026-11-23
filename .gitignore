@@ -1,0 +1,4 @@
+.DS_Store
+
+# Local test tools and raw results (not in git; the findings are in docs/)
+tests/
