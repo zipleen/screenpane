@@ -5,11 +5,13 @@ like visionOS Mac Virtual Display. Base: pippin (ADR 0003). Layout: ADR 0002.
 It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's library), not a Linux desktop window
 (user, 2026-11-23: "I would not like this to run on the linux desktop - it has to be a frame native app").
 
-## M0 — workspace (1 day)
+## M0 — workspace (done 2026-11-23)
 - Add upstream pippin as the submodule `vendor/pippin`, pinned (no fork).
 - `crates/pippin-core`: shim crate that compiles pippin's core modules with `#[path]` (ADR 0002).
 - Empty workspace with `apps/screenpane` that connects with `pippin-core` and prints stats (no picture).
 - Build and run on the Frame over ssh. Done when: `screenpane` connects to the Mac and logs decode stats.
+  Result: 4K canvas (4 tiles of 3840x544), 36-45 pictures/s per tile, decode 2.8 ms per tile (decoder spike doc).
+  Follow-up: the session dropped after 40 s (cause unknown); no reconnect yet.
 
 ## M1 — first XR picture (about 1 week)
 - `screenpane-xr`: OpenXR session on SteamVR, one quad layer 2 m in front, recentre.

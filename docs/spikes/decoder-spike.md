@@ -4,7 +4,7 @@ The test tools (`tests/decoder/`) and raw results (`tests/results/`) are local o
 This file holds all findings.
 
 Status: planned (2026-11-15). Tools ready in `tests/decoder/`. Stages 0 and 1 ran on the Frame on 2026-11-22 (raw data: `tests/results/2026-11-22-decoder-spike/`). See "Results".
-Pinned re-run and 10 min soak done the same day. Stage 2: first real-stream run done 2026-11-23 (1080p only). Stage 3 not done. (Do not use rsync from the Mac: macOS openrsync misread the remote path and copied into a local folder
+Pinned re-run and 10 min soak done the same day. Stage 2: real stream at 1080p (pippin) and at 4K (ScreenPane M0) done 2026-11-23. Stage 3 not done. (Do not use rsync from the Mac: macOS openrsync misread the remote path and copied into a local folder
 `tests/decoder/steamos@frame...`; scp also left nothing on the Frame. Use tar over ssh.)
 Decision context: ADR 0001 (Apple protocol only).
 
@@ -241,6 +241,25 @@ The 4k2 log also shows "undecryptable video packets" (1, 2, 4, 8, 16 per second 
 Input: in the first run the pointer hover showed on the Mac, but clicks and keys did nothing (user report). Pippin
 handles mouse and keyboard window events but no touch events (`grep` of its UI code); the Frame may deliver
 controller clicks as touch (gamescope `--default-touch-mode 4`) - a guess, unverified. A real app must handle input itself.
+
+## Real 4K stream with ScreenPane M0 (2026-11-23)
+`apps/screenpane` (M0, headless: no window, so no 1080p limit) asked for 1920x1080 points at 2x. Binary built in the
+build container, run on the Frame pinned to cpu2-7, software decoder, 4 threads; Mac over Wi-Fi; 40 s session.
+Raw data: `tests/results/2026-11-23-m0/m0-4k.jsonl` (local).
+
+- **Canvas 3840x2160 in 4 tiles**, each tile 3840x544 (4 x 544 = 2176: padded rows), 4:4:4 Planar, WPP on.
+- Host send rate (`max_tile_fps`): 36-45 pictures/s per tile; tile 0 (top band) 12-30. The Mac sends a picture only
+  when that band changes, so this depends on the screen content (what was on screen: not recorded).
+- The Frame decoded all that arrived (`presented_fps` about equal to the host rate).
+- Decode time per tile access unit: mean 2.8 ms (per-second averages 2.5-3.6), worst 21.3 ms. 133 access units/s.
+  If the 4 tiles are decoded one after another, a full frame takes about 4 x 2.8 = 11 ms (unverified: how pippin
+  schedules tiles). Parallel tile decode (`screenpane-decode`) should cut that.
+- Bitrate: mean 6.7 Mb/s, max 17.6 Mb/s. Frozen 0.87 s in 40 s; 63 NACKs, none answered.
+- The session ended after about 40 s with "Connection to ... lost" (cause unknown: Wi-Fi or the Mac).
+
+Answer to the spike question: **the Frame CPU can decode Apple's real 4K HP stream**, with margin at the rates the
+Mac sent. Not yet tested: a steady 60 fps source (full-screen video), a long session, and decode time with the XR
+renderer running at the same time.
 
 ## Open items
 - Exact CPU speed ratio Frame vs Apple silicon (stage 1 answers it).
