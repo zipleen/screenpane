@@ -1324,6 +1324,7 @@ dependencies = [
  "pippin-core",
  "rpassword",
  "screenpane-decode",
+ "screenpane-input",
  "screenpane-render",
  "screenpane-xr",
  "tracing",
@@ -1342,6 +1343,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "screenpane-input"
+version = "0.1.0"
+dependencies = [
+ "pippin-core",
+]
+
+[[package]]
 name = "screenpane-render"
 version = "0.1.0"
 dependencies = [
@@ -1356,6 +1364,7 @@ dependencies = [
  "anyhow",
  "ash",
  "openxr",
+ "screenpane-input",
  "screenpane-render",
  "tracing",
 ]

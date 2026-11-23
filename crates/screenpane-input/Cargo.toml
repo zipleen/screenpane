@@ -1,0 +1,12 @@
+[package]
+name = "screenpane-input"
+version = "0.1.0"
+description = "Controller ray to Mac pointer: ray/quad hit, buttons, scroll (pure logic, unit tested)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pippin-core = { path = "../pippin-core" }

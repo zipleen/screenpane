@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle};
 use openxr as xr;
+use screenpane_input::{Hand, Quat, Ray, Vec3};
 use screenpane_render::VkContext;
 use tracing::{debug, info, warn};
 
@@ -38,11 +39,111 @@ pub struct Placement {
     pub height_m: f32,
 }
 
-/// Facts about one frame, for logging.
+/// Size of the cursor image in pixels.
+const CURSOR_PX: u32 = 64;
+
+/// What to show this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInput {
+    pub placement: Placement,
+    /// Pointer on the screen as (u, v) in 0..1 (v down); None hides the cursor.
+    pub cursor: Option<(f32, f32)>,
+    /// Cursor diameter in metres.
+    pub cursor_m: f32,
+    /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
+    pub force: bool,
+}
+
+/// Facts about one frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameInfo {
     pub should_render: bool,
     pub drew: bool,
+    /// Controllers [left, right], read at the predicted display time (only while the session has focus).
+    pub hands: [Hand; 2],
+    /// Seconds since the previous frame's predicted display time.
+    pub dt: f32,
+}
+
+/// Controller actions: aim pose, trigger (select), second button, thumbstick. Subaction paths: left, right.
+struct Controls {
+    set: xr::ActionSet,
+    aim: xr::Action<xr::Posef>,
+    select: xr::Action<bool>,
+    secondary: xr::Action<bool>,
+    scroll: xr::Action<xr::Vector2f>,
+    hands: [xr::Path; 2],
+    aim_spaces: [xr::Space; 2],
+}
+
+impl Controls {
+    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self> {
+        let path = |p: &str| instance.string_to_path(p);
+        let hands = [path("/user/hand/left")?, path("/user/hand/right")?];
+        let set = instance.create_action_set("screenpane", "ScreenPane", 0)?;
+        let aim = set.create_action::<xr::Posef>("aim", "Aim", &hands)?;
+        let select = set.create_action::<bool>("click", "Click", &hands)?;
+        let secondary = set.create_action::<bool>("right_click", "Right click", &hands)?;
+        let scroll = set.create_action::<xr::Vector2f>("scroll", "Scroll", &hands)?;
+
+        // Profiles SteamVR can map to most controllers. The Steam Frame controller profile name is not known
+        // (unverified), so the runtime has to remap one of these. A profile the runtime rejects is skipped.
+        let suggest = |profile: &str, binds: &[xr::Binding<'_>]| -> Result<()> {
+            match instance.suggest_interaction_profile_bindings(path(profile)?, binds) {
+                Ok(()) => debug!("bindings suggested for {profile}"),
+                Err(e) => warn!("bindings for {profile} not accepted: {e}"),
+            }
+            Ok(())
+        };
+        let (l, r) = ("/user/hand/left/input", "/user/hand/right/input");
+        let p = |hand: &str, input: &str| path(&format!("{hand}/{input}"));
+        suggest("/interaction_profiles/khr/simple_controller", &[
+            xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
+            xr::Binding::new(&select, p(l, "select/click")?), xr::Binding::new(&select, p(r, "select/click")?),
+        ])?;
+        suggest("/interaction_profiles/valve/index_controller", &[
+            xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
+            xr::Binding::new(&select, p(l, "trigger/click")?), xr::Binding::new(&select, p(r, "trigger/click")?),
+            xr::Binding::new(&secondary, p(l, "b/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
+            xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
+        ])?;
+        suggest("/interaction_profiles/oculus/touch_controller", &[
+            xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
+            xr::Binding::new(&select, p(l, "trigger/value")?), xr::Binding::new(&select, p(r, "trigger/value")?),
+            xr::Binding::new(&secondary, p(l, "y/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
+            xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
+        ])?;
+        session.attach_action_sets(&[&set])?;
+        let aim_spaces = [
+            aim.create_space(session, hands[0], xr::Posef::IDENTITY)?,
+            aim.create_space(session, hands[1], xr::Posef::IDENTITY)?,
+        ];
+        Ok(Self { set, aim, select, secondary, scroll, hands, aim_spaces })
+    }
+
+    fn read(&self, session: &xr::Session<xr::Vulkan>, base: &xr::Space, time: xr::Time) -> Result<[Hand; 2]> {
+        session.sync_actions(&[(&self.set).into()])?;
+        let mut out = [Hand::default(); 2];
+        for (i, hand) in out.iter_mut().enumerate() {
+            let sub = self.hands[i];
+            let loc = self.aim_spaces[i].locate(base, time)?;
+            let ok = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+            if self.aim.is_active(session, sub)? && loc.location_flags.contains(ok) {
+                let (p, o) = (loc.pose.position, loc.pose.orientation);
+                hand.ray = Some(Ray {
+                    position: Vec3 { x: p.x, y: p.y, z: p.z },
+                    orientation: Quat { x: o.x, y: o.y, z: o.z, w: o.w },
+                });
+            }
+            let sel = self.select.state(session, sub)?;
+            hand.select = sel.is_active && sel.current_state;
+            let sec = self.secondary.state(session, sub)?;
+            hand.secondary = sec.is_active && sec.current_state;
+            let scr = self.scroll.state(session, sub)?;
+            hand.scroll = if scr.is_active { scr.current_state.y } else { 0.0 };
+        }
+        Ok(out)
+    }
 }
 
 struct Quad {
@@ -68,6 +169,10 @@ pub struct Xr {
     events: xr::EventDataBuffer,
     quad: Option<Quad>,
     formats: Vec<i64>,
+    controls: Option<Controls>,
+    focused: bool,
+    last_time: Option<xr::Time>,
+    cursor: Option<xr::Swapchain<xr::Vulkan>>,
 }
 
 impl Xr {
@@ -152,15 +257,24 @@ impl Xr {
         let space = session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
         let formats: Vec<i64> = session.enumerate_swapchain_formats()?.into_iter().map(|f| f as i64).collect();
         debug!("swapchain formats: {formats:?}");
+        let controls = Controls::new(&instance, &session)
+            .inspect_err(|e| warn!("no controller input: {e:#}"))
+            .ok();
 
         Ok(Self {
             instance, session, waiter, stream, space, blend, vk: vk_ctx, running: false, exiting: false,
-            events: xr::EventDataBuffer::new(), quad: None, formats,
+            events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
+            cursor: None,
         })
     }
 
     pub fn vk(&self) -> &VkContext {
         &self.vk
+    }
+
+    /// The session has input focus (the user sees this app and the controllers belong to it).
+    pub fn focused(&self) -> bool {
+        self.focused
     }
 
     /// Handles runtime events (session state). Call once per loop.
@@ -169,6 +283,7 @@ impl Xr {
             match event {
                 xr::Event::SessionStateChanged(e) => {
                     info!("XR session state: {:?}", e.state());
+                    self.focused = e.state() == xr::SessionState::FOCUSED;
                     match e.state() {
                         xr::SessionState::READY => {
                             self.session.begin(VIEW_TYPE)?;
@@ -230,16 +345,66 @@ impl Xr {
         Ok(())
     }
 
-    /// One XR frame. If `draw` is given and the runtime wants a frame, a swapchain image is acquired and passed to
-    /// it as `(image, bgr)`; `draw` must submit its GPU work before it returns. The quad is shown once any image
-    /// was drawn.
-    ///
-    /// `force`: draw even when the runtime does not want a frame (debug: tests the GPU path with the headset off).
-    pub fn frame(&mut self, placement: Placement, draw: Option<&mut dyn FnMut(vk::Image, bool) -> Result<()>>,
-        force: bool) -> Result<FrameInfo> {
+    /// Makes the cursor swapchain (a static image: a dot). Called once, lazily.
+    fn ensure_cursor(&mut self) -> Result<()> {
+        if self.cursor.is_some() {
+            return Ok(());
+        }
+        let (format, bgr) = [(vk::Format::R8G8B8A8_SRGB, false), (vk::Format::B8G8R8A8_SRGB, true)]
+            .into_iter()
+            .find(|(f, _)| self.formats.contains(&(f.as_raw() as i64)))
+            .context("no sRGB swapchain format for the cursor")?;
+        let mut sc = self.session.create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::STATIC_IMAGE,
+            usage_flags: xr::SwapchainUsageFlags::TRANSFER_DST | xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: format.as_raw() as _,
+            sample_count: 1,
+            width: CURSOR_PX,
+            height: CURSOR_PX,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })?;
+        let images = sc.enumerate_images()?;
+        let i = sc.acquire_image()?;
+        sc.wait_image(xr::Duration::INFINITE)?;
+        let mut px = screenpane_render::cursor_dot(CURSOR_PX);
+        if bgr {
+            px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        }
+        let r = screenpane_render::upload_rgba_once(&self.vk, vk::Image::from_raw(images[i as usize]), CURSOR_PX,
+            CURSOR_PX, &px);
+        sc.release_image()?;
+        r?;
+        self.cursor = Some(sc);
+        Ok(())
+    }
+
+    /// One XR frame. If `draw` is given and the runtime wants a frame (or `input.force`), a swapchain image is
+    /// acquired and passed to it as `(image, bgr)`; `draw` must submit its GPU work before it returns. The quad is
+    /// shown once any image was drawn; the cursor dot is drawn on top of it at `input.cursor`.
+    pub fn frame(&mut self, input: FrameInput, draw: Option<&mut dyn FnMut(vk::Image, bool) -> Result<()>>)
+        -> Result<FrameInfo> {
+        let (placement, force) = (input.placement, input.force);
+        if input.cursor.is_some()
+            && let Err(e) = self.ensure_cursor()
+        {
+            warn!("cursor: {e:#}");
+        }
         let state = self.waiter.wait()?;
         self.stream.begin()?;
-        let mut info = FrameInfo { should_render: state.should_render, drew: false };
+        let dt = self.last_time.map_or(0.0, |t| (state.predicted_display_time.as_nanos() - t.as_nanos()) as f32 / 1e9);
+        self.last_time = Some(state.predicted_display_time);
+        let mut info = FrameInfo { should_render: state.should_render, dt, ..Default::default() };
+        if self.focused
+            && let Some(c) = &self.controls
+        {
+            match c.read(&self.session, &self.space, state.predicted_display_time) {
+                Ok(h) => info.hands = h,
+                Err(e) => debug!("reading controllers: {e}"),
+            }
+        }
         if (state.should_render || force)
             && let (Some(quad), Some(draw)) = (self.quad.as_mut(), draw)
         {
@@ -269,7 +434,32 @@ impl Xr {
                         position: xr::Vector3f { x: 0.0, y: placement.height_m, z: -placement.distance_m },
                     })
                     .size(xr::Extent2Df { width: placement.width_m, height: placement.width_m * aspect });
-                self.stream.end(state.predicted_display_time, self.blend, &[&layer])?;
+                let cursor_layer = match (input.cursor, self.cursor.as_ref()) {
+                    (Some((u, v)), Some(sc)) => Some(xr::CompositionLayerQuad::new()
+                        .space(&self.space)
+                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0)
+                            .image_rect(xr::Rect2Di {
+                                offset: xr::Offset2Di { x: 0, y: 0 },
+                                extent: xr::Extent2Di { width: CURSOR_PX as i32, height: CURSOR_PX as i32 },
+                            }))
+                        .pose(xr::Posef {
+                            orientation: xr::Quaternionf::IDENTITY,
+                            position: xr::Vector3f {
+                                x: (u - 0.5) * placement.width_m,
+                                y: placement.height_m + (0.5 - v) * placement.width_m * aspect,
+                                // 5 mm in front of the screen, so it is never hidden by it.
+                                z: -placement.distance_m + 0.005,
+                            },
+                        })
+                        .size(xr::Extent2Df { width: input.cursor_m, height: input.cursor_m })),
+                    _ => None,
+                };
+                match &cursor_layer {
+                    Some(c) => self.stream.end(state.predicted_display_time, self.blend, &[&layer, c])?,
+                    None => self.stream.end(state.predicted_display_time, self.blend, &[&layer])?,
+                }
             }
             None => self.stream.end(state.predicted_display_time, self.blend, &[])?,
         }
@@ -282,7 +472,8 @@ impl Drop for Xr {
         unsafe {
             let _ = self.vk.device.device_wait_idle();
         }
-        // The swapchain and session must go before the Vulkan device.
+        // The swapchains and session must go before the Vulkan device.
         self.quad = None;
+        self.cursor = None;
     }
 }

@@ -15,7 +15,8 @@ use pippin_core::session::{Event, Session};
 use pippin_core::video::decoder::{Layout, Picture};
 use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, TileStore, pin_current_thread};
 use screenpane_render::{CanvasLayout, Converter, PlaneData};
-use screenpane_xr::{Placement, Status, Xr};
+use screenpane_input::{Pointer, PointerConfig, Screen, Vec3};
+use screenpane_xr::{FrameInput, Placement, Status, Xr};
 use tracing::{info, warn};
 
 #[derive(clap::Args)]
@@ -156,7 +157,11 @@ pub fn main(args: XrArgs) -> Result<()> {
     let mut second = Instant::now();
     let (mut frames, mut wanted, mut drawn) = (0u32, 0u32, 0u32);
     let mut draw_ms: Vec<f32> = Vec::new();
+    let mut gpu_ms: Vec<f32> = Vec::new();
     let mut exit_asked = false;
+    let mut pointer = Pointer::new(PointerConfig::default());
+    let mut pointer_events = 0u32;
+    let mut last_hands = [screenpane_input::Hand::default(); 2];
     let mut snapshot_done = false;
 
     loop {
@@ -173,7 +178,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                     break; // never got a running session: nothing to end
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms);
+                log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
                 continue;
             }
             Status::Running => {}
@@ -206,14 +211,36 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
         }
 
+        // Pointer: the right hand when it points at the screen, else the left one.
+        let screen = converter.as_ref().map(|c| {
+            let l = c.layout();
+            Screen {
+                center: Vec3 { x: 0.0, y: placement.height_m, z: -placement.distance_m },
+                width_m: placement.width_m,
+                height_m: placement.width_m * l.height as f32 / l.width as f32,
+                canvas: (l.width, l.height),
+            }
+        });
+        let cursor = screen.and_then(|s| {
+            let pos = pointer.position()?;
+            let on = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
+            on.then(|| (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32))
+        });
+        let frame_input = FrameInput { placement, cursor, cursor_m: 0.012 * placement.distance_m / 1.5,
+            force: args.always_draw };
+
         let has_new = pending.iter().any(Option::is_some);
         let info = match converter.as_mut() {
             Some(conv) if has_new => {
                 let pending = &mut pending;
                 let draw_ms = &mut draw_ms;
-                xr.frame(placement, Some(&mut |image, bgr| {
+                let gpu_ms = &mut gpu_ms;
+                xr.frame(frame_input, Some(&mut |image, bgr| {
                     let t0 = Instant::now();
                     conv.wait_idle()?;
+                    if let Some(ms) = conv.take_gpu_ms() {
+                        gpu_ms.push(ms);
+                    }
                     for (tile, slot) in pending.iter_mut().enumerate() {
                         if let Some(pic) = slot.take() {
                             let planes = [0, 1, 2].map(|i| {
@@ -229,10 +256,20 @@ pub fn main(args: XrArgs) -> Result<()> {
                     }
                     draw_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
                     Ok(())
-                }), args.always_draw)?
+                }))?
             }
-            _ => xr.frame(placement, None, args.always_draw)?,
+            _ => xr.frame(frame_input, None)?,
         };
+        if let Some(s) = screen {
+            last_hands = info.hands;
+            let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
+            for ev in pointer.update(&s, &info.hands[active], info.dt) {
+                pointer_events += 1;
+                if let Source::Live(session) = &source {
+                    session.pointer(ev.buttons, ev.x, ev.y);
+                }
+            }
+        }
         if let (Some(path), Some(conv)) = (args.snapshot.as_ref(), converter.as_ref())
             && !snapshot_done && info.drew && start.elapsed() >= Duration::from_secs(args.snapshot_after)
         {
@@ -242,10 +279,14 @@ pub fn main(args: XrArgs) -> Result<()> {
                 Err(e) => warn!("snapshot: {e:#}"),
             }
         }
+        if pointer_events > 0 && second.elapsed() >= Duration::from_millis(999) {
+            info!("pointer events {pointer_events}");
+            pointer_events = 0;
+        }
         frames += 1;
         wanted += info.should_render as u32;
         drawn += info.drew as u32;
-        log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms);
+        log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
     }
 
     drop(converter);
@@ -269,18 +310,21 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
 
 #[allow(clippy::too_many_arguments)]
 fn log_second(second: &mut Instant, store: &TileStore, times: &DecodeTimes, frames: &mut u32, wanted: &mut u32,
-    drawn: &mut u32, draw_ms: &mut Vec<f32>) {
+    drawn: &mut u32, draw_ms: &mut Vec<f32>, gpu_ms: &mut Vec<f32>) {
     if second.elapsed() < Duration::from_secs(1) {
         return;
     }
     *second = Instant::now();
     let pics = store.take_counts();
     let dec: Vec<String> = times.take().iter().map(|s| format!("{:.1}/{:.1}/{:.1}", s.p50, s.p95, s.max)).collect();
-    draw_ms.sort_by(f32::total_cmp);
-    let d = |q: f32| draw_ms.get(((draw_ms.len() as f32 * q) as usize).min(draw_ms.len().saturating_sub(1)))
-        .copied().unwrap_or(0.0);
-    info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | upload+submit ms p50 {:.1} \
-        p95 {:.1} | decode ms p50/p95/max per tile [{}]", d(0.5), d(0.95), dec.join(", "));
+    let q = |v: &mut Vec<f32>, q: f32| {
+        v.sort_by(f32::total_cmp);
+        v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
+    };
+    info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | draw cpu ms p50 {:.1} \
+        p95 {:.1} | gpu ms p50 {:.1} p95 {:.1} | decode ms p50/p95/max per tile [{}]", q(draw_ms, 0.5),
+        q(draw_ms, 0.95), q(gpu_ms, 0.5), q(gpu_ms, 0.95), dec.join(", "));
+    gpu_ms.clear();
     *frames = 0;
     *wanted = 0;
     *drawn = 0;

@@ -60,6 +60,19 @@ impl TileStore {
         g.counts[tile] += 1;
     }
 
+    /// Puts the pictures of one host frame together, so the renderer never mixes tiles of two frames.
+    pub fn put_frame(&self, pics: Vec<(usize, Picture)>) {
+        let mut g = self.inner.lock();
+        for (tile, pic) in pics {
+            if g.slots.len() <= tile {
+                g.slots.resize_with(tile + 1, || None);
+                g.counts.resize(tile + 1, 0);
+            }
+            g.slots[tile] = Some(pic);
+            g.counts[tile] += 1;
+        }
+    }
+
     pub fn set_canvas(&self, width: u32, height: u32) {
         self.inner.lock().canvas = Some((width, height));
     }
@@ -124,7 +137,7 @@ impl DecodeTimes {
 }
 
 /// Plays one Annex B file per tile in a loop, at `fps`, each on its own thread and core: like Apple's tiled
-/// stream, decoded in parallel. Pictures go to the `TileStore`.
+/// stream, decoded in parallel. The tiles of frame n are published together (like pippin's `sync_tiles`).
 pub struct ClipPlayer {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -144,6 +157,8 @@ impl ClipPlayer {
     pub fn start(opts: ClipOptions, store: Arc<TileStore>, times: Arc<DecodeTimes>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
+        let tiles = opts.files.len();
+        let assembly = Arc::new(Mutex::new(Assembly::default()));
         let mut threads = Vec::new();
         for (tile, file) in opts.files.iter().enumerate() {
             let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
@@ -153,7 +168,7 @@ impl ClipPlayer {
             }
             info!("tile {tile}: {} ({} access units)", file.display(), aus.len());
             let cpus = opts.cpus.get(tile).cloned().unwrap_or_default();
-            let (store, times, stop) = (store.clone(), times.clone(), stop.clone());
+            let (store, times, stop, assembly) = (store.clone(), times.clone(), stop.clone(), assembly.clone());
             let (fps, threads_per_tile) = (opts.fps, opts.threads_per_tile);
             threads.push(std::thread::Builder::new().name(format!("clip-{tile}")).spawn(move || {
                 if !cpus.is_empty()
@@ -175,7 +190,12 @@ impl ClipPlayer {
                     }
                     let au = &aus[(n as usize) % aus.len()];
                     let t0 = Instant::now();
-                    let ok = dec.decode(au, n as i64, &mut |pic| store.put(tile, pic));
+                    let ok = dec.decode(au, n as i64, &mut |pic| {
+                        let frame = pic.pts as u64;
+                        if let Some(done) = assembly.lock().add(frame, tile, tiles, pic) {
+                            store.put_frame(done);
+                        }
+                    });
                     times.add(tile, t0.elapsed().as_secs_f32() * 1000.0);
                     if !ok {
                         warn!("tile {tile}: decoder rejected access unit {n}");
@@ -185,6 +205,30 @@ impl ClipPlayer {
             })?);
         }
         Ok(Self { stop, threads })
+    }
+}
+
+/// Collects the tiles of each frame number until all are there.
+#[derive(Default)]
+struct Assembly {
+    frames: std::collections::BTreeMap<u64, Vec<(usize, Picture)>>,
+}
+
+impl Assembly {
+    fn add(&mut self, frame: u64, tile: usize, tiles: usize, pic: Picture) -> Option<Vec<(usize, Picture)>> {
+        let set = self.frames.entry(frame).or_default();
+        set.push((tile, pic));
+        if set.len() < tiles {
+            // Drop frames that can no longer complete (a tile skipped them), to bound memory.
+            while self.frames.len() > 8 {
+                self.frames.pop_first();
+            }
+            return None;
+        }
+        let done = self.frames.remove(&frame);
+        // Older incomplete frames are stale now.
+        self.frames.retain(|&f, _| f > frame);
+        done
     }
 }
 

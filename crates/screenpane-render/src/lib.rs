@@ -89,6 +89,13 @@ pub struct Converter {
     dirty: Vec<bool>,
     /// Images were never written: their layout is UNDEFINED.
     fresh: bool,
+    /// Two timestamps around each submit (None if the queue has no timestamps).
+    queries: Option<vk::QueryPool>,
+    /// Nanoseconds per timestamp tick.
+    tick_ns: f32,
+    /// A submit with timestamps is in flight or finished and not read yet.
+    query_pending: bool,
+    last_gpu_ms: Option<f32>,
 }
 
 // The raw staging pointer is only used from the thread that owns the Converter.
@@ -169,11 +176,20 @@ impl Converter {
             let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool)
                 .command_buffer_count(1))?[0];
             let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+            let qf = vk.instance.get_physical_device_queue_family_properties(vk.physical_device)
+                [vk.queue_family_index as usize];
+            let limits = vk.instance.get_physical_device_properties(vk.physical_device).limits;
+            let queries = if qf.timestamp_valid_bits > 0 && limits.timestamp_period > 0.0 {
+                Some(d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2), None)?)
+            } else {
+                None
+            };
 
             Ok(Self {
                 vk: vk.clone(), layout, planes, rgba, staging, staging_memory, staging_ptr, sampler, set_layout, pool,
                 set, pipeline_layout, pipeline, cmd_pool, cmd, fence, dirty: vec![true; layout.tiles as usize],
-                fresh: true,
+                fresh: true, queries, tick_ns: limits.timestamp_period, query_pending: false, last_gpu_ms: None,
             })
         }
     }
@@ -186,6 +202,20 @@ impl Converter {
     pub fn wait_idle(&self) -> Result<()> {
         unsafe { self.vk.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
         Ok(())
+    }
+
+    /// GPU time of the last finished update (upload + convert + copy), in milliseconds. Call after `wait_idle`.
+    pub fn take_gpu_ms(&mut self) -> Option<f32> {
+        if let (Some(pool), true) = (self.queries, self.query_pending) {
+            let mut ts = [0u64; 2];
+            let ok = unsafe { self.vk.device.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64) };
+            self.query_pending = false;
+            if ok.is_ok() && ts[1] >= ts[0] {
+                self.last_gpu_ms = Some((ts[1] - ts[0]) as f32 * self.tick_ns / 1e6);
+                return self.last_gpu_ms;
+            }
+        }
+        None
     }
 
     /// Copies one tile's three planes into the staging buffer. Call `wait_idle` first.
@@ -228,6 +258,10 @@ impl Converter {
             d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            if let Some(pool) = self.queries {
+                d.cmd_reset_query_pool(self.cmd, pool, 0, 2);
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+            }
 
             // 1. Staging -> plane images, for the dirty tiles only.
             let plane_old = if self.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
@@ -286,9 +320,13 @@ impl Converter {
                     barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_READ),
                 ]);
+            if let Some(pool) = self.queries {
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+            }
             d.end_command_buffer(self.cmd)?;
             d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence)?;
         }
+        self.query_pending = self.queries.is_some();
         self.dirty.iter_mut().for_each(|t| *t = false);
         self.fresh = false;
         Ok(())
@@ -346,6 +384,9 @@ impl Drop for Converter {
         unsafe {
             let _ = d.device_wait_idle();
             d.destroy_fence(self.fence, None);
+            if let Some(pool) = self.queries {
+                d.destroy_query_pool(pool, None);
+            }
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -362,6 +403,78 @@ impl Drop for Converter {
             }
         }
     }
+}
+
+/// Copies `rgba` (width * height * 4 bytes) into `target` once and leaves it in COLOR_ATTACHMENT_OPTIMAL.
+/// Blocks until done. For small static images (the cursor).
+pub fn upload_rgba_once(vk: &VkContext, target: vk::Image, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    if rgba.len() != (width * height * 4) as usize {
+        bail!("rgba size {} is not {width}x{height}x4", rgba.len());
+    }
+    let d = &vk.device;
+    unsafe {
+        let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(rgba.len() as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC).sharing_mode(vk::SharingMode::EXCLUSIVE), None)?;
+        let req = d.get_buffer_memory_requirements(buf);
+        let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+            .memory_type_index(vk.memory_type(req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?), None)?;
+        d.bind_buffer_memory(buf, mem, 0)?;
+        let ptr = d.map_memory(mem, 0, rgba.len() as u64, vk::MemoryMapFlags::empty())? as *mut u8;
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr, rgba.len());
+        d.unmap_memory(mem);
+        let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default()
+            .queue_family_index(vk.queue_family_index), None)?;
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool)
+            .command_buffer_count(1))?[0];
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0,
+            level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let barrier = |old, new, src, dst| vk::ImageMemoryBarrier::default().image(target).old_layout(old)
+            .new_layout(new).src_access_mask(src).dst_access_mask(dst).subresource_range(range)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(), &[], &[], &[barrier(vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)]);
+        d.cmd_copy_buffer_to_image(cmd, buf, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[vk::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0,
+                base_array_layer: 0, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width, height, depth: 1 },
+        }]);
+        d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::DependencyFlags::empty(), &[], &[], &[barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ)]);
+        d.end_command_buffer(cmd)?;
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        d.queue_submit(vk.queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)?;
+        d.wait_for_fences(&[fence], true, u64::MAX)?;
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_buffer(buf, None);
+        d.free_memory(mem, None);
+    }
+    Ok(())
+}
+
+/// A round cursor dot: white with a dark ring, transparent outside (straight alpha, sRGB values).
+pub fn cursor_dot(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let c = (size as f32 - 1.0) / 2.0;
+    let r = size as f32 / 2.0;
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+            let i = ((y * size + x) * 4) as usize;
+            let alpha = (r - d).clamp(0.0, 1.0); // 1 px soft edge
+            let shade = if d > r * 0.7 { 40 } else { 255 };
+            out[i..i + 4].copy_from_slice(&[shade, shade, shade, (alpha * 255.0) as u8]);
+        }
+    }
+    out
 }
 
 unsafe fn make_image(vk: &VkContext, width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags)
