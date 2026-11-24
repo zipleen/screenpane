@@ -119,7 +119,8 @@ Frame (all crates; XR test opens the menu).
 1. Live checks with the user: clicks (tune `PointerConfig`), the menu (readable? reachable?), passthrough,
    `--curtain off`, sound, cursor shape size, reconnect (Wi-Fi off and on), two screens (does macOS take
    7680x2160?), dynamic resolution, Bluetooth keyboard and mouse.
-2. Password in XR (a menu field typed with the Bluetooth keyboard), then a launcher in the Frame's library.
+2. Done 2026-11-24: Connect page (on-screen keyboard, Bluetooth keyboard), launcher in the Frame's library
+   (`tools/install-frame.sh`). Check it live: start ScreenPane from the library, type the password.
 3. Rebuild the container image (Dockerfile change).
 
 ## Needs the user

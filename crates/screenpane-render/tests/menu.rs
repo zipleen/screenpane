@@ -22,7 +22,7 @@ fn menu_draws_on_the_gpu() {
         .expect("menu renderer");
     let mut menu = Menu::new((w, h), 1.5);
     let state = MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
-        dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0 };
+        dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, connect: None };
     // Two frames: the first one uploads the font texture.
     for _ in 0..2 {
         let (_, mut f) = menu.frame(&state, None, false, 0.016);

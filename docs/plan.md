@@ -34,8 +34,8 @@ Open:
 - Headset and live checks with the user (`docs/handover-m3.md`, "Next steps").
 - Curved screen: the Frame's SteamVR has no cylinder layer; would need our own rendering.
 - Loss: test `--after-loss conceal`, Wi-Fi 6E/7 close to the router.
-- Packaging: start from the Frame's library (non-Steam shortcut first; Flatpak if it can reach SteamVR). Needs the
-  password typed in XR (menu + keyboard) instead of the terminal.
+- Packaging: done as a non-Steam shortcut (`tools/install-frame.sh`, 2026-11-24): password on the Connect page in
+  XR. Flatpak not tried.
 
 ## XR stack and fallback
 - Default: all Rust, `openxr` + `ash` (+ maybe `egui` for menus), as in ADR 0002.

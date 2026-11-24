@@ -75,6 +75,15 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 
 `--always-draw` draws even when nobody wears the headset; `--snapshot` saves the converted picture (PPM).
 
+## Start from the Frame's library (2026-11-24)
+- Install or update: `tools/install-frame.sh` (builds on the Frame, installs `~/screenpane/ScreenPane`, adds it to
+  the Steam library once with `steamos-add-to-steam`; Steam must be running).
+- In the headset: start **ScreenPane** from the library. The Connect page shows (Mac, account, password, on-screen
+  keyboard; a Bluetooth keyboard types too). After the first connection the Mac and account are saved; the
+  password never is. A wrong password, or a session that ends for good, brings the Connect page back.
+- Logs: `~/.local/state/screenpane/run-*.log` on the Frame (the last 10; never the password or typed keys).
+- From a terminal, `tools/frame.sh run xr ...` still asks for the password there (`--password-prompt terminal|xr`).
+
 ## Core test suite (run it before every commit)
 `tools/frame-test.sh` syncs the tree to the Frame and runs every test there, unattended (nobody wears the
 headset; SteamVR must run). Exit code 0: the core features still work. It runs with `SCREENPANE_REQUIRE_GPU=1`
@@ -87,6 +96,8 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
 | The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
+| Launcher: starts with no terminal, Connect page | `core_xr.rs`: `launcher_starts_on_the_connect_page` (runs `tools/ScreenPane`) |
+| Connect page and on-screen keyboard | `screenpane-ui`: `connect_page_*`, `keyboard_keysyms_become_text` |
 | Saved settings | `apps/screenpane/src/settings.rs` tests (never a password) |
 | Menu: actions, GPU drawing, in XR | `screenpane-ui` tests; `screenpane-render/tests/menu.rs`; `core_xr.rs` (`--menu-open`) |
 | Whole frames only | `screenpane-decode`: `assembly_*` |

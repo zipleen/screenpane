@@ -150,6 +150,18 @@ pub fn session_config(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(ses
     let host = resolve_ipv4(&mac.host, mac.port)?;
     let password = rpassword::prompt_password(format!("Password for {}@{}: ", mac.user, mac.host))
         .context("reading the password from the terminal")?;
+    config_with_password(mac, host, password, stats_json)
+}
+
+/// The session settings with a password typed elsewhere (the Connect page in XR). Memory only.
+pub fn session_config_with(mac: &MacArgs, password: String, stats_json: Option<PathBuf>)
+    -> Result<(session::Config, DisplayRequest)> {
+    let host = resolve_ipv4(&mac.host, mac.port)?;
+    config_with_password(mac, host, password, stats_json)
+}
+
+fn config_with_password(mac: &MacArgs, host: Ipv4Addr, password: String, stats_json: Option<PathBuf>)
+    -> Result<(session::Config, DisplayRequest)> {
     let op = OperatingPoint {
         render_scale: 1.0,
         fps: Fps::Sixty,

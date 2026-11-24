@@ -92,3 +92,32 @@ fn audio_can_play_on_the_frame() {
     player.push(&pcm);
     player.flush();
 }
+
+/// Core test: the launcher (`tools/ScreenPane`, what the Steam library runs) starts the app in XR with no terminal,
+/// and the app waits on the Connect page for the password (it draws the menu, and stops by itself here).
+/// Frame only (`SCREENPANE_XR_TEST=1`).
+#[test]
+fn launcher_starts_on_the_connect_page() {
+    if std::env::var("SCREENPANE_XR_TEST").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: needs SteamVR; run on the Frame with SCREENPANE_XR_TEST=1 (tools/frame-test.sh)");
+        return;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let logs = std::env::temp_dir().join(format!("screenpane-launcher-{}", std::process::id()));
+    let status = Command::new(root.join("tools/ScreenPane"))
+        .args(["--seconds", "4", "--always-draw", "--keyboard", "off", "--no-settings"])
+        .env("SCREENPANE_APP", env!("CARGO_BIN_EXE_screenpane"))
+        .env("SCREENPANE_LOG_DIR", &logs)
+        .env("NO_COLOR", "1")
+        .status()
+        .expect("running tools/ScreenPane");
+    let log_file = std::fs::read_dir(&logs).expect("log folder").filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().starts_with("run-")).expect("a run log").path();
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(status.success(), "launcher failed ({status}):\n{log}");
+    for want in ["waiting for the password on the Connect page", "menu swapchain", "done after"] {
+        assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
+    }
+    assert!(!log.contains("menu:"), "the menu failed:\n{log}");
+    let _ = std::fs::remove_dir_all(&logs);
+}

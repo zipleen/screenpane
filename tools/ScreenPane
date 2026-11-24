@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# ScreenPane: the script the Steam library runs on the Frame (added once by tools/install-frame.sh). It starts the
+# app in XR; with no terminal, the password is typed on the Connect page in the headset. The Mac and account come
+# from the saved settings (~/.config/screenpane/settings.conf) after the first connection.
+# Logs: ~/.local/state/screenpane/run-*.log (the last 10). They never hold the password or typed keys.
+# SCREENPANE_APP and SCREENPANE_LOG_DIR change the binary and the log folder (for tests).
+# Steam's overlay library is preloaded into games; f1frame (native/launcher/F1Frame) unsets it for its XR app too.
+unset LD_PRELOAD
+APP="${SCREENPANE_APP:-$HOME/screenpane/target/release/screenpane}"
+LOG="${SCREENPANE_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/screenpane}"
+mkdir -p "$LOG"
+ls -1t "$LOG"/run-*.log 2>/dev/null | tail -n +10 | xargs -r rm -f
+exec taskset -c 2-7 "$APP" xr --password-prompt xr "$@" > "$LOG/run-$(date +%Y%m%d-%H%M%S).log" 2>&1 < /dev/null

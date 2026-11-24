@@ -22,7 +22,7 @@ use pippin_core::proto::messages::DisplayRequest;
 use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Screen, Surface,
     Vec3, rotate_y};
 use screenpane_render::menu::MenuRenderer;
-use screenpane_ui::{Action, Menu, MenuState};
+use screenpane_ui::{Action, ConnectState, Field, Menu, MenuState, TextKey};
 
 use crate::settings::Settings;
 use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
@@ -114,6 +114,10 @@ pub struct XrArgs {
     pub snapshot: Option<PathBuf>,
     #[arg(long, default_value_t = 5)]
     pub snapshot_after: u64,
+    /// Where to type the password. terminal: on the terminal. xr: on the Connect page in the headset (for the
+    /// launcher in the Frame's library). auto: the terminal if there is one and the host and account are known.
+    #[arg(long, value_enum, default_value_t = PasswordPrompt::Auto)]
+    pub password_prompt: PasswordPrompt,
     /// Reconnect by itself when the connection drops (pippin's policy: waits 1 s, then up to 30 s between tries;
     /// gives up after 10 minutes without a picture). The password stays in memory only.
     #[arg(long, value_enum, default_value_t = crate::Toggle::On)]
@@ -144,6 +148,45 @@ enum CursorKind {
     Mac(u32),
     /// The Mac hid its pointer (a 0x0 shape).
     Hidden,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordPrompt {
+    Auto,
+    Terminal,
+    Xr,
+}
+
+/// The Connect page's text, typed in XR. The password stays in memory only and is wiped after use.
+struct ConnectForm {
+    host: String,
+    user: String,
+    password: String,
+    focus: Field,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl ConnectForm {
+    fn field(&mut self) -> &mut String {
+        match self.focus {
+            Field::Host => &mut self.host,
+            Field::User => &mut self.user,
+            Field::Password => &mut self.password,
+        }
+    }
+
+    fn state(&self) -> ConnectState {
+        ConnectState { host: self.host.clone(), user: self.user.clone(), password_len: self.password.chars().count(),
+            focus: self.focus, error: self.error.clone(), busy: self.busy }
+    }
+}
+
+/// Overwrites a password before it is dropped.
+fn wipe(s: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe { s.as_mut_vec().fill(0) };
+    s.clear();
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +223,8 @@ extern "C" fn on_signal(_: libc::c_int) {
 enum Source {
     Clip(#[allow(dead_code)] ClipPlayer),
     Live(Box<Live>),
+    /// No Mac yet: the Connect page is shown.
+    Waiting,
 }
 
 impl Source {
@@ -187,7 +232,7 @@ impl Source {
     fn session(&self) -> Option<&Session> {
         match self {
             Source::Live(l) => l.session.as_ref(),
-            Source::Clip(_) => None,
+            Source::Clip(_) | Source::Waiting => None,
         }
     }
 }
@@ -213,6 +258,8 @@ struct LiveNews {
     cursors: Vec<CursorShape>,
     /// A new session started: input state on the Mac is gone.
     restarted: bool,
+    /// The session reached Connected (the first time or after a reconnect).
+    connected: bool,
 }
 
 impl Live {
@@ -250,6 +297,7 @@ impl Live {
                 Event::Connected => {
                     info!("{}", if self.reconnector.reconnecting() { "reconnected" } else { "connected" });
                     self.reconnector.connected();
+                    news.connected = true;
                     if let Some(s) = &self.session {
                         crate::on_connected(s, &self.session_args);
                     }
@@ -280,6 +328,11 @@ impl Live {
             }
             OnEnd::Exit => news.ended = Some(reason),
             OnEnd::GiveUp => news.ended = Some(format!("gave up reconnecting after 10 minutes without video ({reason})")),
+        }
+        if news.ended.is_some()
+            && let Some(s) = self.session.take()
+        {
+            s.shutdown();
         }
     }
 }
@@ -325,12 +378,38 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     }
 }
 
+/// The Mac's address and options for a session.
+fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate::MacArgs {
+    crate::MacArgs { host, user, port: a.port, pixels, scale: a.scale, decode_threads: a.decode_threads,
+        session: a.session.clone() }
+}
+
+/// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
+fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArgs, pixels: (u32, u32)) {
+    let Some(f) = form.as_mut().filter(|f| !f.busy) else { return };
+    if f.host.trim().is_empty() || f.user.trim().is_empty() || f.password.is_empty() {
+        f.error = Some("Type the Mac, the account and the password.".into());
+        return;
+    }
+    let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), pixels);
+    match crate::session_config_with(&mac, std::mem::take(&mut f.password), args.stats_json.clone()) {
+        Ok((cfg, request)) => {
+            info!("connecting to {}", mac.host);
+            f.error = None;
+            f.busy = true;
+            *source = Source::Live(Box::new(Live::start(cfg, request, args.reconnect == crate::Toggle::On,
+                args.session.clone())));
+        }
+        Err(e) => f.error = Some(format!("{e:#}")),
+    }
+}
+
 /// The name clap uses for a value (`dual`, `passthrough`, ...).
 fn value_name<T: clap::ValueEnum>(v: T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
 }
 
-pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
+pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -385,24 +464,38 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
             (Source::Clip(player), Some(n))
         }
         None => {
-            let mac = crate::MacArgs {
-                host: args.host.clone().context("give a Mac host, or --clip-dir")?,
-                user: args.user.clone().context("give --user")?,
-                port: args.port,
-                pixels: first_pixels,
-                scale: args.scale,
-                decode_threads: args.decode_threads,
-                session: args.session.clone(),
-            };
             // pippin's decoder thread inherits this mask: keep it off the slow cores.
             if let Err(e) = pin_current_thread(&FRAME_FAST_CPUS) {
                 warn!("{e:#}");
             }
-            let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
-            let live = Live::start(cfg, request, args.reconnect == crate::Toggle::On, args.session.clone());
-            (Source::Live(Box::new(live)), None)
+            use std::io::IsTerminal;
+            let known = args.host.is_some() && args.user.is_some();
+            let terminal = match args.password_prompt {
+                PasswordPrompt::Terminal => true,
+                PasswordPrompt::Xr => false,
+                PasswordPrompt::Auto => known && std::io::stdin().is_terminal(),
+            };
+            if terminal {
+                let mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
+                    args.user.clone().context("give --user")?, first_pixels);
+                let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
+                let live = Live::start(cfg, request, args.reconnect == crate::Toggle::On, args.session.clone());
+                (Source::Live(Box::new(live)), None)
+            } else {
+                info!("waiting for the password on the Connect page");
+                (Source::Waiting, None)
+            }
         }
     };
+    // The Connect page, while there is no Mac (password typed in XR).
+    let mut form = matches!(source, Source::Waiting).then(|| ConnectForm {
+        host: args.host.clone().unwrap_or_default(),
+        user: args.user.clone().unwrap_or_default(),
+        password: String::new(),
+        focus: if args.host.is_none() { Field::Host } else if args.user.is_none() { Field::User } else { Field::Password },
+        error: None,
+        busy: false,
+    });
 
     let hid = match args.keyboard {
         Devices::Auto => Some(Hid::start(HidOptions {
@@ -445,22 +538,46 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
     let mut pointer_events = 0u32;
     let mut last_hands = [screenpane_input::Hand::default(); 2];
     let mut snapshot_done = false;
+    // The live session in use was started from the Connect page; it ended (back to the page).
+    let mut from_page = form.is_some();
+    let mut ended_live = false;
 
     loop {
         let timed_out = args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds);
         // Live session: events, reconnects, cursor shapes.
         if let Source::Live(live) = &mut source {
             let news = live.poll(&store);
+            if news.connected
+                && let Some(mut f) = form.take()
+            {
+                // Connected from the Connect page: remember where (for the settings), forget the password.
+                args.host = Some(std::mem::take(&mut f.host));
+                args.user = Some(std::mem::take(&mut f.user));
+                wipe(&mut f.password);
+                menu_open = false;
+            }
             if let Some(reason) = news.ended {
                 warn!("session ended: {reason}");
-                ended = true;
+                if args.password_prompt == PasswordPrompt::Xr || from_page {
+                    // Back to the Connect page with the reason (a wrong password, the Mac went away).
+                    let f = form.get_or_insert_with(|| ConnectForm { host: args.host.clone().unwrap_or_default(),
+                        user: args.user.clone().unwrap_or_default(), password: String::new(), focus: Field::Password,
+                        error: None, busy: false });
+                    wipe(&mut f.password);
+                    f.error = Some(reason);
+                    f.busy = false;
+                    f.focus = Field::Password;
+                    ended_live = true;
+                } else {
+                    ended = true;
+                }
             }
             if news.restarted {
                 // The Mac forgot held keys and buttons with the old session.
                 let _ = mouse.release(0);
                 pointer = Pointer::new(PointerConfig::default());
             }
-            for c in news.cursors {
+            for c in news.cursors.into_iter().filter(|_| !ended_live) {
                 cursor_shape = match (c.width, c.height, &c.rgba) {
                     (0, _, _) | (_, 0, _) => CursorKind::Hidden,
                     (w, h, Some(rgba)) if c.fresh || !xr.has_cursor_shape(c.cache_id) => {
@@ -477,6 +594,15 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
                     _ => CursorKind::Dot,
                 };
             }
+        }
+        if ended_live {
+            ended_live = false;
+            source = Source::Waiting;
+            drop(converter.take());
+            store.take();
+        }
+        if form.is_some() {
+            menu_open = true; // the Connect page stays up until connected
         }
         if (STOP.load(Ordering::Relaxed) || timed_out || ended) && !exit_asked {
             info!("stopping");
@@ -526,11 +652,19 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
         // The screens for this frame.
         let screen: Option<Surface> = converter.as_ref().map(|c| arrangement.surface((c.layout().width,
             c.layout().height)));
-        // Keyboard and mouse: keys go to the Mac; the mouse moves the same pointer as the controller.
+        // Keyboard and mouse: keys go to the Mac (or to the Connect page); the mouse moves the same pointer as the
+        // controller.
+        let mut typed: Vec<TextKey> = Vec::new();
         if let Some(hid) = &hid {
             for ev in hid.events().try_iter() {
                 let mut pointer_ev: Vec<PointerEvent> = Vec::new();
                 match (ev, screen.as_ref()) {
+                    (HidEvent::Key { down: true, keysym }, _) if form.is_some() => {
+                        if let Some(k) = screenpane_ui::text_key(keysym) {
+                            typed.push(k);
+                        }
+                    }
+                    (HidEvent::Key { .. }, _) if form.is_some() => {}
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
                         if let Some(session) = source.session() {
@@ -594,6 +728,7 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
             if let Some((m, r)) = menu.as_mut() {
                 let status = match &source {
                     Source::Clip(_) => "Test clips (no Mac)".to_owned(),
+                    Source::Waiting => "Not connected".to_owned(),
                     Source::Live(l) => format!("{} {}", if l.session.is_some() { "Mac" } else { "Reconnecting to" },
                         args.host.as_deref().unwrap_or("?")),
                 };
@@ -607,6 +742,7 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
                     width_m: arrangement.width_m / arrangement.panels as f32,
                     distance_m: arrangement.distance_m,
                     height_m: arrangement.height_m,
+                    connect: form.as_ref().map(ConnectForm::state),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -617,9 +753,41 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
             }
         }
         let mut new_pixels = false;
+        actions.extend(typed.into_iter().map(Action::Key));
         for a in actions {
-            info!("menu: {a:?}");
             match a {
+                // Never logged: they are what the user types (the password too).
+                Action::Key(_) => {}
+                a => info!("menu: {a:?}"),
+            }
+            match a {
+                Action::Focus(f) => {
+                    if let Some(form) = form.as_mut() {
+                        form.focus = f;
+                    }
+                }
+                Action::Key(k) => {
+                    let mut connect = false;
+                    if let Some(form) = form.as_mut().filter(|f| !f.busy) {
+                        match k {
+                            TextKey::Char(c) if form.field().chars().count() < 256 => form.field().push(c),
+                            TextKey::Char(_) => {}
+                            TextKey::Backspace => {
+                                form.field().pop();
+                            }
+                            TextKey::Tab => form.focus = form.focus.next(),
+                            TextKey::Enter => connect = true,
+                        }
+                    }
+                    if connect {
+                        connect_now(&mut form, &mut source, &args, first_pixels);
+                        from_page = true;
+                    }
+                }
+                Action::Connect => {
+                    connect_now(&mut form, &mut source, &args, first_pixels);
+                    from_page = true;
+                }
                 Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
                 Action::Curtain(on) => {
                     curtain_on = on;
@@ -654,7 +822,7 @@ pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
                         arrangement.height_m = h.position.y;
                     }
                 }
-                Action::Close => menu_open = false,
+                Action::Close => menu_open = form.is_some(),
                 Action::Quit => STOP.store(true, Ordering::Relaxed),
             }
         }
