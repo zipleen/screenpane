@@ -165,3 +165,23 @@ Source for the protocol: `../shellhop/docs/vnc-hdr.md` (rootshell-vnc, MIT; test
   when already hidden, `already hidden. skipping`.
 - A workaround that ran `vrcmd --hidedashboard` after the start was built and then removed (user, 2026-11-24:
   not wanted). The menu still shows at start; the cause above stays open.
+
+## SteamOS Devkit Client (2026-11-24)
+Sources: github.com/oatmealdome/steamos-devkit (fork README), partner.steamgames.com/doc/steamdeck/loadgames,
+partner.steamgames.com/doc/steamhardware/steamframe/loadgames. Valve's upstream repo (gitlab.steamos.cloud) could
+not be read (blocked).
+- What it is: Valve's tool to copy a build from a development PC to a SteamOS device and start it. It works with the
+  Frame: Developer Mode on (Settings > System), Settings > Developer > "Pair new host", then Register in the
+  client and confirm on the headset. Uploads use rsync over ssh, discovery uses mDNS ("Add by IP" also works).
+- Result on the device: the files plus a library entry "Library > Non-Steam > Devkit Game: <name>". Runtime choice
+  for a Linux arm64 binary: "Steam Linux Runtime 3.0 ARM64 (Sniper)". Not stated: whether it starts in VR, whether
+  Steam's game menu still opens at start, reboot persistence.
+- It is a GUI (Python, pyimgui: `client/devkit-gui.py`); no command-line upload is documented. The provided Linux
+  pyimgui wheels are x86_64 only, so a Raspberry Pi (arm64) container would have to build pyimgui and run a display
+  (for example VNC), with host networking for mDNS. The oatmealdome fork adds macOS support (pyimgui built from
+  git), so the client can run on the Mac directly. Licence: MIT (fork page; upstream not checked).
+- It is not a package and not distribution: like our `tools/install-frame.sh`, it puts files on one paired device.
+  Shipping through Steam to other people needs a Steamworks app ID (a partner account) and an upload of builds to
+  its depots with SteamPipe (steamcmd) (partner.steamgames.com/doc/sdk/uploading); not looked at further.
+- What it could still give us: the official arm64 runtime container (Sniper) instead of the bare system, and
+  Valve's supported install path instead of `steamos-add-to-steam`.
