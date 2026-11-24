@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 pippin-core = { path = "../../crates/pippin-core" }
 screenpane-decode = { path = "../../crates/screenpane-decode" }
+screenpane-hid = { path = "../../crates/screenpane-hid" }
 screenpane-input = { path = "../../crates/screenpane-input" }
 screenpane-render = { path = "../../crates/screenpane-render" }
 screenpane-xr = { path = "../../crates/screenpane-xr" }

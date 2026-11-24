@@ -52,6 +52,8 @@ pub struct FrameInput {
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
     pub force: bool,
+    /// Show the room behind the screen (ALPHA_BLEND), if the runtime offers it; else a black background.
+    pub passthrough: bool,
 }
 
 /// Facts about one frame.
@@ -70,6 +72,8 @@ struct Controls {
     set: xr::ActionSet,
     aim: xr::Action<xr::Posef>,
     select: xr::Action<bool>,
+    /// Analog trigger, 0..1: the pointer freezes when the finger starts to pull (screenpane-input).
+    select_value: xr::Action<f32>,
     secondary: xr::Action<bool>,
     scroll: xr::Action<xr::Vector2f>,
     hands: [xr::Path; 2],
@@ -83,11 +87,12 @@ impl Controls {
         let set = instance.create_action_set("screenpane", "ScreenPane", 0)?;
         let aim = set.create_action::<xr::Posef>("aim", "Aim", &hands)?;
         let select = set.create_action::<bool>("click", "Click", &hands)?;
+        let select_value = set.create_action::<f32>("click_value", "Click pressure", &hands)?;
         let secondary = set.create_action::<bool>("right_click", "Right click", &hands)?;
         let scroll = set.create_action::<xr::Vector2f>("scroll", "Scroll", &hands)?;
 
-        // Profiles SteamVR can map to most controllers. The Steam Frame controller profile name is not known
-        // (unverified), so the runtime has to remap one of these. A profile the runtime rejects is skipped.
+        // Profiles SteamVR can map to most controllers. On the Steam Frame SteamVR uses oculus/touch_controller
+        // (logged 2026-11-23). A profile the runtime rejects is skipped.
         let suggest = |profile: &str, binds: &[xr::Binding<'_>]| -> Result<()> {
             match instance.suggest_interaction_profile_bindings(path(profile)?, binds) {
                 Ok(()) => debug!("bindings suggested for {profile}"),
@@ -104,12 +109,16 @@ impl Controls {
         suggest("/interaction_profiles/valve/index_controller", &[
             xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
             xr::Binding::new(&select, p(l, "trigger/click")?), xr::Binding::new(&select, p(r, "trigger/click")?),
+            xr::Binding::new(&select_value, p(l, "trigger/value")?),
+            xr::Binding::new(&select_value, p(r, "trigger/value")?),
             xr::Binding::new(&secondary, p(l, "b/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
             xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
         ])?;
         suggest("/interaction_profiles/oculus/touch_controller", &[
             xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
             xr::Binding::new(&select, p(l, "trigger/value")?), xr::Binding::new(&select, p(r, "trigger/value")?),
+            xr::Binding::new(&select_value, p(l, "trigger/value")?),
+            xr::Binding::new(&select_value, p(r, "trigger/value")?),
             xr::Binding::new(&secondary, p(l, "y/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
             xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
         ])?;
@@ -118,7 +127,7 @@ impl Controls {
             aim.create_space(session, hands[0], xr::Posef::IDENTITY)?,
             aim.create_space(session, hands[1], xr::Posef::IDENTITY)?,
         ];
-        Ok(Self { set, aim, select, secondary, scroll, hands, aim_spaces })
+        Ok(Self { set, aim, select, select_value, secondary, scroll, hands, aim_spaces })
     }
 
     fn read(&self, session: &xr::Session<xr::Vulkan>, base: &xr::Space, time: xr::Time) -> Result<[Hand; 2]> {
@@ -137,6 +146,9 @@ impl Controls {
             }
             let sel = self.select.state(session, sub)?;
             hand.select = sel.is_active && sel.current_state;
+            let val = self.select_value.state(session, sub)?;
+            // A profile without an analog trigger (simple controller): 0 or 1 from the click.
+            hand.select_value = if val.is_active { val.current_state } else { hand.select as u8 as f32 };
             let sec = self.secondary.state(session, sub)?;
             hand.secondary = sec.is_active && sec.current_state;
             let scr = self.scroll.state(session, sub)?;
@@ -162,7 +174,8 @@ pub struct Xr {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::Vulkan>,
     space: xr::Space,
-    blend: xr::EnvironmentBlendMode,
+    /// Environment blend modes the runtime offers, in its order of preference.
+    blend_modes: Vec<xr::EnvironmentBlendMode>,
     vk: VkContext,
     running: bool,
     exiting: bool,
@@ -173,6 +186,12 @@ pub struct Xr {
     focused: bool,
     last_time: Option<xr::Time>,
     cursor: Option<xr::Swapchain<xr::Vulkan>>,
+    /// A small fully transparent image: the projection layer that lets passthrough show (see `frame`).
+    clear: Option<xr::Swapchain<xr::Vulkan>>,
+    /// Blend mode of the last frame (logged when it changes).
+    last_blend: xr::EnvironmentBlendMode,
+    /// Last logged interaction profile per hand (the runtime sends many change events).
+    profiles: [String; 2],
 }
 
 impl Xr {
@@ -203,7 +222,8 @@ impl Xr {
         info!("system: {} (max swapchain {}x{}, {} layers)", sys_props.system_name,
             sys_props.graphics_properties.max_swapchain_image_width,
             sys_props.graphics_properties.max_swapchain_image_height, sys_props.graphics_properties.max_layer_count);
-        let blend = instance.enumerate_environment_blend_modes(system, VIEW_TYPE)?[0];
+        let blend_modes = instance.enumerate_environment_blend_modes(system, VIEW_TYPE)?;
+        info!("environment blend modes: {blend_modes:?}");
 
         let reqs = instance.graphics_requirements::<xr::Vulkan>(system)?;
         let want = xr::Version::new(1, 1, 0);
@@ -262,9 +282,9 @@ impl Xr {
             .ok();
 
         Ok(Self {
-            instance, session, waiter, stream, space, blend, vk: vk_ctx, running: false, exiting: false,
+            instance, session, waiter, stream, space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
-            cursor: None,
+            cursor: None, clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
     }
 
@@ -297,12 +317,31 @@ impl Xr {
                         _ => {}
                     }
                 }
+                xr::Event::InteractionProfileChanged(_) => self.log_profiles(),
                 xr::Event::InstanceLossPending(_) => return Ok(Status::Exit),
                 xr::Event::EventsLost(e) => warn!("lost {} XR events", e.lost_event_count()),
                 _ => {}
             }
         }
         Ok(if self.running { Status::Running } else { Status::Idle })
+    }
+
+    /// Logs the interaction profile the runtime uses for each hand (which of our suggested bindings it took).
+    /// The Steam Frame controller profile name is unverified; this answers it.
+    fn log_profiles(&mut self) {
+        for (i, hand) in ["/user/hand/left", "/user/hand/right"].into_iter().enumerate() {
+            let profile = self.instance.string_to_path(hand)
+                .and_then(|h| self.session.current_interaction_profile(h))
+                .and_then(|p| if p.into_raw() == 0 { Ok("none".to_owned()) } else { self.instance.path_to_string(p) });
+            match profile {
+                Ok(p) if p != self.profiles[i] => {
+                    info!("controller profile {hand}: {p}");
+                    self.profiles[i] = p;
+                }
+                Ok(_) => {}
+                Err(e) => warn!("controller profile {hand}: {e}"),
+            }
+        }
     }
 
     /// Asks the runtime to end the session; `poll` then returns `Exit`.
@@ -345,15 +384,17 @@ impl Xr {
         Ok(())
     }
 
-    /// Makes the cursor swapchain (a static image: a dot). Called once, lazily.
-    fn ensure_cursor(&mut self) -> Result<()> {
-        if self.cursor.is_some() {
-            return Ok(());
-        }
+    /// The runtime can show the room behind the layers (ALPHA_BLEND).
+    pub fn passthrough_available(&self) -> bool {
+        self.blend_modes.contains(&xr::EnvironmentBlendMode::ALPHA_BLEND)
+    }
+
+    /// Makes a static image swapchain of `CURSOR_PX` square with the given RGBA pixels.
+    fn static_image(&self, rgba: &[u8]) -> Result<xr::Swapchain<xr::Vulkan>> {
         let (format, bgr) = [(vk::Format::R8G8B8A8_SRGB, false), (vk::Format::B8G8R8A8_SRGB, true)]
             .into_iter()
             .find(|(f, _)| self.formats.contains(&(f.as_raw() as i64)))
-            .context("no sRGB swapchain format for the cursor")?;
+            .context("no sRGB swapchain format for a static image")?;
         let mut sc = self.session.create_swapchain(&xr::SwapchainCreateInfo {
             create_flags: xr::SwapchainCreateFlags::STATIC_IMAGE,
             usage_flags: xr::SwapchainUsageFlags::TRANSFER_DST | xr::SwapchainUsageFlags::COLOR_ATTACHMENT
@@ -369,7 +410,7 @@ impl Xr {
         let images = sc.enumerate_images()?;
         let i = sc.acquire_image()?;
         sc.wait_image(xr::Duration::INFINITE)?;
-        let mut px = screenpane_render::cursor_dot(CURSOR_PX);
+        let mut px = rgba.to_vec();
         if bgr {
             px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
         }
@@ -377,7 +418,22 @@ impl Xr {
             CURSOR_PX, &px);
         sc.release_image()?;
         r?;
-        self.cursor = Some(sc);
+        Ok(sc)
+    }
+
+    /// Makes the cursor swapchain (a static image: a dot). Called once, lazily.
+    fn ensure_cursor(&mut self) -> Result<()> {
+        if self.cursor.is_none() {
+            self.cursor = Some(self.static_image(&screenpane_render::cursor_dot(CURSOR_PX))?);
+        }
+        Ok(())
+    }
+
+    /// Makes the transparent image for passthrough. Called once, lazily.
+    fn ensure_clear(&mut self) -> Result<()> {
+        if self.clear.is_none() {
+            self.clear = Some(self.static_image(&vec![0u8; (CURSOR_PX * CURSOR_PX * 4) as usize])?);
+        }
         Ok(())
     }
 
@@ -416,52 +472,98 @@ impl Xr {
             quad.has_image = true;
             info.drew = true;
         }
-        match self.quad.as_ref().filter(|q| q.has_image && state.should_render) {
-            Some(q) => {
-                let aspect = q.height as f32 / q.width as f32;
-                let layer = xr::CompositionLayerQuad::new()
-                    .space(&self.space)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .sub_image(xr::SwapchainSubImage::new()
-                        .swapchain(&q.swapchain)
-                        .image_array_index(0)
-                        .image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: 0, y: 0 },
-                            extent: xr::Extent2Di { width: q.width as i32, height: q.height as i32 },
-                        }))
-                    .pose(xr::Posef {
-                        orientation: xr::Quaternionf::IDENTITY,
-                        position: xr::Vector3f { x: 0.0, y: placement.height_m, z: -placement.distance_m },
-                    })
-                    .size(xr::Extent2Df { width: placement.width_m, height: placement.width_m * aspect });
-                let cursor_layer = match (input.cursor, self.cursor.as_ref()) {
-                    (Some((u, v)), Some(sc)) => Some(xr::CompositionLayerQuad::new()
-                        .space(&self.space)
-                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                        .eye_visibility(xr::EyeVisibility::BOTH)
-                        .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0)
-                            .image_rect(xr::Rect2Di {
-                                offset: xr::Offset2Di { x: 0, y: 0 },
-                                extent: xr::Extent2Di { width: CURSOR_PX as i32, height: CURSOR_PX as i32 },
-                            }))
-                        .pose(xr::Posef {
-                            orientation: xr::Quaternionf::IDENTITY,
-                            position: xr::Vector3f {
-                                x: (u - 0.5) * placement.width_m,
-                                y: placement.height_m + (0.5 - v) * placement.width_m * aspect,
-                                // 5 mm in front of the screen, so it is never hidden by it.
-                                z: -placement.distance_m + 0.005,
-                            },
-                        })
-                        .size(xr::Extent2Df { width: input.cursor_m, height: input.cursor_m })),
-                    _ => None,
-                };
-                match &cursor_layer {
-                    Some(c) => self.stream.end(state.predicted_display_time, self.blend, &[&layer, c])?,
-                    None => self.stream.end(state.predicted_display_time, self.blend, &[&layer])?,
-                }
-            }
-            None => self.stream.end(state.predicted_display_time, self.blend, &[])?,
+        // Passthrough (as in f1frame, native/xr/main.cpp): ALPHA_BLEND alone shows nothing; a projection layer
+        // that is fully transparent (alpha 0, BLEND_TEXTURE_SOURCE_ALPHA) must be under the other layers.
+        let passthrough = input.passthrough && self.passthrough_available();
+        if passthrough
+            && let Err(e) = self.ensure_clear()
+        {
+            warn!("passthrough layer: {e:#}");
+        }
+        let blend = if passthrough {
+            xr::EnvironmentBlendMode::ALPHA_BLEND
+        } else if self.blend_modes.contains(&xr::EnvironmentBlendMode::OPAQUE) {
+            xr::EnvironmentBlendMode::OPAQUE
+        } else {
+            self.blend_modes[0]
+        };
+        let small = xr::Rect2Di {
+            offset: xr::Offset2Di { x: 0, y: 0 },
+            extent: xr::Extent2Di { width: CURSOR_PX as i32, height: CURSOR_PX as i32 },
+        };
+        let views = match (&self.clear, passthrough && state.should_render) {
+            (Some(_), true) => self.session.locate_views(VIEW_TYPE, state.predicted_display_time, &self.space)
+                .map(|(_, v)| v)
+                .inspect_err(|e| debug!("locating views: {e}"))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let proj_views: Vec<xr::CompositionLayerProjectionView<'_, xr::Vulkan>> = match &self.clear {
+            Some(sc) if views.len() == 2 => views.iter().map(|v| xr::CompositionLayerProjectionView::new()
+                .pose(v.pose).fov(v.fov)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0).image_rect(small)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let projection = (!proj_views.is_empty()).then(|| xr::CompositionLayerProjection::new()
+            .space(&self.space)
+            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+            .views(&proj_views));
+
+        let quad = self.quad.as_ref().filter(|q| q.has_image && state.should_render);
+        let aspect = quad.map_or(9.0 / 16.0, |q| q.height as f32 / q.width as f32);
+        let screen = quad.map(|q| xr::CompositionLayerQuad::new()
+            .space(&self.space)
+            .eye_visibility(xr::EyeVisibility::BOTH)
+            .sub_image(xr::SwapchainSubImage::new()
+                .swapchain(&q.swapchain)
+                .image_array_index(0)
+                .image_rect(xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di { width: q.width as i32, height: q.height as i32 },
+                }))
+            .pose(xr::Posef {
+                orientation: xr::Quaternionf::IDENTITY,
+                position: xr::Vector3f { x: 0.0, y: placement.height_m, z: -placement.distance_m },
+            })
+            .size(xr::Extent2Df { width: placement.width_m, height: placement.width_m * aspect }));
+        let cursor = match (input.cursor, self.cursor.as_ref(), quad) {
+            (Some((u, v)), Some(sc), Some(_)) => Some(xr::CompositionLayerQuad::new()
+                .space(&self.space)
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0).image_rect(small))
+                .pose(xr::Posef {
+                    orientation: xr::Quaternionf::IDENTITY,
+                    position: xr::Vector3f {
+                        x: (u - 0.5) * placement.width_m,
+                        y: placement.height_m + (0.5 - v) * placement.width_m * aspect,
+                        // 5 mm in front of the screen, so it is never hidden by it.
+                        z: -placement.distance_m + 0.005,
+                    },
+                })
+                .size(xr::Extent2Df { width: input.cursor_m, height: input.cursor_m })),
+            _ => None,
+        };
+        // Bottom to top: passthrough hole, screen, cursor.
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
+        if let Some(l) = &projection {
+            layers.push(l);
+        }
+        if let Some(l) = &screen {
+            layers.push(l);
+        }
+        if let Some(l) = &cursor {
+            layers.push(l);
+        }
+        if state.should_render {
+            self.stream.end(state.predicted_display_time, blend, &layers)?;
+        } else {
+            self.stream.end(state.predicted_display_time, blend, &[])?;
+        }
+        if blend != self.last_blend {
+            info!("submitting blend mode {blend:?}");
+            self.last_blend = blend;
         }
         Ok(info)
     }
@@ -475,5 +577,6 @@ impl Drop for Xr {
         // The swapchains and session must go before the Vulkan device.
         self.quad = None;
         self.cursor = None;
+        self.clear = None;
     }
 }

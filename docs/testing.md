@@ -75,6 +75,13 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 
 `--always-draw` draws even when nobody wears the headset; `--snapshot` saves the converted picture (PPM).
 
+## Live options (2026-11-23)
+- `--session share|separate`: share the console user's screen, or log in to your own session (pippin `Alt`).
+- `--curtain on|off` (share only, default on) and `--curtain-note TEXT`.
+- `--background passthrough|black` (default passthrough).
+- `--keyboard auto|off`, `--keyboard-layout pt --keyboard-variant mac` (any xkb layout), `--mouse-speed 2`.
+  Ctrl+Alt+Super+Escape gives keyboards and mice back to SteamOS. Pair a keyboard with `bluetoothctl` first.
+
 ## Tests
 - `tools/container.sh test` runs all tests in the build container. The GPU test uses Mesa lavapipe there
   (`mesa-vulkan-drivers`); on the Frame it uses the real GPU.

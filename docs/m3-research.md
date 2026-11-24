@@ -39,3 +39,22 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
 - **Turnip crash on teardown.** Destroying the last `VkInstance` lets the Vulkan loader unload the driver. With
   Turnip, a thread that used Vulkan then crashes when it exits (SIGSEGV in `__nptl_deallocate_tsd`). lavapipe does
   not crash. `Headless` does not destroy its instance. The app (`screenpane-xr`) never destroys its instance.
+
+## First headset runs (2026-11-23, user)
+- Clips: picture "looks ok", pointer correct, sharp. Scrolling text looks like it lacks frame rate (not measured).
+- Live Mac (Mac mini, framebuffer 5120x2880): connected, canvas 3840x2160 in 4 tiles, about 60 pictures/s per tile
+  with short drops on one tile (17-41/s for a second). "It looks good", less sharp than expected (the user was not
+  wearing glasses).
+- Controller profile: SteamVR maps the Frame controllers to `/interaction_profiles/oculus/touch_controller` (right
+  hand; left "none" in this run).
+- Clicks were very hard: the press moved the pointer. Cause: the hand moves while the finger pulls the trigger,
+  and `Pointer` sent the press at the raw (unsmoothed) aim point. Fix (2026-11-23, `screenpane-input`): the pointer
+  freezes when the trigger passes 0.15 (analog `trigger/value`), at its position 0.1 s before; it follows again
+  after 3 cm (a drag), and stays 0.3 s after a release (double click). A One Euro filter (min cutoff 1 Hz,
+  beta 4) replaces the moving average. Values are starting points, not tuned in the headset yet.
+- Curtain: in a shared session the Mac's own display showed a lock screen (curtain), so the Mac's own keyboard
+  and mouse could not be used. pippin had no curtain control; added `Session::set_curtain` (msg 12, layout from
+  rootshell-vnc, MIT) on our pippin branch (ADR 0007), and `--curtain on|off`. Whether `off` works in High
+  Performance mode is unverified.
+- Blend modes on the Frame's SteamVR: `[OPAQUE, ALPHA_BLEND]`. Passthrough (`--background passthrough`, the
+  default) uses ALPHA_BLEND with a transparent projection layer, as f1frame does. Not yet seen in the headset.

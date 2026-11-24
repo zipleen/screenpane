@@ -36,19 +36,23 @@ impl EventSink for ChannelSink {
 
 pub fn main(args: StatsArgs) -> Result<()> {
     let (session, rx) = crate::connect(&args.mac, args.stats_json.clone())?;
-    let result = run(&session, &rx, args.seconds);
+    let result = run(&session, &rx, args.seconds, &args.mac.session);
     session.shutdown();
     result
 }
 
-fn run(session: &Session, rx: &crossbeam_channel::Receiver<Event>, seconds: u64) -> Result<()> {
+fn run(session: &Session, rx: &crossbeam_channel::Receiver<Event>, seconds: u64, opts: &crate::SessionArgs)
+    -> Result<()> {
     let start = Instant::now();
     let mut tick = Instant::now();
     let mut per_tile: Vec<u32> = Vec::new();
     let mut described: Vec<bool> = Vec::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Event::Connected) => info!("connected"),
+            Ok(Event::Connected) => {
+                info!("connected");
+                crate::on_connected(session, opts);
+            }
             Ok(Event::Canvas { width, height }) => info!("canvas {width}x{height}"),
             Ok(Event::Frame) => {
                 for (tile, pic) in session.frames().take() {

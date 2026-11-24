@@ -1,0 +1,17 @@
+[package]
+name = "screenpane-hid"
+version = "0.1.0"
+description = "Keyboards and mice on the Frame (evdev), mapped to X11 keysyms with xkbcommon, for the Mac session"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+crossbeam-channel = "0.5.17"
+evdev = "0.13.2"
+libc = "0.2.190"
+tracing = "0.1.44"
+xkbcommon = { version = "0.9.0", default-features = false }

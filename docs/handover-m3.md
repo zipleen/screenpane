@@ -102,18 +102,24 @@ Session 2, after ssh access was fixed: everything compiles. All tests pass in th
 the Frame (Adreno 750). Fixed on the way: the chroma offset (128/255, not 0.5) and a teardown crash on Turnip
 (`Headless` keeps its instance). Details: `docs/m3-research.md`, "Test results".
 
+Session 3 (2026-11-23, after the first headset runs; findings in `docs/m3-research.md`): pointer freeze and
+One Euro filter, analog trigger, `--session share|separate`, `--curtain on|off` (pippin fork branch, ADR 0007),
+`--background passthrough|black`, `screenpane-hid` (evdev + xkbcommon, `--keyboard*`, `--mouse-speed`). All tests
+pass in the container; built and smoke-run on the Frame (no headset, no keyboard paired).
+
 ## Next steps, in order
-1. Rebuild the container image when convenient, so the Dockerfile change is tested.
-2. Optional: `tools/frame-test.sh` to run the tests on the Frame in one command (today: sync, then `cargo test`
-   on the Frame; see `docs/testing.md`).
-3. M3 code: panel layout in `screenpane-input` (N panels on an arc, each a canvas sub-rectangle, hit test with
-   yaw, and a `Surface` trait so `Pointer` works with one screen or many); several quad layers in
-   `screenpane-xr`; `--layout single|dual` in the app; log whether the cylinder extension exists.
-4. `screenpane-hid` (evdev + xkbcommon), with `--keyboard auto|off` (ADR 0005).
-5. Update `docs/plan.md` (M3 section) and commit (the user pushes).
+1. Headset checks: clicks with the new pointer (tune `PointerConfig` defaults), passthrough, `--curtain off`
+   with the Mac's own mouse and keyboard, and a paired Bluetooth keyboard and mouse.
+2. In-app controls with the controller: screen size and distance (user: "with the remote, later"), then menus
+   (ADR 0004, still proposed).
+3. Dynamic resolution: change the virtual display size when the screen size changes (`Session::resize`).
+4. Two screens (ADR 0006): configurable `MAX_BACKING` on the pippin branch, then two panels.
+5. `tools/frame-test.sh`; rebuild the container image (Dockerfile change).
 
 ## Needs the user
-- Accept the ADRs 0004-0006 (or change them).
+- Push branch `screenpane` of the pippin fork (`cd vendor/pippin && git push -u origin screenpane`) before
+  pushing this repo: the submodule points at commit 284b3a8 there.
+- Accept ADRs 0004 and 0006 (or change them).
 - Headset checks from M1/M2 (picture, cursor dot, controller profile name).
 - Live run with the password: also check the cursor question (does the Mac's own mouse show on the virtual
   display?), and try a request larger than 3840x2160 once pippin allows it.

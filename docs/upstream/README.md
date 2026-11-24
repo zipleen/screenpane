@@ -1,5 +1,8 @@
 # Patches for upstream pippin
 
+Since ADR 0007, pippin changes are commits on branch `screenpane` of the fork. The patch below is also commit
+`bcaeb73` there; the curtain change is `284b3a8`. This folder keeps the history and the to-do list.
+
 We never edit `vendor/pippin` (AGENTS.md). Changes we need in pippin are kept here as patch files, against the
 pinned commit, until the user opens them as pull requests.
 

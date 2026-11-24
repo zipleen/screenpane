@@ -62,6 +62,44 @@ pub struct MacArgs {
     /// Software decoder threads.
     #[arg(long, default_value_t = 4)]
     pub decode_threads: u32,
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Which Mac session to use, and curtain mode.
+#[derive(clap::Args, Clone, Debug)]
+pub struct SessionArgs {
+    /// share: the screen of the user logged in at the Mac. separate: log in to a session of your own as --user.
+    #[arg(long = "session", value_enum, default_value_t = SessionKind::Share)]
+    pub kind: SessionKind,
+    /// Shared session only. on: the Mac's own display shows a lock screen (Apple's default). off: the Mac's own
+    /// display shows the session too, so the Mac's keyboard and mouse can be used.
+    #[arg(long, value_enum, default_value_t = Curtain::On)]
+    pub curtain: Curtain,
+    /// Text on the Mac's lock screen while the curtain is on.
+    #[arg(long, default_value = "")]
+    pub curtain_note: String,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Share,
+    Separate,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curtain {
+    On,
+    Off,
+}
+
+/// Call when the session is connected: applies the curtain setting (shared sessions only).
+pub fn on_connected(session: &Session, args: &SessionArgs) {
+    if args.kind == SessionKind::Share {
+        let on = args.curtain == Curtain::On;
+        info!("curtain {}", if on { "on" } else { "off" });
+        session.set_curtain(on, &args.curtain_note);
+    }
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -99,7 +137,10 @@ pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, R
         port: mac.port,
         user: mac.user.clone(),
         password,
-        session_mode: SessionMode::Share,
+        session_mode: match mac.session.kind {
+            SessionKind::Share => SessionMode::Share,
+            SessionKind::Separate => SessionMode::Alt,
+        },
         decoder: DecoderKind::Software,
         vaapi_device: None,
         decode_threads: mac.decode_threads,

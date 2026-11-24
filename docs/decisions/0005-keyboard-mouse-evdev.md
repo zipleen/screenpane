@@ -1,6 +1,7 @@
 # 0005 Keyboard and mouse: read evdev devices on the Frame (screenpane-hid)
 
-Status: proposed 2026-11-23 (not yet decided by the user).
+Status: accepted 2026-11-23 (user: "we probably need to build the keyboard bluetooth and mouse support"; the layout
+must be configurable, not hardcoded). Built the same day.
 
 ## Context
 - User, 2026-11-23: controllers are fine for pointing, but not for typing. Options named by the user: pair a
@@ -22,15 +23,18 @@ Status: proposed 2026-11-23 (not yet decided by the user).
 - New crate `screenpane-hid` (Linux only). It:
   - finds keyboards and mice in `/dev/input/event*`, rescans for hotplug, and grabs them (`EVIOCGRAB`) while
     the app runs, so SteamOS does not also act on the keys;
-  - maps keycodes to keysyms with xkbcommon. The layout is an option (`--xkb-layout`); the default is to be
-    decided with the user (they may use a non-US layout);
+  - maps keycodes to keysyms with xkbcommon. The layout is an option: `--keyboard-layout`, `--keyboard-variant`,
+    `--keyboard-model`, `--keyboard-options` (empty: xkb's default, `us`). The user's keyboard: `pt` + `mac`;
   - sends keys with `Session::key`, and mouse buttons and wheel through `Session::pointer`.
 - Relative mouse motion moves one pointer over the whole canvas (all panels of ADR 0006). The pure logic
   (motion accumulator, panel mapping) goes in `screenpane-input`, so it is unit tested without devices.
 - App option `--keyboard auto|off` (auto: use any keyboard found).
+- Only USB (bus 0x03) and Bluetooth (bus 0x05) devices, never vendor 0x28de (Valve) or virtual devices, so Steam's
+  own input is never grabbed. On 2026-11-23 the Frame had only its own devices (power key, gpio-keys, als31300,
+  steamos-manager); all were skipped.
+- Ctrl + Alt + Super + Escape gives the devices back to SteamOS, and takes them again.
 
 ## Consequences
 - A grabbed keyboard does not work for SteamOS while ScreenPane runs. Release the grab when the app pauses or
   stops (also on a crash: the kernel releases it when the file closes).
-- A key combination to leave the grab (for example to get back to SteamOS) must be chosen.
 - Needs a paired Bluetooth keyboard and mouse to test (user).

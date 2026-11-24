@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/pippin-core",
     "crates/screenpane-decode",
+    "crates/screenpane-hid",
     "crates/screenpane-input",
     "crates/screenpane-render",
     "crates/screenpane-xr",

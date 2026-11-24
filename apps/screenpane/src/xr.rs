@@ -15,7 +15,8 @@ use pippin_core::session::{Event, Session};
 use pippin_core::video::decoder::{Layout, Picture};
 use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, TileStore, pin_current_thread};
 use screenpane_render::{CanvasLayout, Converter, PlaneData};
-use screenpane_input::{Pointer, PointerConfig, Screen, Vec3};
+use screenpane_hid::{Hid, HidEvent, HidOptions, KeyboardLayout};
+use screenpane_input::{Mouse, Pointer, PointerConfig, PointerEvent, Screen, Vec3};
 use screenpane_xr::{FrameInput, Placement, Status, Xr};
 use tracing::{info, warn};
 
@@ -40,6 +41,8 @@ pub struct XrArgs {
     pub scale: f64,
     #[arg(long, default_value_t = 4)]
     pub decode_threads: u32,
+    #[command(flatten)]
+    pub session: crate::SessionArgs,
     /// Stop after this many seconds; 0 runs until the session ends or Ctrl-C.
     #[arg(long, default_value_t = 0)]
     pub seconds: u64,
@@ -52,6 +55,28 @@ pub struct XrArgs {
     /// Screen centre height relative to the start position, in metres.
     #[arg(long, default_value_t = 0.0)]
     pub height_m: f32,
+    /// Keyboards and mice paired with or plugged into the Frame. auto: use every one found (they are grabbed:
+    /// Ctrl+Alt+Super+Escape gives them back to SteamOS and takes them again). off: none.
+    #[arg(long, value_enum, default_value_t = Devices::Auto)]
+    pub keyboard: Devices,
+    /// xkb layout of the keyboard, for example `us`, `pt`, `de` (empty: xkb's default, `us`).
+    #[arg(long, default_value = "")]
+    pub keyboard_layout: String,
+    /// xkb layout variant, for example `mac` (Apple keyboards).
+    #[arg(long, default_value = "")]
+    pub keyboard_variant: String,
+    /// xkb keyboard model (empty: `pc105`).
+    #[arg(long, default_value = "")]
+    pub keyboard_model: String,
+    /// xkb options, for example `ctrl:nocaps`.
+    #[arg(long)]
+    pub keyboard_options: Option<String>,
+    /// Canvas pixels per mouse count (the 4K canvas has 2 pixels per Mac point).
+    #[arg(long, default_value_t = 2.0)]
+    pub mouse_speed: f32,
+    /// Background behind the screen: the room (passthrough, if SteamVR offers it) or black.
+    #[arg(long, value_enum, default_value_t = Background::Passthrough)]
+    pub background: Background,
     /// Debug: convert and submit even when the runtime shows nothing (headset not worn).
     #[arg(long)]
     pub always_draw: bool,
@@ -63,6 +88,18 @@ pub struct XrArgs {
     /// Append pippin's per-second metrics (JSON lines) to this file (live only).
     #[arg(long)]
     pub stats_json: Option<PathBuf>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Devices {
+    Auto,
+    Off,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    Passthrough,
+    Black,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -88,6 +125,9 @@ pub fn main(args: XrArgs) -> Result<()> {
 
     // The XR session first: if SteamVR is not there, fail before asking for a password.
     let mut xr = Xr::new("ScreenPane")?;
+    if args.background == Background::Passthrough && !xr.passthrough_available() {
+        warn!("passthrough: the runtime has no ALPHA_BLEND blend mode; the background stays black");
+    }
     let mut converter: Option<Converter> = None;
 
     let (source, expected_tiles) = match &args.clip_dir {
@@ -119,6 +159,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                 pixels: args.pixels,
                 scale: args.scale,
                 decode_threads: args.decode_threads,
+                session: args.session.clone(),
             };
             // pippin's decoder thread inherits this mask: keep it off the slow cores.
             if let Err(e) = pin_current_thread(&FRAME_FAST_CPUS) {
@@ -126,6 +167,7 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
             let (session, rx) = crate::connect(&mac, args.stats_json.clone())?;
             let (s2, store2, ended2) = (session.clone(), store.clone(), ended.clone());
+            let session_args = args.session.clone();
             std::thread::Builder::new().name("events".into()).spawn(move || {
                 for ev in rx.iter() {
                     match ev {
@@ -134,7 +176,10 @@ pub fn main(args: XrArgs) -> Result<()> {
                             info!("canvas {width}x{height}");
                             store2.set_canvas(width, height);
                         }
-                        Event::Connected => info!("connected"),
+                        Event::Connected => {
+                            info!("connected");
+                            crate::on_connected(&s2, &session_args);
+                        }
                         Event::Closed(m) => {
                             warn!("session closed: {}", m.unwrap_or_else(|| "by the host".into()));
                             ended2.store(true, Ordering::Relaxed);
@@ -150,6 +195,20 @@ pub fn main(args: XrArgs) -> Result<()> {
             (Source::Live(session), None)
         }
     };
+
+    let hid = match args.keyboard {
+        Devices::Auto => Some(Hid::start(HidOptions {
+            layout: KeyboardLayout { model: args.keyboard_model.clone(), layout: args.keyboard_layout.clone(),
+                variant: args.keyboard_variant.clone(), options: args.keyboard_options.clone() },
+            keyboards: true,
+            mice: true,
+        })?),
+        Devices::Off => None,
+    };
+    let mut mouse = Mouse::default();
+    let mut mouse_used: Option<Instant> = None;
+    let mut last_pos: Option<(u16, u16)> = None;
+    let mut keys_sent = 0u32;
 
     let placement = Placement { width_m: args.width_m, distance_m: args.distance_m, height_m: args.height_m };
     let start = Instant::now();
@@ -221,13 +280,46 @@ pub fn main(args: XrArgs) -> Result<()> {
                 canvas: (l.width, l.height),
             }
         });
+        // Keyboard and mouse: keys go to the Mac; the mouse moves the same pointer as the controller.
+        if let Some(hid) = &hid {
+            for ev in hid.events().try_iter() {
+                let mut pointer_ev: Vec<PointerEvent> = Vec::new();
+                match (ev, screen) {
+                    (HidEvent::Key { down, keysym }, _) => {
+                        keys_sent += 1;
+                        if let Source::Live(session) = &source {
+                            session.key(down, keysym);
+                        }
+                    }
+                    (HidEvent::Motion { dx, dy }, Some(s)) => {
+                        pointer_ev.extend(mouse.motion(s.canvas, dx, dy, args.mouse_speed, pointer.buttons()));
+                    }
+                    (HidEvent::Button { button, down }, Some(s)) => {
+                        pointer_ev.extend(mouse.button(s.canvas, button, down, pointer.buttons()));
+                    }
+                    (HidEvent::Wheel(n), Some(s)) => pointer_ev.extend(mouse.wheel(s.canvas, n, pointer.buttons())),
+                    (HidEvent::Forwarding(false), _) => pointer_ev.extend(mouse.release(pointer.buttons())),
+                    _ => {}
+                }
+                for ev in pointer_ev {
+                    pointer.follow((ev.x, ev.y));
+                    mouse_used = Some(Instant::now());
+                    last_pos = Some((ev.x, ev.y));
+                    pointer_events += 1;
+                    if let Source::Live(session) = &source {
+                        session.pointer(ev.buttons, ev.x, ev.y);
+                    }
+                }
+            }
+        }
         let cursor = screen.and_then(|s| {
-            let pos = pointer.position()?;
-            let on = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
-            on.then(|| (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32))
+            let pos = last_pos?;
+            let aimed = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
+            let moused = mouse_used.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            (aimed || moused).then(|| (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32))
         });
         let frame_input = FrameInput { placement, cursor, cursor_m: 0.012 * placement.distance_m / 1.5,
-            force: args.always_draw };
+            force: args.always_draw, passthrough: args.background == Background::Passthrough };
 
         let has_new = pending.iter().any(Option::is_some);
         let info = match converter.as_mut() {
@@ -263,7 +355,10 @@ pub fn main(args: XrArgs) -> Result<()> {
         if let Some(s) = screen {
             last_hands = info.hands;
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
-            for ev in pointer.update(&s, &info.hands[active], info.dt) {
+            for mut ev in pointer.update(&s, &info.hands[active], info.dt) {
+                ev.buttons |= mouse.buttons();
+                mouse.follow((ev.x, ev.y));
+                last_pos = Some((ev.x, ev.y));
                 pointer_events += 1;
                 if let Source::Live(session) = &source {
                     session.pointer(ev.buttons, ev.x, ev.y);
@@ -279,9 +374,11 @@ pub fn main(args: XrArgs) -> Result<()> {
                 Err(e) => warn!("snapshot: {e:#}"),
             }
         }
-        if pointer_events > 0 && second.elapsed() >= Duration::from_millis(999) {
-            info!("pointer events {pointer_events}");
+        if (pointer_events > 0 || keys_sent > 0) && second.elapsed() >= Duration::from_millis(999) {
+            // Counts only: key events can be passwords.
+            info!("pointer events {pointer_events}, key events {keys_sent}");
             pointer_events = 0;
+            keys_sent = 0;
         }
         frames += 1;
         wanted += info.should_render as u32;
