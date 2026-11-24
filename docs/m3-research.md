@@ -97,3 +97,28 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
 - xkb has no `es(mac)` layout (container and Frame): the menu list has Latin America instead.
 - Open: some letters seemed to be missing in the user's typed text ("he" for "the"); maybe the user, maybe dropped
   key events. Check with the layout fixed.
+
+## Stats, two displays, the Mac's own display, sound (2026-11-24)
+- The user: the picture got "very bad"; maybe the Frame's CPU cannot decode fast enough. New stats panel (menu Mac
+  tab, `--stats-panel`): the last minute of bandwidth, frames per second (shown, slowest tile), decode time (avg,
+  worst, 16.7 ms line), CPU (Frame, busiest fast core, ScreenPane), packet loss, keyframe requests and resends,
+  round trip and frozen time, audio packets. Source: pippin's per-second metrics line (`stats_json`, a file in
+  `$XDG_RUNTIME_DIR`) and `/proc/stat`. Note: pippin decodes all four tiles with ONE decoder in turn
+  (`session/media.rs`), so at 4K 60 fps it decodes 240 tile pictures per second; the decode chart shows the cost.
+- Two screens were one wide display: with "Two" the Mac answered a 3840x1080 canvas (32:9 at a quarter of the
+  pixels asked). rootshell-vnc (MIT, `TransportSession.sendAppleVirtualDisplaySize`) asks for up to two virtual
+  displays in one SetDisplayConfiguration, with identifiers 7 + index and origin x = width x index. If the client
+  sends SetDisplay before the first media message, the Mac makes two video receivers; without it, it "combines
+  the desktops into that receiver" (its comment). ScreenPane now asks for two 4K displays that way (pippin
+  `resize_displays`, commit 7774240) and shows the combined canvas on two panels. What the Mac sends back is not
+  seen yet.
+- The Mac's own display stayed black with curtain "Show". Two causes are possible: (1) the attributes field
+  (0x7E) of our display info was 4 (copied from Screen Sharing.app); rootshell-vnc sends 0, and the user says
+  High Performance mode in it keeps the Mac usable; ScreenPane now sends 0 by default
+  (`--virtual-display-attributes`; unverified what the bits mean). (2) The host may refuse the curtain command:
+  DisplayInfo2 screen flags say so (0x02 curtain can be changed, 0x04 on the Mac's own display, as rootshell-vnc
+  reads them); pippin now logs them and the menu's Mac tab shows "The Mac says: ...".
+- Sound: no "no sound" warning in the logs and no PipeWire stream from ScreenPane during a 60 s watch on the
+  Frame. pippin had no audio counters; it now has audio_pps, audio_bytes_ps, audio_sound_ps (commit 90b9707),
+  in the stats panel's Audio chart: packets received vs packets with sound tells "the Mac sends nothing" apart
+  from "it plays silence" and "we drop it".

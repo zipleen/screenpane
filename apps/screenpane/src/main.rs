@@ -7,6 +7,7 @@
 //! The password is read from the terminal only. It is never accepted as an argument or environment variable,
 //! never logged and never written to disk (AGENTS.md).
 
+mod netstats;
 mod settings;
 mod stats;
 mod vault;

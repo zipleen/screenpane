@@ -6,6 +6,8 @@
 //! Two pages: the settings (tabs Display, Mac, Keyboard) while connected, and the Connect page (tabs Mac, Saved,
 //! Options) before.
 
+pub mod stats;
+
 use egui::{Pos2, Rect, Vec2};
 
 /// What the menu shows: the current settings.
@@ -24,6 +26,10 @@ pub struct MenuState {
     pub height_m: f32,
     /// Size of the pointer (the Mac's cursor), 1 = its own size.
     pub cursor_scale: f32,
+    /// The stats panel is shown.
+    pub stats_panel: bool,
+    /// What the Mac reports about its own display (curtain state), if known.
+    pub mac_state: Option<String>,
     /// Scrolling (stick and mouse wheel): speed factor (1 = default) and reversed direction.
     pub scroll_speed: f32,
     pub scroll_reverse: bool,
@@ -133,6 +139,7 @@ pub enum Action {
     Distance(f32),
     Height(f32),
     CursorScale(f32),
+    StatsPanel(bool),
     ScrollSpeed(f32),
     ScrollReverse(bool),
     Recentre,
@@ -434,10 +441,16 @@ fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &m
                         actions.push(Action::Curtain(v));
                     }
                     ui.label(egui::RichText::new("Show: the Mac's own display, keyboard and mouse work too.").small());
+                    if let Some(m) = &s.mac_state {
+                        ui.label(format!("The Mac says: {m}"));
+                    }
                 }
                 None => {
                     ui.label("Curtain: only for a shared screen.");
                 }
+            }
+            if let Some(v) = choice(ui, rects, "Stats panel", ["On", "Off"], s.stats_panel) {
+                actions.push(Action::StatsPanel(v));
             }
             if button(ui, rects, "Disconnect", "Disconnect", false, None) {
                 actions.push(Action::Disconnect);
@@ -599,7 +612,8 @@ mod tests {
     fn state() -> MenuState {
         MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
             dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, cursor_scale: 2.0,
-            scroll_speed: 1.0, scroll_reverse: false,
+            scroll_speed: 1.0, scroll_reverse: false, stats_panel: false,
+            mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(),
             layout: Some(0), connect: None }
     }
@@ -667,6 +681,7 @@ mod tests {
         assert_eq!(click(&mut m, &s, "tab Mac"), vec![]);
         fits(&m);
         assert_eq!(click(&mut m, &s, "Show"), vec![Action::Curtain(false)]);
+        assert_eq!(click(&mut m, &s, "On"), vec![Action::StatsPanel(true)]);
         assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect]);
         assert_eq!(click(&mut m, &s, "tab Input"), vec![]);
         fits(&m);

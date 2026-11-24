@@ -27,6 +27,10 @@ Try these in order:
    Performance sessions at once (unverified; probably not).
 3. One 4K canvas split over two panels. Easy, but no extra pixels. Use it only to test the layout code.
 
+Update 2026-11-24: option 1 as first built (one 7680x2160 display) came back from the Mac as 3840x1080, one wide
+display. Now: two virtual displays in one SetDisplayConfiguration, as rootshell-vnc (MIT) does (identifiers 7 and
+8, side by side; `docs/m3-research.md`), shown as two panels of the combined canvas. To verify live.
+
 The layout code is general: N panels on an arc, each a sub-rectangle of the canvas, hit test by yaw, and a
 `Surface` trait so `Pointer` works with one screen or many (`screenpane-input`). App option
 `--layout single|dual`. `XR_KHR_composition_layer_cylinder` is not available on the Frame's SteamVR (logged 2026-11-24), so a

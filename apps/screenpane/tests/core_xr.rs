@@ -43,7 +43,7 @@ fn xr_app_shows_the_test_streams() {
     let snap = dir.join("snap.ppm");
     let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
         .args(["xr", "--clip-dir"]).arg(root.join("fixtures/tiles-1080p"))
-        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open", "--no-settings"])
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open", "--no-settings", "--stats-panel"])
         .arg("--snapshot").arg(&snap)
         .env("NO_COLOR", "1")
         .output()
@@ -51,10 +51,10 @@ fn xr_app_shows_the_test_streams() {
     let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "screenpane failed ({}):\n{log}", out.status);
     for want in ["canvas layout", "submitting blend mode ALPHA_BLEND", "snapshot saved", "done after",
-        "menu swapchain"] {
+        "menu swapchain", "stats swapchain"] {
         assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
     }
-    assert!(!log.contains("menu:"), "the menu failed:\n{log}");
+    assert!(!log.contains("menu:") && !log.contains("stats panel:"), "the menu or stats panel failed:\n{log}");
     let drawn: u32 = log.lines()
         .filter_map(|l| l.split("drawn ").nth(1)?.split(')').next()?.trim().parse::<u32>().ok())
         .sum();

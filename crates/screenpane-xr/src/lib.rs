@@ -39,8 +39,10 @@ pub struct FrameInput {
     pub panels: Vec<Screen>,
     /// The cursor; None hides it.
     pub cursor: Option<CursorDraw>,
-    /// The menu panel (drawn with `draw_menu`); None hides it.
+    /// The menu panel (drawn with `draw_panel(UiPanel::Menu, ..)`); None hides it.
     pub menu: Option<Screen>,
+    /// The stats panel (`UiPanel::Stats`); None hides it.
+    pub stats: Option<Screen>,
     /// Cursor diameter in metres.
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
@@ -59,7 +61,14 @@ pub struct CursorDraw {
     pub shape: Option<(u32, f32)>,
 }
 
-/// The menu's swapchain.
+/// A panel drawn by the app's own UI code (egui), each with its own swapchain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiPanel {
+    Menu = 0,
+    Stats = 1,
+}
+
+/// A UI panel's swapchain.
 struct MenuQuad {
     swapchain: xr::Swapchain<xr::Vulkan>,
     width: u32,
@@ -232,7 +241,8 @@ pub struct Xr {
     focused: bool,
     last_time: Option<xr::Time>,
     cursor: Option<xr::Swapchain<xr::Vulkan>>,
-    menu: Option<MenuQuad>,
+    /// UI panels' swapchains, by `UiPanel`.
+    ui: [Option<MenuQuad>; 2],
     /// The Mac's cursor shapes by id.
     shapes: std::collections::HashMap<u32, Shape>,
     /// A small fully transparent image: the projection layer that lets passthrough show (see `frame`).
@@ -336,7 +346,7 @@ impl Xr {
         Ok(Self {
             instance, session, waiter, stream, space, view_space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
-            cursor: None, menu: None, shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
+            cursor: None, ui: [None, None], shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
     }
 
@@ -436,15 +446,26 @@ impl Xr {
         Ok(())
     }
 
-    /// Makes the menu swapchain (once). Returns its images, format and whether the format is sRGB, for the
-    /// menu renderer (`screenpane_render::menu::MenuRenderer`).
+    /// Makes the menu swapchain (once); see `ensure_panel`.
     pub fn ensure_menu(&mut self, width: u32, height: u32) -> Result<(Vec<vk::Image>, vk::Format, bool)> {
+        self.ensure_panel(UiPanel::Menu, width, height)
+    }
+
+    /// Draws the next menu image; see `draw_panel`.
+    pub fn draw_menu(&mut self, draw: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        self.draw_panel(UiPanel::Menu, draw)
+    }
+
+    /// Makes a UI panel's swapchain (once). Returns its images, format and whether the format is sRGB, for the
+    /// renderer (`screenpane_render::menu::MenuRenderer`).
+    pub fn ensure_panel(&mut self, panel: UiPanel, width: u32, height: u32)
+        -> Result<(Vec<vk::Image>, vk::Format, bool)> {
         let (format, srgb) = [(vk::Format::R8G8B8A8_SRGB, true), (vk::Format::B8G8R8A8_SRGB, true),
             (vk::Format::R8G8B8A8_UNORM, false)]
             .into_iter()
             .find(|(f, _)| self.formats.contains(&(f.as_raw() as i64)))
             .context("no RGBA swapchain format for the menu")?;
-        if self.menu.is_none() {
+        if self.ui[panel as usize].is_none() {
             let swapchain = self.session.create_swapchain(&xr::SwapchainCreateInfo {
                 create_flags: xr::SwapchainCreateFlags::EMPTY,
                 usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
@@ -455,18 +476,19 @@ impl Xr {
                 face_count: 1,
                 array_size: 1,
                 mip_count: 1,
-            }).context("creating the menu swapchain")?;
-            info!("menu swapchain {width}x{height} {format:?}");
-            self.menu = Some(MenuQuad { swapchain, width, height, has_image: false });
+            }).with_context(|| format!("creating the {panel:?} swapchain"))?;
+            info!("{} swapchain {width}x{height} {format:?}", format!("{panel:?}").to_lowercase());
+            self.ui[panel as usize] = Some(MenuQuad { swapchain, width, height, has_image: false });
         }
-        let images = self.menu.as_ref().map(|m| m.swapchain.enumerate_images()).transpose()?
+        let images = self.ui[panel as usize].as_ref().map(|m| m.swapchain.enumerate_images()).transpose()?
             .unwrap_or_default().into_iter().map(vk::Image::from_raw).collect();
         Ok((images, format, srgb))
     }
 
-    /// Draws the next menu image: `draw` gets the image index and must submit its GPU work before it returns.
-    pub fn draw_menu(&mut self, draw: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
-        let m = self.menu.as_mut().context("no menu swapchain (call ensure_menu)")?;
+    /// Draws the next image of a UI panel: `draw` gets the image index and must submit its GPU work before it
+    /// returns.
+    pub fn draw_panel(&mut self, panel: UiPanel, draw: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        let m = self.ui[panel as usize].as_mut().with_context(|| format!("no {panel:?} swapchain (ensure_panel)"))?;
         let index = m.swapchain.acquire_image()?;
         m.swapchain.wait_image(xr::Duration::INFINITE)?;
         let r = draw(index as usize);
@@ -683,26 +705,18 @@ impl Xr {
             }
             _ => None,
         };
-        let menu = match (&input.menu, self.menu.as_ref().filter(|m| m.has_image && state.should_render)) {
-            (Some(p), Some(m)) => Some(xr::CompositionLayerQuad::new()
-                .space(&self.space)
-                // egui draws premultiplied alpha; the corners are transparent.
-                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(xr::SwapchainSubImage::new().swapchain(&m.swapchain).image_array_index(0)
-                    .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
-                        extent: xr::Extent2Di { width: m.width as i32, height: m.height as i32 } }))
-                .pose(xr::Posef { orientation: yaw_quat(p.yaw),
-                    position: xr::Vector3f { x: p.center.x, y: p.center.y, z: p.center.z } })
-                .size(xr::Extent2Df { width: p.width_m, height: p.height_m })),
-            _ => None,
-        };
-        // Bottom to top: passthrough hole, screens, menu, cursor.
+        let shown = state.should_render;
+        let stats = ui_quad(&self.space, input.stats.as_ref(), self.ui[UiPanel::Stats as usize].as_ref(), shown);
+        let menu = ui_quad(&self.space, input.menu.as_ref(), self.ui[UiPanel::Menu as usize].as_ref(), shown);
+        // Bottom to top: passthrough hole, screens, stats, menu, cursor.
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
         if let Some(l) = &projection {
             layers.push(l);
         }
         for l in &screens {
+            layers.push(l);
+        }
+        if let Some(l) = &stats {
             layers.push(l);
         }
         if let Some(l) = &menu {
@@ -724,6 +738,25 @@ impl Xr {
     }
 }
 
+/// The quad layer of a UI panel, if it is placed, drawn and the runtime wants a frame.
+fn ui_quad<'a>(space: &'a xr::Space, place: Option<&Screen>, quad: Option<&'a MenuQuad>, shown: bool)
+    -> Option<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
+    let (p, m) = (place?, quad.filter(|m| m.has_image && shown)?);
+    Some(xr::CompositionLayerQuad::new()
+        .space(space)
+        // egui draws premultiplied alpha; the corners are transparent.
+        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+        .eye_visibility(xr::EyeVisibility::BOTH)
+        .sub_image(xr::SwapchainSubImage::new().swapchain(&m.swapchain).image_array_index(0)
+            .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di { width: m.width as i32, height: m.height as i32 } }))
+        .pose(xr::Posef {
+            orientation: xr::Quaternionf { x: 0.0, y: (p.yaw / 2.0).sin(), z: 0.0, w: (p.yaw / 2.0).cos() },
+            position: xr::Vector3f { x: p.center.x, y: p.center.y, z: p.center.z },
+        })
+        .size(xr::Extent2Df { width: p.width_m, height: p.height_m }))
+}
+
 impl Drop for Xr {
     fn drop(&mut self) {
         unsafe {
@@ -732,7 +765,7 @@ impl Drop for Xr {
         // The swapchains and session must go before the Vulkan device.
         self.quad = None;
         self.cursor = None;
-        self.menu = None;
+        self.ui = [None, None];
         self.shapes.clear();
         self.clear = None;
     }

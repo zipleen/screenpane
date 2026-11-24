@@ -23,12 +23,14 @@ use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConf
     Vec3, rotate_y};
 use screenpane_render::menu::MenuRenderer;
 use screenpane_hid::keymap::{LAYOUTS, layout_index};
+use screenpane_ui::stats::StatsView;
 use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, TextKey};
 
+use crate::netstats::{Cpu, History, Sample, StatsFile, parse_line};
 use crate::settings::{MAX_SERVERS, Server, Settings};
 use crate::vault::{MIN_PIN, Vault};
 use zeroize::Zeroizing;
-use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
+use screenpane_xr::{CursorDraw, FrameInput, Status, UiPanel, Xr};
 use tracing::{debug, info, warn};
 
 #[derive(clap::Args)]
@@ -118,6 +120,13 @@ pub struct XrArgs {
     /// Do not read or write the settings file.
     #[arg(long)]
     pub no_settings: bool,
+    /// Show the stats panel (network, decoding, CPU, audio graphs) next to the screens; the menu turns it on and off.
+    #[arg(long)]
+    pub stats_panel: bool,
+    /// The attributes field of the virtual display asked for. 0 (as rootshell-vnc): the Mac keeps its own display.
+    /// 4 (as Apple's Screen Sharing): may replace the Mac's own display (not verified).
+    #[arg(long, default_value_t = 0)]
+    pub virtual_display_attributes: u32,
     /// Start with the menu open (the left controller's menu button opens and closes it).
     #[arg(long)]
     pub menu_open: bool,
@@ -153,6 +162,20 @@ fn menu_panel(a: &Arrangement) -> Screen {
     let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, a.yaw);
     Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, width_m: MENU_WIDTH_M,
         height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0) }
+}
+
+/// Size of the stats panel image (pixels) and its width (metres).
+const STATS_PX: (u32, u32) = (1200, 1300);
+const STATS_WIDTH_M: f32 = 0.8;
+
+/// The stats panel: left of the screens, a little closer, facing the user.
+fn stats_panel(a: &Arrangement) -> Screen {
+    let d = a.distance_m.min(1.4);
+    let half = (a.width_m / 2.0 / a.distance_m).atan();
+    let yaw = a.yaw + half + 0.06 + (STATS_WIDTH_M / 2.0 / d).atan();
+    let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, yaw);
+    Screen { center: Vec3 { x: c.x, y: a.height_m, z: c.z }, yaw, width_m: STATS_WIDTH_M,
+        height_m: STATS_WIDTH_M * STATS_PX.1 as f32 / STATS_PX.0 as f32, u_range: (0.0, 1.0) }
 }
 
 /// Which cursor to draw.
@@ -234,19 +257,36 @@ fn wheel_clicks(base: u32, factor: f32) -> u32 {
     ((base as f32 * factor).round() as u32).max(1)
 }
 
-/// The display size to ask for: fixed (`max`) or following the screen size; raises pippin's cap when needed.
+/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel.
 fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
-    let cap = DisplayRequest::max_backing();
-    if max.0 > cap.0 || max.1 > cap.1 {
-        DisplayRequest::set_max_backing(max.0.max(cap.0), max.1.max(cap.1));
-    }
     match r {
         Resolution::Fixed => max,
         Resolution::Dynamic => {
-            let d = a.dynamic_pixels(scale);
+            let one = Arrangement { panels: 1, width_m: a.width_m / a.panels.max(1) as f32, ..*a };
+            let d = one.dynamic_pixels(scale);
             (d.0.min(max.0), d.1.min(max.1))
         }
     }
+}
+
+/// Asks the live session for `displays` Mac displays of `pixels` each (side by side), now and after reconnects.
+fn ask_displays(live: &mut Live, pixels: (u32, u32), displays: u32, scale: f64) -> bool {
+    let req = DisplayRequest::for_pixels(pixels.0, pixels.1, scale);
+    info!("asking for {displays} display(s) of {}x{} points ({}x{} pixels)", req.width, req.height, pixels.0,
+        pixels.1);
+    live.request = req;
+    live.displays = displays;
+    let Some(s) = live.session.as_ref() else { return false };
+    if displays > 1 { s.resize_displays(&vec![req; displays as usize]) } else { s.resize(req) }
+}
+
+/// What the Mac reports about its own display (DisplayInfo2 flags), in words.
+fn mac_state(flags: Option<u32>) -> Option<String> {
+    use pippin_core::proto::messages::SessionFlags;
+    let f = flags?;
+    let curtain = if f & SessionFlags::ON_CONSOLE != 0 { "curtain off" } else { "curtain on" };
+    let can = if f & SessionFlags::CURTAIN_AVAILABLE != 0 { "it can be changed" } else { "it cannot be changed" };
+    Some(format!("{curtain}, {can}"))
 }
 
 /// Overwrites a password before it is dropped.
@@ -308,8 +348,9 @@ impl Source {
 struct Live {
     /// Settings with the password (memory only), for reconnects.
     cfg: session::Config,
-    /// The display size to ask for (also after a reconnect).
+    /// The display size to ask for, and how many displays (also after a reconnect).
     request: DisplayRequest,
+    displays: u32,
     session: Option<Session>,
     rx: Option<Receiver<Event>>,
     reconnector: Reconnector,
@@ -330,10 +371,10 @@ struct LiveNews {
 }
 
 impl Live {
-    fn start(cfg: session::Config, request: DisplayRequest, reconnect: bool, session_args: crate::SessionArgs)
-        -> Self {
+    fn start(cfg: session::Config, request: DisplayRequest, displays: u32, reconnect: bool,
+        session_args: crate::SessionArgs) -> Self {
         let (session, rx) = crate::start_session(cfg.clone(), request);
-        Self { cfg, request, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
+        Self { cfg, request, displays, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
             retry_due: None, session_args }
     }
 
@@ -367,6 +408,10 @@ impl Live {
                     news.connected = true;
                     if let Some(s) = &self.session {
                         crate::on_connected(s, &self.session_args);
+                        // Two displays: the first one comes with the handshake; ask for all of them now.
+                        if self.displays > 1 {
+                            s.resize_displays(&vec![self.request; self.displays as usize]);
+                        }
                     }
                 }
                 Event::Cursor(c) => news.cursors.push(c),
@@ -423,6 +468,12 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("reverse_scroll") && let Some(v) = s.get::<bool>("reverse_scroll") {
         a.reverse_scroll = v;
     }
+    if !typed("stats_panel") && let Some(v) = s.get::<bool>("stats_panel") {
+        a.stats_panel = v;
+    }
+    if !typed("virtual_display_attributes") && let Some(v) = s.get::<u32>("virtual_display_attributes") {
+        a.virtual_display_attributes = v;
+    }
     if !typed("wheel_clicks") && let Some(v) = s.get::<u32>("wheel_clicks").filter(|v| (1..=50).contains(v)) {
         a.wheel_clicks = v;
     }
@@ -460,7 +511,8 @@ fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate
 }
 
 /// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
-fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArgs, pixels: (u32, u32)) {
+fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArgs, pixels: (u32, u32),
+    displays: u32) {
     let Some(f) = form.as_mut().filter(|f| !f.busy) else { return };
     if f.host.trim().is_empty() || f.user.trim().is_empty() || f.password.is_empty() {
         f.error = Some("Type the Mac, the account and the password.".into());
@@ -472,7 +524,7 @@ fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArg
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
-            *source = Source::Live(Box::new(Live::start(cfg, request, args.reconnect == crate::Toggle::On,
+            *source = Source::Live(Box::new(Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
                 args.session.clone())));
         }
         Err(e) => f.error = Some(format!("{e:#}")),
@@ -513,17 +565,28 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     };
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: args.distance_m,
         width_m: args.width_m * panels as f32, panels, gap_m: 0.02 };
-    let max_pixels = args.pixels.unwrap_or((3840 * panels, 2160));
+    // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
+    let max_pixels = args.pixels.unwrap_or((3840, 2160));
     if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
         DisplayRequest::set_max_backing(max_pixels.0, max_pixels.1);
     }
-    // The largest display for a number of panels: --pixels for the layout we started with, else 4K per panel.
-    let max_for = |n: u32| if n == panels { max_pixels } else { (3840 * n, 2160) };
-    let fit = |(w, h): (u32, u32)| (w.min(max_pixels.0), h.min(max_pixels.1));
-    let first_pixels = match args.resolution {
-        Resolution::Fixed => max_pixels,
-        Resolution::Dynamic => fit(arrangement.dynamic_pixels(args.scale as f32)),
-    };
+    DisplayRequest::set_display_attributes(args.virtual_display_attributes);
+    let first_pixels = wanted_pixels(&arrangement, args.resolution, max_pixels, args.scale as f32);
+    // pippin's per-second metrics go to a file the stats panel reads: --stats-json, else one in the runtime folder
+    // (memory), removed at the end.
+    let own_stats = args.stats_json.is_none();
+    if own_stats {
+        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())).join("screenpane");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            args.stats_json = Some(dir.join(format!("stats-{}.jsonl", std::process::id())));
+        }
+    }
+    let mut stats_file = args.stats_json.as_deref().map(StatsFile::new);
+    let mut history = History::default();
+    let mut cpu = Cpu::default();
+    let mut stats_on = args.stats_panel;
+    let mut stats_view: Option<(StatsView, MenuRenderer)> = None;
+    let mut stats_dirty = false;
 
     let (mut source, expected_tiles) = match &args.clip_dir {
         Some(dir) => {
@@ -562,7 +625,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 let mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
                     args.user.clone().context("give --user")?, first_pixels);
                 let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
-                let live = Live::start(cfg, request, args.reconnect == crate::Toggle::On, args.session.clone());
+                let live = Live::start(cfg, request, panels, args.reconnect == crate::Toggle::On, args.session.clone());
                 (Source::Live(Box::new(live)), None)
             } else {
                 info!("waiting for the password on the Connect page");
@@ -613,7 +676,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut last_head = None;
     let mut cursor_shape = CursorKind::Dot;
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
-    let mut asked = first_pixels;
+    let mut asked = (first_pixels, panels);
     let mut resized_at: Option<Instant> = None;
     let start = Instant::now();
     let mut pending: Vec<Option<Picture>> = Vec::new();
@@ -729,7 +792,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     break; // never got a running session: nothing to end
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
+                let _ = log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms,
+                    &mut gpu_ms);
                 continue;
             }
             Status::Running => {}
@@ -867,6 +931,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     distance_m: arrangement.distance_m,
                     height_m: arrangement.height_m,
                     cursor_scale,
+                    stats_panel: stats_on,
+                    mac_state: mac_state(source.session().and_then(Session::session_flags)),
                     scroll_speed: scroll_factor,
                     scroll_reverse,
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
@@ -968,6 +1034,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::CursorScale(c) => cursor_scale = c,
+                Action::StatsPanel(on) => {
+                    stats_on = on;
+                    stats_dirty = true;
+                }
                 Action::ScrollSpeed(f) => {
                     scroll_factor = f;
                     pointer.set_scroll_speed(args.scroll_speed * f);
@@ -1038,7 +1108,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             arrangement.panels = if o.dual { 2 } else { 1 };
             arrangement.width_m = per * arrangement.panels as f32;
             resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
-            let want = wanted_pixels(&arrangement, resolution, max_for(arrangement.panels), args.scale as f32);
+            let want = wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32);
             let f = form.as_mut().expect("form");
             let key = (f.host.trim().to_owned(), f.user.trim().to_owned());
             if f.password.is_empty() && vault_list.contains(&key) {
@@ -1064,9 +1134,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 } else {
                     pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
                         Zeroizing::new(f.password.clone())));
-                    connect_now(&mut form, &mut source, &args, want);
+                    connect_now(&mut form, &mut source, &args, want, arrangement.panels);
                     if matches!(source, Source::Live(_)) {
-                        asked = want;
+                        asked = (want, arrangement.panels);
                         from_page = true;
                     } else {
                         pending_save = None;
@@ -1085,9 +1155,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 match result {
                     Ok(pw) => {
                         f.password = String::clone(&pw);
-                        connect_now(&mut form, &mut source, &args, want);
+                        connect_now(&mut form, &mut source, &args, want, arrangement.panels);
                         if matches!(source, Source::Live(_)) {
-                            asked = want;
+                            asked = (want, arrangement.panels);
                             from_page = true;
                         }
                     }
@@ -1097,30 +1167,17 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // A new layout or resolution mode: ask the Mac for the matching display size now.
         if new_pixels {
-            let max = max_for(arrangement.panels);
-            if max.0 > DisplayRequest::max_backing().0 || max.1 > DisplayRequest::max_backing().1 {
-                DisplayRequest::set_max_backing(max.0, max.1);
-            }
-            let want = match resolution {
-                Resolution::Fixed => max,
-                Resolution::Dynamic => {
-                    let d = arrangement.dynamic_pixels(args.scale as f32);
-                    (d.0.min(max.0), d.1.min(max.1))
-                }
-            };
+            let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
             if let Source::Live(live) = &mut source
                 && want != asked
+                && ask_displays(live, want.0, want.1, args.scale)
             {
-                let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
-                info!("asking for {}x{} points ({}x{} pixels)", req.width, req.height, want.0, want.1);
-                live.request = req;
-                if live.session.as_ref().is_some_and(|s| s.resize(req)) {
-                    asked = want;
-                }
+                asked = want;
             }
         }
         let frame_input = FrameInput {
             menu: menu_open.then(|| menu_panel(&arrangement)),
+            stats: (stats_on && stats_view.is_some()).then(|| stats_panel(&arrangement)),
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
             cursor,
             cursor_m: if menu_cursor.is_some() { 0.008 } else { 0.006 * cursor_scale * arrangement.distance_m / 1.5 },
@@ -1206,17 +1263,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             && mover.grabbing().is_none()
         {
             resized_at = None;
-            let max = max_for(arrangement.panels);
-            let d = arrangement.dynamic_pixels(args.scale as f32);
-            let want = (d.0.min(max.0), d.1.min(max.1));
-            if want != asked {
-                let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
-                info!("dynamic resolution: asking for {}x{} points ({}x{} pixels)", req.width, req.height,
-                    want.0, want.1);
-                live.request = req;
-                if live.session.as_ref().is_some_and(|s| s.resize(req)) {
-                    asked = want;
-                }
+            let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
+            if want != asked && ask_displays(live, want.0, want.1, args.scale) {
+                asked = want;
             }
         }
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
@@ -1254,7 +1303,56 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         frames += 1;
         wanted += info.should_render as u32;
         drawn += info.drew as u32;
-        log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
+        if let Some((pictures_min, gpu)) = log_second(&mut second, &store, &times, &mut frames, &mut wanted,
+            &mut drawn, &mut draw_ms, &mut gpu_ms)
+        {
+            // One stats sample per second: pippin's line (if new), CPU, and our own counts.
+            let mut sample = Sample { mbps: f32::NAN, presented_fps: f32::NAN, tile_fps_min: f32::NAN,
+                loss_pct: f32::NAN, jitter_ms: f32::NAN, decode_avg_ms: f32::NAN, decode_worst_ms: f32::NAN,
+                keyframes_ps: f32::NAN, nacks_ps: f32::NAN, rtt_ms: f32::NAN, frozen_ms: f32::NAN,
+                audio_pps: f32::NAN, audio_sound_ps: f32::NAN, ..Default::default() };
+            if let Some(line) = stats_file.as_mut().and_then(StatsFile::newest) {
+                parse_line(&line, &mut sample);
+            }
+            (sample.cpu_total, sample.cpu_fast_max, sample.cpu_self) = cpu.sample();
+            sample.pictures_min = pictures_min;
+            sample.gpu_ms = gpu;
+            history.push(sample);
+            stats_dirty = true;
+        }
+        // The stats panel: redrawn once per second.
+        if stats_on && stats_dirty {
+            stats_dirty = false;
+            if stats_view.is_none() {
+                match xr.ensure_panel(UiPanel::Stats, STATS_PX.0, STATS_PX.1).and_then(|(images, format, srgb)|
+                    MenuRenderer::new(xr.vk(), format, srgb, STATS_PX, &images))
+                {
+                    Ok(r) => stats_view = Some((StatsView::new(STATS_PX, 1.5), r)),
+                    Err(e) => {
+                        warn!("stats panel: {e:#}");
+                        stats_on = false;
+                    }
+                }
+            }
+            if let Some((v, r)) = stats_view.as_mut() {
+                let canvas = converter.as_ref().map(|c| c.layout());
+                let mut summary = vec![match canvas {
+                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.width, l.height,
+                        l.tiles, asked.1, asked.0.0, asked.0.1),
+                    None => "No picture yet".to_owned(),
+                }];
+                if let Some(m) = mac_state(source.session().and_then(Session::session_flags)) {
+                    summary.push(format!("Mac's own display: {m}"));
+                }
+                let mut f = v.frame("Stats (last minute)", &summary, &history.charts(), 1.0);
+                if let Err(e) = xr.draw_panel(UiPanel::Stats, &mut |i| r.draw(i, &f.primitives, &mut f.textures_delta,
+                    f.pixels_per_point))
+                {
+                    warn!("stats panel: {e:#}");
+                }
+                f.discard();
+            }
+        }
     }
 
     if let Some((path, mut s)) = saved {
@@ -1265,6 +1363,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("scroll_speed", format!("{:.2}", args.scroll_speed * scroll_factor));
         s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
         s.set("reverse_scroll", scroll_reverse);
+        s.set("stats_panel", stats_on);
+        s.set("virtual_display_attributes", args.virtual_display_attributes);
         s.set_servers(&servers);
         s.set("layout", value_name(if arrangement.panels == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
         s.set("resolution", value_name(resolution));
@@ -1286,11 +1386,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
     }
     drop(menu);
+    drop(stats_view);
     drop(converter);
     if let Source::Live(live) = source
         && let Some(s) = live.session
     {
         s.shutdown();
+    }
+    if own_stats && let Some(p) = &args.stats_json {
+        let _ = std::fs::remove_file(p);
     }
     info!("done after {:.1} s", start.elapsed().as_secs_f32());
     Ok(())
@@ -1309,9 +1413,9 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
 
 #[allow(clippy::too_many_arguments)]
 fn log_second(second: &mut Instant, store: &TileStore, times: &DecodeTimes, frames: &mut u32, wanted: &mut u32,
-    drawn: &mut u32, draw_ms: &mut Vec<f32>, gpu_ms: &mut Vec<f32>) {
+    drawn: &mut u32, draw_ms: &mut Vec<f32>, gpu_ms: &mut Vec<f32>) -> Option<(f32, f32)> {
     if second.elapsed() < Duration::from_secs(1) {
-        return;
+        return None;
     }
     *second = Instant::now();
     let pics = store.take_counts();
@@ -1323,9 +1427,11 @@ fn log_second(second: &mut Instant, store: &TileStore, times: &DecodeTimes, fram
     info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | draw cpu ms p50 {:.1} \
         p95 {:.1} | gpu ms p50 {:.1} p95 {:.1} | decode ms p50/p95/max per tile [{}]", q(draw_ms, 0.5),
         q(draw_ms, 0.95), q(gpu_ms, 0.5), q(gpu_ms, 0.95), dec.join(", "));
+    let out = (pics.iter().copied().min().map_or(f32::NAN, |p| p as f32), q(gpu_ms, 0.5));
     gpu_ms.clear();
     *frames = 0;
     *wanted = 0;
     *drawn = 0;
     draw_ms.clear();
+    Some(out)
 }
