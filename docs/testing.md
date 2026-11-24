@@ -111,6 +111,10 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | Keyboard layouts | `screenpane-hid`: `keymap::tests` |
 | pippin protocol, RTP, reconnect policy | pippin's own tests (compiled by `pippin-core`) |
 
+Seen once (2026-11-24): `launcher_starts_on_the_connect_page` failed when the suite ran about 10 s after a live
+ScreenPane session was stopped; it passed alone and in the next full run. Probably SteamVR still ending the old
+session. If it happens again, keep the run log it prints.
+
 `tools/container.sh test` runs the same tests in the build container (GPU on lavapipe; the XR and audio tests
 print SKIPPED there).
 
