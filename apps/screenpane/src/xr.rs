@@ -23,6 +23,8 @@ use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConf
     Vec3, rotate_y};
 use screenpane_render::menu::MenuRenderer;
 use screenpane_ui::{Action, Menu, MenuState};
+
+use crate::settings::Settings;
 use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
 use tracing::{debug, info, warn};
 
@@ -94,6 +96,13 @@ pub struct XrArgs {
     /// Background behind the screen: the room (passthrough, if SteamVR offers it) or black.
     #[arg(long, value_enum, default_value_t = Background::Passthrough)]
     pub background: Background,
+    /// Saved settings file (default `~/.config/screenpane/settings.conf`). Options you do not type come from it;
+    /// it is written when the app ends. It never holds the password.
+    #[arg(long)]
+    pub settings: Option<PathBuf>,
+    /// Do not read or write the settings file.
+    #[arg(long)]
+    pub no_settings: bool,
     /// Start with the menu open (the left controller's menu button opens and closes it).
     #[arg(long)]
     pub menu_open: bool,
@@ -275,7 +284,53 @@ impl Live {
     }
 }
 
-pub fn main(args: XrArgs) -> Result<()> {
+/// Fills the options the user did not type (`typed` says which they did) from the saved settings.
+pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings) {
+    use clap::ValueEnum;
+    fn pick<T: ValueEnum>(s: &Settings, key: &str) -> Option<T> {
+        s.get_str(key).and_then(|v| T::from_str(v, true).ok())
+    }
+    let num = |key: &str, field: &mut f32| {
+        if !typed(key) && let Some(v) = s.get::<f32>(key).filter(|v| v.is_finite()) {
+            *field = v;
+        }
+    };
+    num("width_m", &mut a.width_m);
+    num("distance_m", &mut a.distance_m);
+    num("height_m", &mut a.height_m);
+    if !typed("layout") && let Some(v) = pick(s, "layout") {
+        a.layout = v;
+    }
+    if !typed("resolution") && let Some(v) = pick(s, "resolution") {
+        a.resolution = v;
+    }
+    if !typed("background") && let Some(v) = pick(s, "background") {
+        a.background = v;
+    }
+    if !typed("curtain") && let Some(v) = pick(s, "curtain") {
+        a.session.curtain = v;
+    }
+    for (key, field) in [("keyboard_layout", &mut a.keyboard_layout), ("keyboard_variant", &mut a.keyboard_variant)] {
+        if !typed(key) && let Some(v) = s.get_str(key) {
+            *field = v.to_owned();
+        }
+    }
+    if a.clip_dir.is_none() {
+        if a.host.is_none() {
+            a.host = s.get_str("host").map(str::to_owned);
+        }
+        if a.user.is_none() {
+            a.user = s.get_str("user").map(str::to_owned);
+        }
+    }
+}
+
+/// The name clap uses for a value (`dual`, `passthrough`, ...).
+fn value_name<T: clap::ValueEnum>(v: T) -> String {
+    v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
+}
+
+pub fn main(args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -750,6 +805,29 @@ pub fn main(args: XrArgs) -> Result<()> {
         log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
     }
 
+    if let Some((path, mut s)) = saved {
+        s.set("width_m", format!("{:.3}", arrangement.width_m / arrangement.panels as f32));
+        s.set("distance_m", format!("{:.3}", arrangement.distance_m));
+        s.set("height_m", format!("{:.3}", arrangement.height_m));
+        s.set("layout", value_name(if arrangement.panels == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
+        s.set("resolution", value_name(resolution));
+        s.set("background", value_name(background));
+        s.set("curtain", value_name(if curtain_on { crate::Curtain::On } else { crate::Curtain::Off }));
+        s.set("keyboard_layout", &args.keyboard_layout);
+        s.set("keyboard_variant", &args.keyboard_variant);
+        if matches!(source, Source::Live(_)) {
+            if let Some(h) = &args.host {
+                s.set("host", h);
+            }
+            if let Some(u) = &args.user {
+                s.set("user", u);
+            }
+        }
+        match s.save(&path) {
+            Ok(()) => info!("settings saved to {}", path.display()),
+            Err(e) => warn!("settings: {e:#}"),
+        }
+    }
     drop(menu);
     drop(converter);
     if let Source::Live(live) = source

@@ -87,6 +87,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
 | The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
+| Saved settings | `apps/screenpane/src/settings.rs` tests (never a password) |
 | Menu: actions, GPU drawing, in XR | `screenpane-ui` tests; `screenpane-render/tests/menu.rs`; `core_xr.rs` (`--menu-open`) |
 | Whole frames only | `screenpane-decode`: `assembly_*` |
 | Pointer and clicks | `screenpane-input`: click, freeze, drag, filter, mouse tests |
@@ -101,6 +102,10 @@ print SKIPPED there).
 - `--layout single|dual`: one screen, or one wide display on two screens (asks for 7680x2160; unverified).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
+- Saved settings: `~/.config/screenpane/settings.conf` (`--settings PATH`, `--no-settings`). Written when the app
+  ends: screen size, distance and height, layout, resolution, background, curtain, keyboard layout, and the
+  Mac's host and account name (never the password). Options you type win. So after one run,
+  `tools/frame.sh run xr` alone connects to the same Mac with the same setup.
 - In XR: the left controller's menu button opens the menu (`--menu-open` starts with it open);
   grip on a screen moves it; grip + stick up/down: farther/closer; grip + stick left/right: smaller/bigger;
   grip + stick click: back in front of you.

@@ -7,6 +7,7 @@
 //! The password is read from the terminal only. It is never accepted as an argument or environment variable,
 //! never logged and never written to disk (AGENTS.md).
 
+mod settings;
 mod stats;
 mod xr;
 
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossbeam_channel::{Receiver, unbounded};
 use pippin_core::proto::handshake::SessionMode;
 use pippin_core::proto::messages::DisplayRequest;
@@ -35,6 +36,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Built once at start-up: the size of the xr variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Connect and log decode stats (no picture).
@@ -190,7 +193,8 @@ pub fn session_config(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(ses
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let level = match cli.verbose {
         0 => "info",
         1 => "debug",
@@ -201,6 +205,22 @@ fn main() -> Result<()> {
         .init();
     match cli.cmd {
         Cmd::Stats(a) => stats::main(a),
-        Cmd::Xr(a) => xr::main(a),
+        Cmd::Xr(mut a) => {
+            let sub = matches.subcommand_matches("xr").expect("xr arguments");
+            let typed = |id: &str| sub.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+            let saved = if a.no_settings {
+                None
+            } else {
+                a.settings.clone().or_else(settings::Settings::default_path).map(|p| {
+                    let s = settings::Settings::load(&p);
+                    (p, s)
+                })
+            };
+            if let Some((p, s)) = &saved {
+                info!("settings: {}", p.display());
+                xr::apply_settings(&mut a, &typed, s);
+            }
+            xr::main(a, saved)
+        }
     }
 }

@@ -25,10 +25,17 @@ It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's lib
 - Keyboard: SteamVR overlay keyboard or a Bluetooth keyboard (decide after a test).
 - Done when: you can use the Mac from the Frame without taking the headset off.
 
-## M3 — like visionOS (later)
-- Two virtual displays, curved (cylinder) layer, size and distance control, audio.
+## M3 — like visionOS (built 2026-11-23/24; headset checks open)
+Built (details: `docs/m3-research.md`, `docs/testing.md`): steady controller clicks, Bluetooth/USB keyboard and
+mouse (any xkb layout), share or separate session, curtain on/off, passthrough, audio, move/resize screens with the
+grip, one or two screens (one wide display), fixed or dynamic resolution, reconnect, the Mac's cursor shapes, a
+menu in XR, saved settings, and a core test suite that runs on the Frame unattended (`tools/frame-test.sh`).
+Open:
+- Headset and live checks with the user (`docs/handover-m3.md`, "Next steps").
+- Curved screen: the Frame's SteamVR has no cylinder layer; would need our own rendering.
 - Loss: test `--after-loss conceal`, Wi-Fi 6E/7 close to the router.
-- Packaging: shows in the Frame's library and starts in XR (non-Steam shortcut first; Flatpak if it can reach SteamVR).
+- Packaging: start from the Frame's library (non-Steam shortcut first; Flatpak if it can reach SteamVR). Needs the
+  password typed in XR (menu + keyboard) instead of the terminal.
 
 ## XR stack and fallback
 - Default: all Rust, `openxr` + `ash` (+ maybe `egui` for menus), as in ADR 0002.

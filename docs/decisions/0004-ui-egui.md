@@ -9,8 +9,7 @@ see it in the headset and accept it.
   Vulkan image we write (`screenpane-render`).
 - The controller ray already gives a hit point on a quad (`screenpane-input`, M2).
 - `egui-ash-renderer` 0.13.0 (MIT, https://github.com/adrien-ben/egui-ash-renderer) renders egui with ash into
-  Vulkan images we own (from `cargo info` in the build container, 2026-11-23). Whether its ash version matches
-  our ash 0.38 is unverified.
+  Vulkan images we own. Checked 2026-11-24 with `cargo tree`: it uses ash 0.38 (ours) and egui 0.36.
 - Fallback named in `docs/plan.md`: StereoKit (stereokit-rust). It brings its own UI and hand/controller
   interaction, but also its own renderer and session. License, aarch64 support and 4K texture use are not
   checked.

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Saved settings: what the user chose last time (screen size and place, layout, keyboard layout, the Mac's host
+//! and account name), in `~/.config/screenpane/settings.conf` as `key = value` lines. Never a password or any other
+//! secret (AGENTS.md). A command-line option always wins over a saved value.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use tracing::warn;
+
+/// Keys that must never be saved, whatever a caller does.
+const NEVER: [&str; 3] = ["password", "pass", "secret"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings(BTreeMap<String, String>);
+
+impl Settings {
+    /// `$XDG_CONFIG_HOME/screenpane/settings.conf`, else `~/.config/screenpane/settings.conf`.
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("screenpane").join("settings.conf"))
+    }
+
+    /// Reads the file; a missing file gives no settings. Bad lines are skipped.
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                warn!("settings {}: {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut map = BTreeMap::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match line.split_once('=') {
+                Some((k, v)) if !k.trim().is_empty() && !NEVER.contains(&k.trim()) => {
+                    map.insert(k.trim().to_owned(), v.trim().to_owned());
+                }
+                _ => warn!("settings line {}: not `key = value`", n + 1),
+            }
+        }
+        Self(map)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# ScreenPane settings, written when the app ends. Command-line options win.\n");
+        for (k, v) in &self.0 {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        out
+    }
+
+    pub fn get<T: FromStr>(&self, key: &str) -> Option<T> {
+        let v = self.0.get(key)?;
+        let parsed = v.parse().ok();
+        if parsed.is_none() {
+            warn!("settings: bad value for {key}: {v:?}");
+        }
+        parsed
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    pub fn set(&mut self, key: &str, value: impl std::fmt::Display) {
+        if NEVER.contains(&key) {
+            return;
+        }
+        let v = value.to_string();
+        if v.contains('\n') {
+            return;
+        }
+        self.0.insert(key.to_owned(), v);
+    }
+
+    /// Writes the file (a temporary file, then a rename, so a crash never leaves half a file).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let tmp = path.with_extension("conf.tmp");
+        std::fs::write(&tmp, self.to_text()).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_bad_lines() {
+        let mut s = Settings::default();
+        s.set("width_m", 1.25f32);
+        s.set("layout", "dual");
+        let text = s.to_text();
+        let back = Settings::parse(&format!("{text}\nnot a setting\n# comment\n = x\n"));
+        assert_eq!(back, s);
+        assert_eq!(back.get::<f32>("width_m"), Some(1.25));
+        assert_eq!(back.get_str("layout"), Some("dual"));
+        assert_eq!(back.get::<f32>("layout"), None, "bad value");
+        assert_eq!(back.get::<f32>("missing"), None);
+    }
+
+    #[test]
+    fn never_keeps_a_password() {
+        let mut s = Settings::default();
+        s.set("password", "hunter2");
+        s.set("note", "two\nlines");
+        assert!(s.to_text().lines().all(|l| l.starts_with('#')), "{}", s.to_text());
+        assert_eq!(Settings::parse("password = x\nuser = me\n").get_str("password"), None);
+    }
+
+    #[test]
+    fn saves_and_loads_a_file() {
+        let dir = std::env::temp_dir().join(format!("screenpane-settings-{}", std::process::id()));
+        let path = dir.join("settings.conf");
+        assert_eq!(Settings::load(&path), Settings::default(), "missing file: no settings");
+        let mut s = Settings::default();
+        s.set("distance_m", 2.0f32);
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

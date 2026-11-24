@@ -43,7 +43,7 @@ fn xr_app_shows_the_test_streams() {
     let snap = dir.join("snap.ppm");
     let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
         .args(["xr", "--clip-dir"]).arg(root.join("fixtures/tiles-1080p"))
-        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open"])
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open", "--no-settings"])
         .arg("--snapshot").arg(&snap)
         .env("NO_COLOR", "1")
         .output()

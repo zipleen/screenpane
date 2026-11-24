@@ -111,19 +111,21 @@ Session 4 (2026-11-24): move/resize screens with the controller, `--layout dual`
 `--resolution dynamic`, `--audio`, `--reconnect`, Mac cursor shapes, core suite (`tools/frame-test.sh`, all
 pass on the Frame unattended).
 
+Session 4, later (2026-11-24): menu in XR (`screenpane-ui`, `MenuRenderer`, left menu button, `--menu-open`),
+saved settings (`~/.config/screenpane/settings.conf`), reconnect, Mac cursor shapes. Core suite passes on the
+Frame (all crates; XR test opens the menu).
+
 ## Next steps, in order
-1. Live checks with the user: clicks (tune `PointerConfig`), passthrough, `--curtain off`, sound, cursor shape
-   size, reconnect (turn Wi-Fi off and on), `--layout dual` (does macOS accept 7680x2160?), dynamic resolution,
-   Bluetooth keyboard and mouse.
-2. Menus (ADR 0004, still proposed): connect, layout, curtain, size, without command-line options.
-3. Saved settings (not secrets): layout, screen place and size, keyboard layout.
-4. Start from the Frame's library (no terminal): needs password entry in XR (menu + keyboard).
-5. Rebuild the container image (Dockerfile change).
+1. Live checks with the user: clicks (tune `PointerConfig`), the menu (readable? reachable?), passthrough,
+   `--curtain off`, sound, cursor shape size, reconnect (Wi-Fi off and on), two screens (does macOS take
+   7680x2160?), dynamic resolution, Bluetooth keyboard and mouse.
+2. Password in XR (a menu field typed with the Bluetooth keyboard), then a launcher in the Frame's library.
+3. Rebuild the container image (Dockerfile change).
 
 ## Needs the user
 - Push branch `screenpane` of the pippin fork (`cd vendor/pippin && git push -u origin screenpane`) before
   pushing this repo: the submodule points at commit 284b3a8 there.
-- Accept ADRs 0004 and 0006 (or change them).
+- Accept ADR 0004 (menus) and egui's font licences (Ubuntu Font Licence, OFL), or ask for another font.
 - Headset checks from M1/M2 (picture, cursor dot, controller profile name).
 - Live run with the password: also check the cursor question (does the Mac's own mouse show on the virtual
   display?), and try a request larger than 3840x2160 once pippin allows it.
