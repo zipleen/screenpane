@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle};
 use openxr as xr;
-use screenpane_input::{Hand, Quat, Ray, Vec3};
+use screenpane_input::{Hand, Quat, Ray, Screen, Vec3};
 use screenpane_render::VkContext;
 use tracing::{debug, info, warn};
 
@@ -28,26 +28,17 @@ pub enum Status {
     Exit,
 }
 
-/// Where the screen floats, in the LOCAL space (origin: the head position when the app started).
-#[derive(Clone, Copy, Debug)]
-pub struct Placement {
-    /// Width of the screen in metres; the height follows the picture's aspect ratio.
-    pub width_m: f32,
-    /// Distance in front of the start position, in metres.
-    pub distance_m: f32,
-    /// Height of the screen centre relative to the start position, in metres.
-    pub height_m: f32,
-}
-
 /// Size of the cursor image in pixels.
 const CURSOR_PX: u32 = 64;
 
 /// What to show this frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FrameInput {
-    pub placement: Placement,
-    /// Pointer on the screen as (u, v) in 0..1 (v down); None hides the cursor.
-    pub cursor: Option<(f32, f32)>,
+    /// The panels (in the LOCAL space: origin at the head position when the app started), each showing its part
+    /// of the canvas.
+    pub panels: Vec<Screen>,
+    /// The cursor: point in space and the yaw of the panel it is on; None hides it.
+    pub cursor: Option<(Vec3, f32)>,
     /// Cursor diameter in metres.
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
@@ -65,6 +56,8 @@ pub struct FrameInfo {
     pub hands: [Hand; 2],
     /// Seconds since the previous frame's predicted display time.
     pub dt: f32,
+    /// Head pose (the view space), looking down its -Z.
+    pub head: Option<Ray>,
 }
 
 /// Controller actions: aim pose, trigger (select), second button, thumbstick. Subaction paths: left, right.
@@ -76,6 +69,9 @@ struct Controls {
     select_value: xr::Action<f32>,
     secondary: xr::Action<bool>,
     scroll: xr::Action<xr::Vector2f>,
+    /// Grip (move the screen) and thumbstick click (recentre).
+    squeeze: xr::Action<f32>,
+    stick_click: xr::Action<bool>,
     hands: [xr::Path; 2],
     aim_spaces: [xr::Space; 2],
 }
@@ -90,6 +86,8 @@ impl Controls {
         let select_value = set.create_action::<f32>("click_value", "Click pressure", &hands)?;
         let secondary = set.create_action::<bool>("right_click", "Right click", &hands)?;
         let scroll = set.create_action::<xr::Vector2f>("scroll", "Scroll", &hands)?;
+        let squeeze = set.create_action::<f32>("grip", "Move the screen", &hands)?;
+        let stick_click = set.create_action::<bool>("recentre", "Recentre", &hands)?;
 
         // Profiles SteamVR can map to most controllers. On the Steam Frame SteamVR uses oculus/touch_controller
         // (logged 2026-11-23). A profile the runtime rejects is skipped.
@@ -113,6 +111,9 @@ impl Controls {
             xr::Binding::new(&select_value, p(r, "trigger/value")?),
             xr::Binding::new(&secondary, p(l, "b/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
             xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
+            xr::Binding::new(&squeeze, p(l, "squeeze/value")?), xr::Binding::new(&squeeze, p(r, "squeeze/value")?),
+            xr::Binding::new(&stick_click, p(l, "thumbstick/click")?),
+            xr::Binding::new(&stick_click, p(r, "thumbstick/click")?),
         ])?;
         suggest("/interaction_profiles/oculus/touch_controller", &[
             xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
@@ -121,13 +122,16 @@ impl Controls {
             xr::Binding::new(&select_value, p(r, "trigger/value")?),
             xr::Binding::new(&secondary, p(l, "y/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
             xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
+            xr::Binding::new(&squeeze, p(l, "squeeze/value")?), xr::Binding::new(&squeeze, p(r, "squeeze/value")?),
+            xr::Binding::new(&stick_click, p(l, "thumbstick/click")?),
+            xr::Binding::new(&stick_click, p(r, "thumbstick/click")?),
         ])?;
         session.attach_action_sets(&[&set])?;
         let aim_spaces = [
             aim.create_space(session, hands[0], xr::Posef::IDENTITY)?,
             aim.create_space(session, hands[1], xr::Posef::IDENTITY)?,
         ];
-        Ok(Self { set, aim, select, select_value, secondary, scroll, hands, aim_spaces })
+        Ok(Self { set, aim, select, select_value, secondary, scroll, squeeze, stick_click, hands, aim_spaces })
     }
 
     fn read(&self, session: &xr::Session<xr::Vulkan>, base: &xr::Space, time: xr::Time) -> Result<[Hand; 2]> {
@@ -153,6 +157,11 @@ impl Controls {
             hand.secondary = sec.is_active && sec.current_state;
             let scr = self.scroll.state(session, sub)?;
             hand.scroll = if scr.is_active { scr.current_state.y } else { 0.0 };
+            hand.stick_x = if scr.is_active { scr.current_state.x } else { 0.0 };
+            let sq = self.squeeze.state(session, sub)?;
+            hand.squeeze = if sq.is_active { sq.current_state } else { 0.0 };
+            let sc = self.stick_click.state(session, sub)?;
+            hand.stick_click = sc.is_active && sc.current_state;
         }
         Ok(out)
     }
@@ -174,6 +183,8 @@ pub struct Xr {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::Vulkan>,
     space: xr::Space,
+    /// The head (VIEW reference space).
+    view_space: xr::Space,
     /// Environment blend modes the runtime offers, in its order of preference.
     blend_modes: Vec<xr::EnvironmentBlendMode>,
     vk: VkContext,
@@ -201,6 +212,8 @@ impl Xr {
         if !available.khr_vulkan_enable2 {
             bail!("the OpenXR runtime has no XR_KHR_vulkan_enable2");
         }
+        info!("curved layer (XR_KHR_composition_layer_cylinder): {}",
+            if available.khr_composition_layer_cylinder { "available" } else { "not available" });
         let mut ext = xr::ExtensionSet::default();
         ext.khr_vulkan_enable2 = true;
         let instance = entry.create_instance(
@@ -275,6 +288,7 @@ impl Xr {
             })
         }.context("creating the OpenXR session")?;
         let space = session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
+        let view_space = session.create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
         let formats: Vec<i64> = session.enumerate_swapchain_formats()?.into_iter().map(|f| f as i64).collect();
         debug!("swapchain formats: {formats:?}");
         let controls = Controls::new(&instance, &session)
@@ -282,7 +296,7 @@ impl Xr {
             .ok();
 
         Ok(Self {
-            instance, session, waiter, stream, space, blend_modes, vk: vk_ctx, running: false, exiting: false,
+            instance, session, waiter, stream, space, view_space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
             cursor: None, clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
@@ -440,9 +454,9 @@ impl Xr {
     /// One XR frame. If `draw` is given and the runtime wants a frame (or `input.force`), a swapchain image is
     /// acquired and passed to it as `(image, bgr)`; `draw` must submit its GPU work before it returns. The quad is
     /// shown once any image was drawn; the cursor dot is drawn on top of it at `input.cursor`.
-    pub fn frame(&mut self, input: FrameInput, draw: Option<&mut dyn FnMut(vk::Image, bool) -> Result<()>>)
+    pub fn frame(&mut self, input: &FrameInput, draw: Option<&mut dyn FnMut(vk::Image, bool) -> Result<()>>)
         -> Result<FrameInfo> {
-        let (placement, force) = (input.placement, input.force);
+        let force = input.force;
         if input.cursor.is_some()
             && let Err(e) = self.ensure_cursor()
         {
@@ -460,6 +474,14 @@ impl Xr {
                 Ok(h) => info.hands = h,
                 Err(e) => debug!("reading controllers: {e}"),
             }
+        }
+        if let Ok(loc) = self.view_space.locate(&self.space, state.predicted_display_time)
+            && loc.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID
+                | xr::SpaceLocationFlags::ORIENTATION_VALID)
+        {
+            let (p, o) = (loc.pose.position, loc.pose.orientation);
+            info.head = Some(Ray { position: Vec3 { x: p.x, y: p.y, z: p.z },
+                orientation: Quat { x: o.x, y: o.y, z: o.z, w: o.w } });
         }
         if (state.should_render || force)
             && let (Some(quad), Some(draw)) = (self.quad.as_mut(), draw)
@@ -511,37 +533,36 @@ impl Xr {
             .views(&proj_views));
 
         let quad = self.quad.as_ref().filter(|q| q.has_image && state.should_render);
-        let aspect = quad.map_or(9.0 / 16.0, |q| q.height as f32 / q.width as f32);
-        let screen = quad.map(|q| xr::CompositionLayerQuad::new()
-            .space(&self.space)
-            .eye_visibility(xr::EyeVisibility::BOTH)
-            .sub_image(xr::SwapchainSubImage::new()
-                .swapchain(&q.swapchain)
-                .image_array_index(0)
-                .image_rect(xr::Rect2Di {
-                    offset: xr::Offset2Di { x: 0, y: 0 },
-                    extent: xr::Extent2Di { width: q.width as i32, height: q.height as i32 },
-                }))
-            .pose(xr::Posef {
-                orientation: xr::Quaternionf::IDENTITY,
-                position: xr::Vector3f { x: 0.0, y: placement.height_m, z: -placement.distance_m },
-            })
-            .size(xr::Extent2Df { width: placement.width_m, height: placement.width_m * aspect }));
+        let yaw_quat = |yaw: f32| xr::Quaternionf { x: 0.0, y: (yaw / 2.0).sin(), z: 0.0, w: (yaw / 2.0).cos() };
+        let screens: Vec<xr::CompositionLayerQuad<'_, xr::Vulkan>> = match quad {
+            Some(q) => input.panels.iter().map(|p| {
+                let x0 = (p.u_range.0 * q.width as f32).round() as i32;
+                let x1 = (p.u_range.1 * q.width as f32).round() as i32;
+                xr::CompositionLayerQuad::new()
+                    .space(&self.space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(xr::SwapchainSubImage::new()
+                        .swapchain(&q.swapchain)
+                        .image_array_index(0)
+                        .image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di { x: x0, y: 0 },
+                            extent: xr::Extent2Di { width: x1 - x0, height: q.height as i32 },
+                        }))
+                    .pose(xr::Posef {
+                        orientation: yaw_quat(p.yaw),
+                        position: xr::Vector3f { x: p.center.x, y: p.center.y, z: p.center.z },
+                    })
+                    .size(xr::Extent2Df { width: p.width_m, height: p.height_m })
+            }).collect(),
+            None => Vec::new(),
+        };
         let cursor = match (input.cursor, self.cursor.as_ref(), quad) {
-            (Some((u, v)), Some(sc), Some(_)) => Some(xr::CompositionLayerQuad::new()
+            (Some((at, yaw)), Some(sc), Some(_)) => Some(xr::CompositionLayerQuad::new()
                 .space(&self.space)
                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                 .eye_visibility(xr::EyeVisibility::BOTH)
                 .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0).image_rect(small))
-                .pose(xr::Posef {
-                    orientation: xr::Quaternionf::IDENTITY,
-                    position: xr::Vector3f {
-                        x: (u - 0.5) * placement.width_m,
-                        y: placement.height_m + (0.5 - v) * placement.width_m * aspect,
-                        // 5 mm in front of the screen, so it is never hidden by it.
-                        z: -placement.distance_m + 0.005,
-                    },
-                })
+                .pose(xr::Posef { orientation: yaw_quat(yaw), position: xr::Vector3f { x: at.x, y: at.y, z: at.z } })
                 .size(xr::Extent2Df { width: input.cursor_m, height: input.cursor_m })),
             _ => None,
         };
@@ -550,7 +571,7 @@ impl Xr {
         if let Some(l) = &projection {
             layers.push(l);
         }
-        if let Some(l) = &screen {
+        for l in &screens {
             layers.push(l);
         }
         if let Some(l) = &cursor {

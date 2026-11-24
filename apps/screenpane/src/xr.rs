@@ -16,8 +16,9 @@ use pippin_core::video::decoder::{Layout, Picture};
 use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, TileStore, pin_current_thread};
 use screenpane_render::{CanvasLayout, Converter, PlaneData};
 use screenpane_hid::{Hid, HidEvent, HidOptions, KeyboardLayout};
-use screenpane_input::{Mouse, Pointer, PointerConfig, PointerEvent, Screen, Vec3};
-use screenpane_xr::{FrameInput, Placement, Status, Xr};
+use pippin_core::proto::messages::DisplayRequest;
+use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Surface};
+use screenpane_xr::{FrameInput, Status, Xr};
 use tracing::{info, warn};
 
 #[derive(clap::Args)]
@@ -35,8 +36,18 @@ pub struct XrArgs {
     pub user: Option<String>,
     #[arg(long, default_value_t = 5900)]
     pub port: u16,
-    #[arg(long, default_value = "3840x2160", value_parser = crate::parse_size)]
-    pub pixels: (u32, u32),
+    /// Virtual display size in backing pixels, WIDTHxHEIGHT (default: 3840x2160, or 7680x2160 with
+    /// `--layout dual`). With `--resolution dynamic`: the largest size asked for.
+    #[arg(long, value_parser = crate::parse_size)]
+    pub pixels: Option<(u32, u32)>,
+    /// fixed: ask for `--pixels` once. dynamic: the virtual display follows the screen size (resize it with
+    /// grip + stick left/right): a bigger screen shows more of the desktop, at the same text size.
+    #[arg(long, value_enum, default_value_t = Resolution::Fixed)]
+    pub resolution: Resolution,
+    /// single: one screen. dual: one wide virtual display shown as two screens side by side (asks the Mac for
+    /// 7680x2160; whether macOS allows more than 3840x2160 is not known yet).
+    #[arg(long, value_enum, default_value_t = LayoutKind::Single)]
+    pub layout: LayoutKind,
     #[arg(long, default_value_t = 2.0)]
     pub scale: f64,
     #[arg(long, default_value_t = 4)]
@@ -46,7 +57,8 @@ pub struct XrArgs {
     /// Stop after this many seconds; 0 runs until the session ends or Ctrl-C.
     #[arg(long, default_value_t = 0)]
     pub seconds: u64,
-    /// Screen width in metres.
+    /// Width of one screen in metres. In XR: hold the grip on a screen to move it; with the grip held, the stick
+    /// moves it away or closer (up/down) and resizes it (left/right); a stick click recentres it.
     #[arg(long, default_value_t = 1.8)]
     pub width_m: f32,
     /// Screen distance in metres.
@@ -91,6 +103,18 @@ pub struct XrArgs {
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    Fixed,
+    Dynamic,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutKind {
+    Single,
+    Dual,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Devices {
     Auto,
     Off,
@@ -129,6 +153,21 @@ pub fn main(args: XrArgs) -> Result<()> {
         warn!("passthrough: the runtime has no ALPHA_BLEND blend mode; the background stays black");
     }
     let mut converter: Option<Converter> = None;
+    let panels = match args.layout {
+        LayoutKind::Single => 1,
+        LayoutKind::Dual => 2,
+    };
+    let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: args.distance_m,
+        width_m: args.width_m * panels as f32, panels, gap_m: 0.02 };
+    let max_pixels = args.pixels.unwrap_or((3840 * panels, 2160));
+    if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
+        DisplayRequest::set_max_backing(max_pixels.0, max_pixels.1);
+    }
+    let fit = |(w, h): (u32, u32)| (w.min(max_pixels.0), h.min(max_pixels.1));
+    let first_pixels = match args.resolution {
+        Resolution::Fixed => max_pixels,
+        Resolution::Dynamic => fit(arrangement.dynamic_pixels(args.scale as f32)),
+    };
 
     let (source, expected_tiles) = match &args.clip_dir {
         Some(dir) => {
@@ -156,7 +195,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                 host: args.host.clone().context("give a Mac host, or --clip-dir")?,
                 user: args.user.clone().context("give --user")?,
                 port: args.port,
-                pixels: args.pixels,
+                pixels: first_pixels,
                 scale: args.scale,
                 decode_threads: args.decode_threads,
                 session: args.session.clone(),
@@ -210,7 +249,10 @@ pub fn main(args: XrArgs) -> Result<()> {
     let mut last_pos: Option<(u16, u16)> = None;
     let mut keys_sent = 0u32;
 
-    let placement = Placement { width_m: args.width_m, distance_m: args.distance_m, height_m: args.height_m };
+    let mut mover = Mover::default();
+    // Dynamic resolution: the size last asked for, and when the screen size last changed.
+    let mut asked = first_pixels;
+    let mut resized_at: Option<Instant> = None;
     let start = Instant::now();
     let mut pending: Vec<Option<Picture>> = Vec::new();
     let mut second = Instant::now();
@@ -270,21 +312,14 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
         }
 
-        // Pointer: the right hand when it points at the screen, else the left one.
-        let screen = converter.as_ref().map(|c| {
-            let l = c.layout();
-            Screen {
-                center: Vec3 { x: 0.0, y: placement.height_m, z: -placement.distance_m },
-                width_m: placement.width_m,
-                height_m: placement.width_m * l.height as f32 / l.width as f32,
-                canvas: (l.width, l.height),
-            }
-        });
+        // The screens for this frame.
+        let screen: Option<Surface> = converter.as_ref().map(|c| arrangement.surface((c.layout().width,
+            c.layout().height)));
         // Keyboard and mouse: keys go to the Mac; the mouse moves the same pointer as the controller.
         if let Some(hid) = &hid {
             for ev in hid.events().try_iter() {
                 let mut pointer_ev: Vec<PointerEvent> = Vec::new();
-                match (ev, screen) {
+                match (ev, screen.as_ref()) {
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
                         if let Source::Live(session) = &source {
@@ -312,14 +347,24 @@ pub fn main(args: XrArgs) -> Result<()> {
                 }
             }
         }
-        let cursor = screen.and_then(|s| {
+        let cursor = screen.as_ref().and_then(|s| {
             let pos = last_pos?;
             let aimed = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
             let moused = mouse_used.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-            (aimed || moused).then(|| (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32))
+            if !(aimed || moused) || mover.grabbing().is_some() {
+                return None;
+            }
+            let uv = (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32);
+            // 5 mm in front of the screen, so it is never hidden by it.
+            s.locate(uv, 0.005).map(|(i, p)| (p, s.panels[i].yaw))
         });
-        let frame_input = FrameInput { placement, cursor, cursor_m: 0.012 * placement.distance_m / 1.5,
-            force: args.always_draw, passthrough: args.background == Background::Passthrough };
+        let frame_input = FrameInput {
+            panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
+            cursor,
+            cursor_m: 0.012 * arrangement.distance_m / 1.5,
+            force: args.always_draw,
+            passthrough: args.background == Background::Passthrough,
+        };
 
         let has_new = pending.iter().any(Option::is_some);
         let info = match converter.as_mut() {
@@ -327,7 +372,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                 let pending = &mut pending;
                 let draw_ms = &mut draw_ms;
                 let gpu_ms = &mut gpu_ms;
-                xr.frame(frame_input, Some(&mut |image, bgr| {
+                xr.frame(&frame_input, Some(&mut |image, bgr| {
                     let t0 = Instant::now();
                     conv.wait_idle()?;
                     if let Some(ms) = conv.take_gpu_ms() {
@@ -350,12 +395,38 @@ pub fn main(args: XrArgs) -> Result<()> {
                     Ok(())
                 }))?
             }
-            _ => xr.frame(frame_input, None)?,
+            _ => xr.frame(&frame_input, None)?,
         };
-        if let Some(s) = screen {
+        if let Some(s) = &screen {
             last_hands = info.hands;
+            let before = arrangement;
+            if mover.update(&mut arrangement, s, &info.hands, info.head.as_ref(), info.dt)
+                && arrangement.width_m != before.width_m
+            {
+                resized_at = Some(Instant::now());
+            }
+        }
+        // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
+        if args.resolution == Resolution::Dynamic
+            && let (Some(t), Source::Live(session)) = (resized_at, &source)
+            && t.elapsed() >= Duration::from_millis(700)
+            && mover.grabbing().is_none()
+        {
+            resized_at = None;
+            let want = fit(arrangement.dynamic_pixels(args.scale as f32));
+            if want != asked {
+                let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
+                info!("dynamic resolution: asking for {}x{} points ({}x{} pixels)", req.width, req.height,
+                    want.0, want.1);
+                if session.resize(req) {
+                    asked = want;
+                }
+            }
+        }
+        // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
+        if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none()) {
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
-            for mut ev in pointer.update(&s, &info.hands[active], info.dt) {
+            for mut ev in pointer.update(s, &info.hands[active], info.dt) {
                 ev.buttons |= mouse.buttons();
                 mouse.follow((ev.x, ev.y));
                 last_pos = Some((ev.x, ev.y));

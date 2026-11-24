@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Core test, end to end: the real app (`screenpane xr`) in XR with the committed test streams
+//! (`fixtures/tiles-1080p`), nobody wearing the headset (`--always-draw`). It checks that the app starts an XR
+//! session, decodes and draws the tiles, submits passthrough, stops by itself, and that the converted picture
+//! (`--snapshot`) shows each tile's colour in the right place.
+//!
+//! Needs SteamVR (the Frame), so it runs only with `SCREENPANE_XR_TEST=1` (`tools/frame-test.sh` sets it).
+//! Elsewhere it prints SKIPPED and passes.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Tile colours of the fixtures (`tools/make-fixtures.sh`), top to bottom.
+const COLOURS: [[u8; 3]; 4] = [[0xC8, 0x28, 0x28], [0x28, 0xA0, 0x3C], [0x28, 0x46, 0xC8], [0xDC, 0xC8, 0x3C]];
+const TILE_HEIGHT: usize = 272;
+
+fn read_ppm(path: &std::path::Path) -> (usize, usize, Vec<u8>) {
+    let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // "P6\n<w> <h>\n255\n" then RGB bytes (apps/screenpane/src/xr.rs, write_ppm).
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 {
+        let end = at + data[at..].iter().position(|b| b.is_ascii_whitespace()).expect("PPM header");
+        fields.push(String::from_utf8_lossy(&data[at..end]).into_owned());
+        at = end + 1;
+    }
+    assert_eq!(fields[0], "P6");
+    let (w, h): (usize, usize) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+    let rgb = data[at..].to_vec();
+    assert_eq!(rgb.len(), w * h * 3, "PPM size");
+    (w, h, rgb)
+}
+
+#[test]
+fn xr_app_shows_the_test_streams() {
+    if std::env::var("SCREENPANE_XR_TEST").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: needs SteamVR; run on the Frame with SCREENPANE_XR_TEST=1 (tools/frame-test.sh)");
+        return;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("screenpane-core-xr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("snap.ppm");
+    let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
+        .args(["xr", "--clip-dir"]).arg(root.join("fixtures/tiles-1080p"))
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off"])
+        .arg("--snapshot").arg(&snap)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("running screenpane");
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "screenpane failed ({}):\n{log}", out.status);
+    for want in ["canvas layout", "submitting blend mode ALPHA_BLEND", "snapshot saved", "done after"] {
+        assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
+    }
+    let drawn: u32 = log.lines()
+        .filter_map(|l| l.split("drawn ").nth(1)?.split(')').next()?.trim().parse::<u32>().ok())
+        .sum();
+    assert!(drawn >= 60, "only {drawn} frames drawn in 6 s:\n{log}");
+
+    let (w, h, rgb) = read_ppm(&snap);
+    assert_eq!((w, h), (1920, 4 * TILE_HEIGHT), "canvas size");
+    for (tile, colour) in COLOURS.iter().enumerate() {
+        // Corners of each tile, away from the moving white square and the black square.
+        for (x, y) in [(10, tile * TILE_HEIGHT + 10), (1700, tile * TILE_HEIGHT + 250)] {
+            let i = (y * w + x) * 3;
+            let px = [rgb[i], rgb[i + 1], rgb[i + 2]];
+            assert!(px.iter().zip(colour).all(|(a, b)| a.abs_diff(*b) <= 4),
+                "tile {tile} at ({x}, {y}) is {px:?}, expected {colour:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,6 +1,6 @@
 # 0006 Two screens: one wide canvas shown as two panels
 
-Status: proposed 2026-11-23 (not yet decided by the user).
+Status: accepted 2026-11-24 (user asked for "the 1 or 2 screens" option). Option 1 built: `--layout dual`.
 
 ## Context
 - User, 2026-11-23: two 4K screens, for more space.
@@ -21,16 +21,16 @@ Status: proposed 2026-11-23 (not yet decided by the user).
 ## Decision
 Try these in order:
 1. One wide canvas (for example 7680x2160) in one session, shown as two angled panels: two quad layers with
-   different `imageRect`s of one swapchain. Needs an upstream pippin change to make `MAX_BACKING`
-   configurable, and a live test of what the Mac accepts.
+   different `imageRect`s of one swapchain. pippin change: `DisplayRequest::set_max_backing` (commit 8891dfc on
+   our branch, ADR 0007). What the Mac accepts is still to test live.
 2. Two sessions. Needs configurable media ports in pippin (upstream), and the Mac must allow two High
    Performance sessions at once (unverified; probably not).
 3. One 4K canvas split over two panels. Easy, but no extra pixels. Use it only to test the layout code.
 
 The layout code is general: N panels on an arc, each a sub-rectangle of the canvas, hit test by yaw, and a
 `Surface` trait so `Pointer` works with one screen or many (`screenpane-input`). App option
-`--layout single|dual`. Also log whether `XR_KHR_composition_layer_cylinder` exists on the Frame's SteamVR (a
-curved panel); not checked yet.
+`--layout single|dual`. `XR_KHR_composition_layer_cylinder` is not available on the Frame's SteamVR (logged 2026-11-24), so a
+curved panel would need our own rendering.
 
 ## Consequences
 - Option 1 is the same as the visionOS approach (one wider display). A 7680x2160 canvas is twice the decode

@@ -23,7 +23,7 @@ use pippin_core::rtp::assembler::HoldMode;
 use pippin_core::rtp::rtcp::Recovery;
 use pippin_core::session::{self, AfterLoss, Event, Fps, OperatingPoint, Session};
 use pippin_core::video::decoder::DecoderKind;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser)]
 #[command(version, about = "Mac screen sharing (Apple High Performance mode) on the Steam Frame")]
@@ -79,6 +79,15 @@ pub struct SessionArgs {
     /// Text on the Mac's lock screen while the curtain is on.
     #[arg(long, default_value = "")]
     pub curtain_note: String,
+    /// The Mac's sound on the Frame's speakers (AAC-ELD through libfdk-aac). off: the Mac sends no sound.
+    #[arg(long, value_enum, default_value_t = Toggle::On)]
+    pub audio: Toggle,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    On,
+    Off,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +160,13 @@ pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, R
         op: Arc::new(parking_lot::Mutex::new(op)),
         stats_json,
         control_fifo: None,
-        audio: None,
+        audio: match mac.session.audio {
+            Toggle::On => pippin_core::audio::Player::new()
+                .inspect(|_| info!("audio on"))
+                .inspect_err(|e| warn!("no audio: {e:#}"))
+                .ok(),
+            Toggle::Off => None,
+        },
     };
     let (w, h) = mac.pixels;
     let request = DisplayRequest::for_pixels(w, h, mac.scale);

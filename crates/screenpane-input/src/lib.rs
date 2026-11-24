@@ -48,32 +48,94 @@ pub struct Ray {
     pub orientation: Quat,
 }
 
-/// The screen: a rectangle facing +Z (toward the user), centred at `center`, in the same space as the rays.
-#[derive(Clone, Copy, Debug)]
+/// Rotates `v` about +Y by `yaw` radians (positive turns -Z toward -X, to the left).
+pub fn rotate_y(v: Vec3, yaw: f32) -> Vec3 {
+    let (s, c) = yaw.sin_cos();
+    Vec3 { x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c }
+}
+
+/// One flat panel: a rectangle centred at `center`, turned by `yaw` about +Y (yaw 0 faces +Z, toward a user at
+/// the origin looking down -Z). It shows the canvas columns `u_range` (fractions, 0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub center: Vec3,
+    pub yaw: f32,
     pub width_m: f32,
     pub height_m: f32,
+    pub u_range: (f32, f32),
+}
+
+impl Screen {
+    /// Where the ray hits this panel: the point (in space) and the panel's own (u, v) in 0..1 (v grows down).
+    pub fn hit_local(&self, ray: &Ray) -> Option<(Vec3, (f32, f32))> {
+        let to_local = |v: Vec3| rotate_y(v, -self.yaw);
+        let d = to_local(ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 }));
+        let o = to_local(Vec3 { x: ray.position.x - self.center.x, y: ray.position.y - self.center.y,
+            z: ray.position.z - self.center.z });
+        if d.z >= -1e-6 {
+            return None; // parallel to the panel or pointing away from it
+        }
+        let t = -o.z / d.z;
+        if t <= 0.0 {
+            return None; // the panel is behind the controller
+        }
+        let (px, py) = (o.x + d.x * t, o.y + d.y * t);
+        let u = px / self.width_m + 0.5;
+        let v = 0.5 - py / self.height_m;
+        if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
+            return None;
+        }
+        let dw = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        let p = Vec3 { x: ray.position.x + dw.x * t, y: ray.position.y + dw.y * t, z: ray.position.z + dw.z * t };
+        Some((p, (u, v)))
+    }
+
+    /// The point in space for this panel's own (u, v), lifted `lift_m` toward the user.
+    pub fn point(&self, (u, v): (f32, f32), lift_m: f32) -> Vec3 {
+        let local = rotate_y(Vec3 { x: (u - 0.5) * self.width_m, y: (0.5 - v) * self.height_m, z: lift_m }, self.yaw);
+        Vec3 { x: self.center.x + local.x, y: self.center.y + local.y, z: self.center.z + local.z }
+    }
+}
+
+/// The canvas shown on one or more panels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Surface {
+    pub panels: Vec<Screen>,
     /// Canvas size in pixels.
     pub canvas: (u32, u32),
 }
 
-impl Screen {
-    /// Where the ray hits the screen, as (u, v) in 0..1 (v grows downward), or None if it misses or points away.
+impl Surface {
+    /// The whole canvas on one panel facing +Z, centred at `center`.
+    pub fn single(center: Vec3, width_m: f32, height_m: f32, canvas: (u32, u32)) -> Self {
+        Self { panels: vec![Screen { center, yaw: 0.0, width_m, height_m, u_range: (0.0, 1.0) }], canvas }
+    }
+
+    /// Where the ray hits: point in space, panel index and canvas (u, v).
+    pub fn hit_point(&self, ray: &Ray) -> Option<(Vec3, usize, (f32, f32))> {
+        self.panels.iter().enumerate().find_map(|(i, p)| {
+            let (pt, (u, v)) = p.hit_local(ray)?;
+            Some((pt, i, (p.u_range.0 + u * (p.u_range.1 - p.u_range.0), v)))
+        })
+    }
+
+    /// Canvas (u, v) where the ray hits, or None.
     pub fn hit(&self, ray: &Ray) -> Option<(f32, f32)> {
-        let d = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
-        if d.z >= -1e-6 {
-            return None; // parallel to the screen or pointing away from it
-        }
-        let t = (self.center.z - ray.position.z) / d.z;
-        if t <= 0.0 {
-            return None; // the screen is behind the controller
-        }
-        let px = ray.position.x + d.x * t;
-        let py = ray.position.y + d.y * t;
-        let u = (px - self.center.x) / self.width_m + 0.5;
-        let v = 0.5 - (py - self.center.y) / self.height_m;
-        ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some((u, v))
+        self.hit_point(ray).map(|(_, _, uv)| uv)
+    }
+
+    /// Size of the whole canvas in metres (panel widths added up), for distances on the canvas.
+    pub fn size_m(&self) -> (f32, f32) {
+        (self.panels.iter().map(|p| p.width_m).sum::<f32>().max(1e-3),
+            self.panels.first().map_or(1.0, |p| p.height_m))
+    }
+
+    /// The panel and point in space for canvas (u, v): where to draw the cursor.
+    pub fn locate(&self, (u, v): (f32, f32), lift_m: f32) -> Option<(usize, Vec3)> {
+        let (i, p) = self.panels.iter().enumerate()
+            .find(|(_, p)| u >= p.u_range.0 && u <= p.u_range.1)?;
+        let lu = (u - p.u_range.0) / (p.u_range.1 - p.u_range.0).max(1e-6);
+        Some((i, p.point((lu, v), lift_m)))
     }
 
     /// Canvas pixel for (u, v).
@@ -82,6 +144,152 @@ impl Screen {
         let x = (u * w as f32).clamp(0.0, (w.max(1) - 1) as f32);
         let y = (v * h as f32).clamp(0.0, (h.max(1) - 1) as f32);
         (x as u16, y as u16)
+    }
+}
+
+/// Where the screens are: `panels` panels side by side on an arc around the origin (the start position), each
+/// showing an equal part of the canvas, all facing the user.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    /// Direction of the middle of the arc, radians about +Y (0: straight ahead, -Z).
+    pub yaw: f32,
+    /// Height of the panel centres, metres.
+    pub height_m: f32,
+    /// Distance from the origin to the panels, metres.
+    pub distance_m: f32,
+    /// Width of the whole canvas, metres (each panel gets its share).
+    pub width_m: f32,
+    pub panels: u32,
+    /// Gap between panels, metres.
+    pub gap_m: f32,
+}
+
+impl Layout {
+    /// Mac points per metre of screen width for dynamic resolution: 1920 points on the default 1.8 m screen.
+    pub const POINTS_PER_M: f32 = 1920.0 / 1.8;
+
+    /// Dynamic resolution: the virtual display size in backing pixels for this layout. The text keeps its size
+    /// in metres, so a bigger screen shows more of the desktop. Each panel is 16:9. The caller fits it into the
+    /// host's cap (pippin `DisplayRequest::for_pixels`).
+    pub fn dynamic_pixels(&self, scale: f32) -> (u32, u32) {
+        let n = self.panels.max(1) as f32;
+        let w = self.width_m * Self::POINTS_PER_M * scale;
+        let h = w / n * 9.0 / 16.0;
+        let even = |v: f32| ((v / 2.0).round() as u32 * 2).max(2);
+        (even(w), even(h))
+    }
+
+    pub const MIN_DISTANCE_M: f32 = 0.4;
+    pub const MAX_DISTANCE_M: f32 = 6.0;
+    pub const MIN_WIDTH_M: f32 = 0.3;
+    pub const MAX_WIDTH_M: f32 = 8.0;
+
+    /// The panels for a canvas of this size (the height follows the canvas aspect ratio).
+    pub fn surface(&self, canvas: (u32, u32)) -> Surface {
+        let n = self.panels.max(1);
+        let w = self.width_m / n as f32;
+        let h = self.width_m * canvas.1 as f32 / canvas.0.max(1) as f32;
+        // Angle one panel (plus a gap) takes on the arc.
+        let step = 2.0 * ((w + self.gap_m) / 2.0 / self.distance_m).atan();
+        let panels = (0..n).map(|i| {
+            // Canvas left to right is the user's left to right: the first panel has the largest yaw (left).
+            let yaw = self.yaw + step * ((n - 1) as f32 / 2.0 - i as f32);
+            let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -self.distance_m }, yaw);
+            Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, width_m: w, height_m: h,
+                u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32) }
+        }).collect();
+        Surface { panels, canvas }
+    }
+}
+
+/// Moves and resizes the screens with a controller: hold the grip while pointing at a screen to move it (it
+/// follows the ray and keeps facing you); while holding, the stick pushes it away or pulls it closer (up/down)
+/// and makes it bigger or smaller (right/left); a stick click puts it back in front of you.
+#[derive(Debug, Default)]
+pub struct Mover {
+    grab: Option<Grab>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Grab {
+    hand: usize,
+    /// Distance along the ray to the grabbed point.
+    ray_m: f32,
+    /// Layout yaw minus the grabbed point's yaw, and layout height minus the point's height.
+    dyaw: f32,
+    dy: f32,
+}
+
+/// Grip value that grabs, and the value below which a grab ends.
+const GRIP_ON: f32 = 0.6;
+const GRIP_OFF: f32 = 0.3;
+const STICK_DEAD: f32 = 0.2;
+/// Distance change at full stick, metres per second.
+const PUSH_M_PER_S: f32 = 1.0;
+/// Size change at full stick, fraction per second.
+const GROW_PER_S: f32 = 0.6;
+
+impl Mover {
+    /// A screen is held now (send no pointer events for that hand).
+    pub fn grabbing(&self) -> Option<usize> {
+        self.grab.map(|g| g.hand)
+    }
+
+    /// Advances one frame. `head`: the head position and orientation (for recentring). Returns true when the
+    /// layout changed.
+    pub fn update(&mut self, layout: &mut Layout, surface: &Surface, hands: &[Hand; 2], head: Option<&Ray>, dt: f32)
+        -> bool {
+        if let Some(g) = self.grab
+            && hands[g.hand].squeeze < GRIP_OFF
+        {
+            self.grab = None;
+        }
+        if self.grab.is_none() {
+            for (i, h) in hands.iter().enumerate() {
+                if h.squeeze >= GRIP_ON
+                    && let Some(ray) = h.ray
+                    && let Some((p, _, _)) = surface.hit_point(&ray)
+                {
+                    let d = Vec3 { x: p.x - ray.position.x, y: p.y - ray.position.y, z: p.z - ray.position.z };
+                    let ray_m = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+                    self.grab = Some(Grab { hand: i, ray_m, dyaw: layout.yaw - (-p.x).atan2(-p.z),
+                        dy: layout.height_m - p.y });
+                    break;
+                }
+            }
+        }
+        let Some(mut g) = self.grab else { return false };
+        let hand = hands[g.hand];
+        let before = *layout;
+        if hand.stick_click
+            && let Some(head) = head
+        {
+            let f = head.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+            layout.yaw = (-f.x).atan2(-f.z);
+            layout.height_m = head.position.y;
+            self.grab = None;
+            return *layout != before;
+        }
+        let stick = |v: f32| if v.abs() > STICK_DEAD { (v.abs() - STICK_DEAD) / (1.0 - STICK_DEAD) * v.signum() } else { 0.0 };
+        let push = stick(hand.scroll) * PUSH_M_PER_S * dt;
+        if push != 0.0 {
+            let d = (layout.distance_m + push).clamp(Layout::MIN_DISTANCE_M, Layout::MAX_DISTANCE_M);
+            g.ray_m = (g.ray_m + d - layout.distance_m).max(0.1);
+            layout.distance_m = d;
+        }
+        let grow = stick(hand.stick_x) * GROW_PER_S * dt;
+        if grow != 0.0 {
+            layout.width_m = (layout.width_m * (1.0 + grow)).clamp(Layout::MIN_WIDTH_M, Layout::MAX_WIDTH_M);
+        }
+        if let Some(ray) = hand.ray {
+            let dir = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+            let t = Vec3 { x: ray.position.x + dir.x * g.ray_m, y: ray.position.y + dir.y * g.ray_m,
+                z: ray.position.z + dir.z * g.ray_m };
+            layout.yaw = (-t.x).atan2(-t.z) + g.dyaw;
+            layout.height_m = t.y + g.dy;
+        }
+        self.grab = Some(g);
+        *layout != before
     }
 }
 
@@ -98,6 +306,12 @@ pub struct Hand {
     pub secondary: bool,
     /// Thumbstick up/down, -1..1 (up is positive).
     pub scroll: f32,
+    /// Thumbstick left/right, -1..1 (right is positive).
+    pub stick_x: f32,
+    /// Thumbstick pressed.
+    pub stick_click: bool,
+    /// Grip, 0..1.
+    pub squeeze: f32,
 }
 
 /// A pointer event for the Mac: Apple button mask and canvas pixel.
@@ -240,11 +454,11 @@ impl Pointer {
     }
 
     /// Advances one frame (`dt` seconds) and returns the events to send, in order.
-    pub fn update(&mut self, screen: &Screen, hand: &Hand, dt: f32) -> Vec<PointerEvent> {
+    pub fn update(&mut self, screen: &Surface, hand: &Hand, dt: f32) -> Vec<PointerEvent> {
         let mut out = Vec::new();
         self.time += dt.max(0.0);
         let hit = hand.ray.as_ref().and_then(|r| screen.hit(r));
-        let (w, h) = (screen.width_m, screen.height_m);
+        let (w, h) = screen.size_m();
         let filtered = match hit {
             Some((u, v)) => {
                 let p = match &self.cfg.filter {
@@ -427,8 +641,8 @@ impl Pointer {
 mod tests {
     use super::*;
 
-    fn screen() -> Screen {
-        Screen { center: Vec3 { x: 0.0, y: 0.0, z: -1.5 }, width_m: 1.6, height_m: 0.9, canvas: (3840, 2160) }
+    fn screen() -> Surface {
+        Surface::single(Vec3 { x: 0.0, y: 0.0, z: -1.5 }, 1.6, 0.9, (3840, 2160))
     }
 
     fn at(x: f32, y: f32) -> Ray {
@@ -676,5 +890,104 @@ mod tests {
         let ev = p.update(&s, &aim(0.05, 0.0), DT);
         assert_eq!(ev.len(), 1, "moved 5 cm: the controller takes the pointer back");
         assert!(ev[0].x > 1920);
+    }
+
+    fn layout(panels: u32) -> Layout {
+        Layout { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8 * panels as f32, panels, gap_m: 0.02 }
+    }
+
+    fn ray_yaw(deg: f32) -> Ray {
+        Ray { position: Vec3::default(), orientation: yaw(deg) }
+    }
+
+    fn deg(r: f32) -> f32 {
+        r.to_degrees()
+    }
+
+    #[test]
+    fn turned_panel_is_hit_in_its_middle() {
+        let mut l = layout(1);
+        l.yaw = 30f32.to_radians();
+        let s = l.surface((3840, 2160));
+        let (u, v) = s.hit(&ray_yaw(30.0)).unwrap();
+        assert!((u - 0.5).abs() < 1e-4 && (v - 0.5).abs() < 1e-4, "{u} {v}");
+        // The 1.8 m panel at 1.5 m is 62 degrees wide: 30 degrees off hits near its edge, 40 degrees misses.
+        assert!(s.hit(&ray_yaw(0.0)).is_some_and(|(u, _)| u > 0.95));
+        assert_eq!(s.hit(&ray_yaw(-10.0)), None);
+        let (i, c) = s.locate((0.5, 0.5), 0.0).unwrap();
+        assert_eq!(i, 0);
+        assert!((c.x - s.panels[0].center.x).abs() < 1e-5 && (c.z - s.panels[0].center.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn two_panels_split_the_canvas_left_to_right() {
+        let s = layout(2).surface((7680, 2160));
+        assert_eq!(s.panels.len(), 2);
+        assert!(s.panels[0].yaw > 0.0 && s.panels[1].yaw < 0.0, "first panel on the left");
+        assert_eq!(s.panels[0].u_range, (0.0, 0.5));
+        // Straight at each panel's middle.
+        let (u0, _) = s.hit(&ray_yaw(deg(s.panels[0].yaw))).unwrap();
+        let (u1, _) = s.hit(&ray_yaw(deg(s.panels[1].yaw))).unwrap();
+        assert!((u0 - 0.25).abs() < 1e-3 && (u1 - 0.75).abs() < 1e-3, "{u0} {u1}");
+        // Each panel keeps the canvas aspect for its half: 1.8 m wide, 1.8 * 2160 / 3840 high.
+        assert!((s.panels[0].height_m - 1.8 * 2160.0 / 3840.0).abs() < 1e-4);
+        assert_eq!(s.locate((0.75, 0.5), 0.0).map(|(i, _)| i), Some(1));
+    }
+
+    fn grip(r: Ray, squeeze: f32) -> Hand {
+        Hand { ray: Some(r), squeeze, ..Default::default() }
+    }
+
+    #[test]
+    fn grip_moves_the_screen_with_the_ray() {
+        let mut l = layout(1);
+        let mut m = Mover::default();
+        let idle = Hand::default();
+        let s = l.surface((3840, 2160));
+        assert!(!m.update(&mut l, &s, &[idle, grip(ray_yaw(0.0), 1.0)], None, DT));
+        assert_eq!(m.grabbing(), Some(1));
+        assert!(m.update(&mut l, &s, &[idle, grip(ray_yaw(20.0), 1.0)], None, DT));
+        assert!((deg(l.yaw) - 20.0).abs() < 0.1, "yaw {}", deg(l.yaw));
+        assert!((l.distance_m - 1.5).abs() < 1e-5, "distance kept");
+        // Let go: no more changes.
+        m.update(&mut l, &s, &[idle, grip(ray_yaw(20.0), 0.0)], None, DT);
+        assert_eq!(m.grabbing(), None);
+        assert!(!m.update(&mut l, &s, &[idle, grip(ray_yaw(-20.0), 0.0)], None, DT));
+    }
+
+    #[test]
+    fn grip_and_stick_push_and_resize() {
+        let mut l = layout(1);
+        let mut m = Mover::default();
+        let s = l.surface((3840, 2160));
+        let h = |scroll, stick_x| Hand { scroll, stick_x, ..grip(ray_yaw(0.0), 1.0) };
+        m.update(&mut l, &s, &[Hand::default(), h(0.0, 0.0)], None, DT);
+        m.update(&mut l, &s, &[Hand::default(), h(1.0, 0.0)], None, 0.5);
+        assert!((l.distance_m - 2.0).abs() < 1e-3, "pushed 0.5 m: {}", l.distance_m);
+        m.update(&mut l, &s, &[Hand::default(), h(0.0, 1.0)], None, 0.5);
+        assert!((l.width_m - 1.8 * 1.3).abs() < 1e-3, "grew 30 %: {}", l.width_m);
+        m.update(&mut l, &s, &[Hand::default(), h(-1.0, 0.0)], None, 100.0);
+        assert_eq!(l.distance_m, Layout::MIN_DISTANCE_M);
+    }
+
+    #[test]
+    fn stick_click_recentres_in_front_of_the_head() {
+        let mut l = layout(1);
+        let mut m = Mover::default();
+        let s = l.surface((3840, 2160));
+        m.update(&mut l, &s, &[Hand::default(), grip(ray_yaw(0.0), 1.0)], None, DT);
+        let head = Ray { position: Vec3 { x: 0.0, y: 0.3, z: 0.0 }, orientation: yaw(40.0) };
+        let click = Hand { stick_click: true, ..grip(ray_yaw(0.0), 1.0) };
+        assert!(m.update(&mut l, &s, &[Hand::default(), click], Some(&head), DT));
+        assert!((deg(l.yaw) - 40.0).abs() < 0.1 && (l.height_m - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dynamic_resolution_follows_the_screen_width() {
+        assert_eq!(layout(1).dynamic_pixels(2.0), (3840, 2160), "default screen: 1920x1080 points at 2x");
+        let mut l = layout(1);
+        l.width_m = 0.9;
+        assert_eq!(l.dynamic_pixels(2.0), (1920, 1080), "half as wide: half the points");
+        assert_eq!(layout(2).dynamic_pixels(2.0), (7680, 2160), "two 16:9 panels");
     }
 }
