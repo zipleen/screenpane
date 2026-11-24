@@ -139,6 +139,17 @@ Source for the protocol: `../shellhop/docs/vnc-hdr.md` (rootshell-vnc, MIT; test
   - Cost: 10-bit 4:4:4 HEVC is decoded in software on the Frame, by one decoder for all tiles, and decoding may
     already be the limit (check the stats panel). More bits per pixel also means more bandwidth (amount unverified).
   - What HDR could still give on an SDR panel: P3 colours and less banding, after tone mapping on our GPU.
+- Checked on the Frame (2026-11-24):
+  - SteamVR swapchain formats (`screenpane xr -v`): 43 R8G8B8A8_SRGB, 50 B8G8R8A8_SRGB, 64 A2B10G10R10_UNORM,
+    97 R16G16B16A16_SFLOAT, 106 R32G32B32_SFLOAT, 109 R32G32B32A32_SFLOAT, and depth formats. So 10-bit and
+    half-float layers are accepted. OpenXR gives no way to say a layer is HDR or which colour space it uses; what
+    SteamVR does with float values above 1.0 is not known (probably clipped or tone mapped: unverified).
+  - The panel: one MIPI DSI output, `card0-DSI-1: 2*2160x2160_120` (both eyes), no EDID (DSI panels have none),
+    and one backlight control (`/sys/class/backlight/ae94000.dsi.0`, 0-459, at 257). One global backlight: no
+    local dimming zones are exposed, so no HDR-style contrast.
+  - Vulkan on the Frame has VK_EXT_hdr_metadata and VK_EXT_swapchain_colorspace: generic Mesa (Turnip) window
+    system extensions, not a sign that the panel does HDR. SteamVR's settings and logs mention no HDR.
+  - Conclusion: the Frame cannot show HDR. A 10-bit layer (format 64) could only reduce banding.
 - Decision for now: no HDR. Look again if the decode time has room to spare, if SteamVR takes HDR swapchains, or
   for a Frame with an HDR panel. The work: mode flag in pippin's display info, the HDR bit in the screen offer,
   10-bit planes in our converter, and a PQ-to-panel tone-mapping shader.
