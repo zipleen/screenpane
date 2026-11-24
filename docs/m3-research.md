@@ -122,3 +122,23 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   Frame. pippin had no audio counters; it now has audio_pps, audio_bytes_ps, audio_sound_ps (commit 90b9707),
   in the stats panel's Audio chart: packets received vs packets with sound tells "the Mac sends nothing" apart
   from "it plays silence" and "we drop it".
+
+## HDR (2026-11-24)
+Source for the protocol: `../shellhop/docs/vnc-hdr.md` (rootshell-vnc, MIT; tested by the user on 2026-11-24).
+- How the Mac streams HDR: High Performance with a virtual display; the client sends the display configuration
+  (command 29) again with mode flag 0x1 on every mode record (the last 4 bytes of the 28-byte mode). The Mac then
+  starts a new media generation: AVC type-1 video flags 0x03 (bit 0x02 = HDR), and the next screen offer from the
+  client says HDR (protobuf field 9 = 9). Result: 10-bit HEVC, PQ (SMPTE ST 2084), P3 primaries.
+- Confirmed there too: display attribute 4 blanks the remote Mac's screen. ScreenPane sends 0 since 2026-11-24.
+- Can the Frame show it? Probably not usefully (unverified, the Frame was offline when we wanted to check):
+  - The panels are 2160x2160 LCDs per eye; no source gives HDR, peak brightness or local dimming
+    (vr.org/steam-frame-specs, developer.valvesoftware.com/wiki/Steam_Frame). An LCD without local dimming cannot
+    show HDR's highlights or blacks.
+  - OpenXR has no standard HDR colour space for layers; whether SteamVR on the Frame takes 10-bit or float
+    swapchains, and what it does with values above 1.0, is not checked (`screenpane xr -v` logs the formats).
+  - Cost: 10-bit 4:4:4 HEVC is decoded in software on the Frame, by one decoder for all tiles, and decoding may
+    already be the limit (check the stats panel). More bits per pixel also means more bandwidth (amount unverified).
+  - What HDR could still give on an SDR panel: P3 colours and less banding, after tone mapping on our GPU.
+- Decision for now: no HDR. Look again if the decode time has room to spare, if SteamVR takes HDR swapchains, or
+  for a Frame with an HDR panel. The work: mode flag in pippin's display info, the HDR bit in the screen offer,
+  10-bit planes in our converter, and a PQ-to-panel tone-mapping shader.
