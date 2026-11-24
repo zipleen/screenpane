@@ -1,0 +1,51 @@
+diff --git a/client/devkit_client/__init__.py b/client/devkit_client/__init__.py
+index 748177e..e68492c 100644
+--- a/client/devkit_client/__init__.py
++++ b/client/devkit_client/__init__.py
+@@ -635,7 +635,7 @@ def get_public_key(key):
+ 
+ 
+ def _fix_key_permissions(key_path, pubkey_path):
+-    if platform.system() == 'Linux':
++    if platform.system() in ('Linux', 'Darwin'):
+         # enforce/fix file permissions
+         os.chmod(key_path, 0o400)
+         os.chmod(pubkey_path, 0o400)
+@@ -1574,6 +1574,22 @@ Start-Sleep -Seconds 3
+         )
+         return p
+ 
++    if platform.system() == 'Darwin':
++        # macOS: run the command in a new Terminal.app window and wait until it finishes (AppleScript),
++        # so the returned process is tethered like on the other platforms.
++        line = shlex.join(commands).replace('\\', '\\\\').replace('"', '\\"')
++        script = f'''tell application "Terminal"
++    activate
++    set t to do script "{line}; exit"
++    repeat
++        delay 1
++        if not busy of t then exit repeat
++    end repeat
++end tell
++'''
++        logger.info(f'Run in Terminal.app: {" ".join(commands)}')
++        return subprocess.Popen(['osascript', '-e', script], cwd=cwd)
++
+     # Linux
+     matched = False
+     for terminal_prefix in (
+diff --git a/client/devkit_client/gui2/gui2.py b/client/devkit_client/gui2/gui2.py
+index 369f503..a002d96 100644
+--- a/client/devkit_client/gui2/gui2.py
++++ b/client/devkit_client/gui2/gui2.py
+@@ -573,6 +573,10 @@ class DevkitCommands:
+         filezilla = None
+         if platform.system() == 'Windows':
+             filezilla = self._windows_find_filezilla()
++        if platform.system() == 'Darwin' and os.path.isdir('/Applications/FileZilla.app'):
++            url = f'sftp://{devkit.machine.login}@{devkit.machine.address}'
++            devkit_client.spawn_detached(['open', '-a', '/Applications/FileZilla.app', '--args', '-l', 'ask', url])
++            return
+         if filezilla is None:
+             filezilla = shutil.which('filezilla')
+         if filezilla is None or not os.path.exists(filezilla):
