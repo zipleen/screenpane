@@ -127,10 +127,6 @@ pub struct XrArgs {
     /// 4 (as Apple's Screen Sharing): may replace the Mac's own display (not verified).
     #[arg(long, default_value_t = 0)]
     pub virtual_display_attributes: u32,
-    /// Close Steam's game menu (Resume / Quit) that Steam opens when the app starts from the library: runs
-    /// SteamVR's `vrcmd --hidedashboard` 0.7, 2 and 4.5 s after the XR session started.
-    #[arg(long, value_enum, default_value_t = crate::Toggle::On)]
-    pub hide_steam_menu: crate::Toggle,
     /// Start with the menu open (the left controller's menu button opens and closes it).
     #[arg(long)]
     pub menu_open: bool,
@@ -180,31 +176,6 @@ fn stats_panel(a: &Arrangement) -> Screen {
     let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, yaw);
     Screen { center: Vec3 { x: c.x, y: a.height_m, z: c.z }, yaw, width_m: STATS_WIDTH_M,
         height_m: STATS_WIDTH_M * STATS_PX.1 as f32 / STATS_PX.0 as f32, u_range: (0.0, 1.0) }
-}
-
-/// Closes SteamVR's dashboard, where Steam shows its game menu (Resume / Quit) when an app starts from the library.
-/// OpenXR has no call for this; SteamVR's own tool `vrcmd --hidedashboard` does it (found 2026-11-24, it logs
-/// "[HideDashboard] vrcmd"). Runs on its own thread; failures are logged only.
-fn hide_steam_dashboard() {
-    const PLACES: [&str; 2] = ["/opt/steamvr/bin/linuxarm64/vrcmd", ".steam/steam/steamapps/common/SteamVR/bin/linux64/vrcmd"];
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let Some(vrcmd) = PLACES.iter().map(|p| if p.starts_with('/') { PathBuf::from(p) } else { home.join(p) })
-        .find(|p| p.exists())
-    else {
-        debug!("hide Steam's menu: no vrcmd found");
-        return;
-    };
-    std::thread::spawn(move || {
-        let dir = vrcmd.parent().map(PathBuf::from).unwrap_or_default();
-        match std::process::Command::new(&vrcmd).arg("--hidedashboard").env("LD_LIBRARY_PATH", &dir)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()).status()
-        {
-            Ok(s) if s.success() => info!("asked SteamVR to close its dashboard (Steam's game menu)"),
-            Ok(s) => warn!("vrcmd --hidedashboard: {s}"),
-            Err(e) => warn!("vrcmd --hidedashboard: {e}"),
-        }
-    });
 }
 
 /// Which cursor to draw.
@@ -718,9 +689,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut pointer_events = 0u32;
     let mut last_hands = [screenpane_input::Hand::default(); 2];
     let mut snapshot_done = false;
-    // When the XR session first ran, and how many "hide Steam's menu" commands went out.
-    let mut session_since: Option<Instant> = None;
-    let mut hides_sent = 0usize;
     // The live session in use was started from the Connect page; it ended (back to the page).
     let mut from_page = form.is_some();
     let mut ended_live = false;
@@ -828,19 +796,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     &mut gpu_ms);
                 continue;
             }
-            Status::Running => {
-                let since = *session_since.get_or_insert_with(Instant::now);
-                if args.hide_steam_menu == crate::Toggle::On {
-                    // Steam shows its menu about 0.3 s after the session starts; a second or third request finds
-                    // it hidden ("already hidden. skipping") and does nothing.
-                    for (i, at) in [0.7f32, 2.0, 4.5].into_iter().enumerate() {
-                        if hides_sent == i && since.elapsed().as_secs_f32() >= at {
-                            hides_sent += 1;
-                            hide_steam_dashboard();
-                        }
-                    }
-                }
-            }
+            Status::Running => {}
         }
 
         for (tile, pic) in store.take() {
