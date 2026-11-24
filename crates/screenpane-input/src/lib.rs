@@ -341,7 +341,8 @@ pub struct OneEuroConfig {
 pub struct PointerConfig {
     /// Thumbstick dead zone.
     pub dead_zone: f32,
-    /// Wheel clicks per second at full stick.
+    /// Wheel clicks per second at full stick. The response is curved (half the stick: a quarter of this), so a
+    /// small tilt scrolls slowly for reading and a full tilt scrolls fast (user, 2026-11-24: 20/s was too slow).
     pub scroll_clicks_per_s: f32,
     /// Filter for the hit point; None uses the raw hit point.
     pub filter: Option<OneEuroConfig>,
@@ -362,7 +363,7 @@ impl Default for PointerConfig {
         // Unverified starting values: tune them in the headset (docs/m3-research.md).
         Self {
             dead_zone: 0.2,
-            scroll_clicks_per_s: 20.0,
+            scroll_clicks_per_s: 60.0,
             filter: Some(OneEuroConfig { min_cutoff_hz: 1.0, beta: 4.0, d_cutoff_hz: 1.0 }),
             freeze_at: 0.15,
             lookback_s: 0.1,
@@ -543,7 +544,7 @@ impl Pointer {
             // Scroll: only while on the screen.
             if hit.is_some() && hand.scroll.abs() > self.cfg.dead_zone {
                 let mag = (hand.scroll.abs() - self.cfg.dead_zone) / (1.0 - self.cfg.dead_zone);
-                self.scroll_accum += hand.scroll.signum() * mag * self.cfg.scroll_clicks_per_s * dt;
+                self.scroll_accum += hand.scroll.signum() * mag * mag * self.cfg.scroll_clicks_per_s * dt;
             } else {
                 self.scroll_accum = 0.0;
             }
@@ -627,6 +628,11 @@ impl Mouse {
 }
 
 impl Pointer {
+    /// Changes the stick's scroll speed (wheel clicks per second at full tilt).
+    pub fn set_scroll_speed(&mut self, clicks_per_s: f32) {
+        self.cfg.scroll_clicks_per_s = clicks_per_s;
+    }
+
     /// Controller buttons held now.
     pub fn buttons(&self) -> u8 {
         self.buttons
@@ -717,13 +723,19 @@ mod tests {
         let up = Hand { ray: Some(at(0.0, 0.0)), scroll: 1.0, ..Default::default() };
         let mut ev = p.update(&s, &up, 0.0); // first: only the move
         assert_eq!(ev.len(), 1);
-        ev = p.update(&s, &up, 0.1); // 20 clicks/s * 0.1 s = 2 clicks
-        assert_eq!(ev, vec![
-            PointerEvent { buttons: BTN_SCROLL_UP, x: 1920, y: 1080 },
-            PointerEvent { buttons: 0, x: 1920, y: 1080 },
+        ev = p.update(&s, &up, 0.1); // 60 clicks/s * 0.1 s = 6 clicks, each a press and a release
+        assert_eq!(ev.len(), 12);
+        assert_eq!(ev[..2], [
             PointerEvent { buttons: BTN_SCROLL_UP, x: 1920, y: 1080 },
             PointerEvent { buttons: 0, x: 1920, y: 1080 },
         ]);
+        // Half the stick (past the dead zone): a quarter of the speed.
+        let half = Hand { scroll: 0.2 + 0.8 * 0.5, ..up };
+        let mut n = 0;
+        for _ in 0..10 {
+            n += p.update(&s, &half, 0.1).len() / 2;
+        }
+        assert_eq!(n, 15, "60 / 4 clicks per second for 1 s");
         let down = Hand { scroll: -1.0, ..up };
         assert!(p.update(&s, &down, 0.05).iter().any(|e| e.buttons == BTN_SCROLL_DOWN));
         let still = Hand { scroll: 0.1, ..up }; // inside the dead zone

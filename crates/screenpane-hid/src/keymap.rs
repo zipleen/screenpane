@@ -24,6 +24,33 @@ pub struct KeyboardLayout {
     pub options: Option<String>,
 }
 
+/// Layouts offered in the menu: (label, xkb layout, xkb variant). `mac` variants are for Apple keyboards. Every
+/// entry must compile in xkb (tested).
+pub const LAYOUTS: [(&str, &str, &str); 16] = [
+    ("US", "us", ""),
+    ("US (Mac)", "us", "mac"),
+    ("Portugal", "pt", ""),
+    ("Portugal (Mac)", "pt", "mac"),
+    ("UK", "gb", ""),
+    ("UK (Mac)", "gb", "mac"),
+    ("Germany", "de", ""),
+    ("Germany (Mac)", "de", "mac"),
+    ("France", "fr", ""),
+    ("France (Mac)", "fr", "mac"),
+    ("Spain", "es", ""),
+    ("Latin America", "latam", ""),
+    ("Italy", "it", ""),
+    ("Italy (Mac)", "it", "mac"),
+    ("Brazil", "br", ""),
+    ("Switzerland", "ch", ""),
+];
+
+/// The index in `LAYOUTS` of a layout and variant (empty layout: xkb's default, `us`).
+pub fn layout_index(layout: &str, variant: &str) -> Option<usize> {
+    let layout = if layout.is_empty() { "us" } else { layout };
+    LAYOUTS.iter().position(|&(_, l, v)| l == layout && v == variant)
+}
+
 // Linux input event codes (linux/input-event-codes.h).
 pub const KEY_ESC: u16 = 1;
 const KEY_LEFTCTRL: u16 = 29;
@@ -260,5 +287,16 @@ mod tests {
         assert_eq!(char_keysym('a'), 0x61);
         assert_eq!(char_keysym('é'), 0xe9);
         assert_eq!(char_keysym('€'), 0x0100_20ac);
+    }
+
+    #[test]
+    fn every_menu_layout_compiles() {
+        for (label, layout, variant) in LAYOUTS {
+            let m = KeyMapper::new(&KeyboardLayout { layout: layout.into(), variant: variant.into(), ..Default::default() });
+            assert!(m.is_ok(), "{label}: {layout}({variant}) does not compile");
+        }
+        assert_eq!(layout_index("", ""), Some(0));
+        assert_eq!(layout_index("pt", "mac"), Some(3));
+        assert_eq!(layout_index("xx", ""), None);
     }
 }

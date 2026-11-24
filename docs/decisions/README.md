@@ -12,3 +12,4 @@ Each ADR has Status (with date and the user's words if the user decided), Contex
 | [0005](0005-keyboard-mouse-evdev.md) | Keyboard and mouse: read evdev devices on the Frame | accepted 2026-11-23 |
 | [0006](0006-two-screens.md) | Two screens: one wide canvas shown as two panels | accepted 2026-11-24 |
 | [0007](0007-pippin-fork-branch.md) | pippin changes: a branch on the user's fork | accepted 2026-11-23 |
+| [0008](0008-saved-passwords.md) | Saved passwords: encrypted with a key made from a PIN | accepted 2026-11-24 |

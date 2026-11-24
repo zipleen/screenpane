@@ -9,6 +9,7 @@
 
 mod settings;
 mod stats;
+mod vault;
 mod xr;
 
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};

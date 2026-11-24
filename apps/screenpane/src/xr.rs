@@ -22,9 +22,12 @@ use pippin_core::proto::messages::DisplayRequest;
 use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Screen, Surface,
     Vec3, rotate_y};
 use screenpane_render::menu::MenuRenderer;
-use screenpane_ui::{Action, ConnectState, Field, Menu, MenuState, TextKey};
+use screenpane_hid::keymap::{LAYOUTS, layout_index};
+use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, TextKey};
 
-use crate::settings::Settings;
+use crate::settings::{MAX_SERVERS, Server, Settings};
+use crate::vault::{MIN_PIN, Vault};
+use zeroize::Zeroizing;
 use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
 use tracing::{debug, info, warn};
 
@@ -90,6 +93,18 @@ pub struct XrArgs {
     /// xkb options, for example `ctrl:nocaps`.
     #[arg(long)]
     pub keyboard_options: Option<String>,
+    /// Size of the Mac's pointer: 1 = its shapes' own pixels on the canvas; the menu changes it.
+    #[arg(long, default_value_t = 2.0)]
+    pub cursor_scale: f32,
+    /// Wheel clicks per second with the controller stick fully tilted (curved: half a tilt is a quarter).
+    #[arg(long, default_value_t = 60.0)]
+    pub scroll_speed: f32,
+    /// Wheel clicks sent to the Mac per mouse wheel notch (one click scrolls very little on macOS).
+    #[arg(long, default_value_t = 3)]
+    pub wheel_clicks: u32,
+    /// Reverse the scroll direction (stick and mouse wheel), for example against macOS natural scrolling.
+    #[arg(long)]
+    pub reverse_scroll: bool,
     /// Canvas pixels per mouse count (the 4K canvas has 2 pixels per Mac point).
     #[arg(long, default_value_t = 2.0)]
     pub mouse_speed: f32,
@@ -128,7 +143,8 @@ pub struct XrArgs {
 }
 
 /// Size of the menu image (pixels) and panel width (metres).
-const MENU_PX: (u32, u32) = (1200, 960);
+/// Keep in step with the tests in `screenpane-ui` (SIZE): they check that every widget fits.
+const MENU_PX: (u32, u32) = (1200, 1080);
 const MENU_WIDTH_M: f32 = 0.6;
 
 /// The menu panel: in front of the user, below the middle of the screens, facing them.
@@ -162,9 +178,12 @@ struct ConnectForm {
     host: String,
     user: String,
     password: String,
+    /// The PIN for a saved password (ADR 0008): wiped like the password.
+    pin: String,
     focus: Field,
     error: Option<String>,
     busy: bool,
+    options: ConnectOptions,
 }
 
 impl ConnectForm {
@@ -173,12 +192,60 @@ impl ConnectForm {
             Field::Host => &mut self.host,
             Field::User => &mut self.user,
             Field::Password => &mut self.password,
+            Field::Pin => &mut self.pin,
         }
     }
 
-    fn state(&self) -> ConnectState {
+    fn state(&self, servers: &[Server], saved: &[(String, String)]) -> ConnectState {
+        let key = (self.host.trim().to_owned(), self.user.trim().to_owned());
         ConnectState { host: self.host.clone(), user: self.user.clone(), password_len: self.password.chars().count(),
-            focus: self.focus, error: self.error.clone(), busy: self.busy }
+            pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus, error: self.error.clone(), busy: self.busy,
+            servers: servers.iter().map(|s| (s.host.clone(), s.user.clone())).collect(), options: self.options }
+    }
+
+    /// A Connect page for the Mac and options in `args`, with an optional reason (why we are back here).
+    fn new(args: &XrArgs, dual: bool, dynamic: bool, error: Option<String>) -> Self {
+        ConnectForm {
+            host: args.host.clone().unwrap_or_default(),
+            user: args.user.clone().unwrap_or_default(),
+            password: String::new(),
+            pin: String::new(),
+            focus: if args.host.is_none() { Field::Host } else if args.user.is_none() { Field::User }
+                else { Field::Password },
+            error,
+            busy: false,
+            options: ConnectOptions {
+                separate: args.session.kind == crate::SessionKind::Separate,
+                curtain: args.session.curtain == crate::Curtain::On,
+                dual,
+                dynamic_resolution: dynamic,
+                audio: args.session.audio == crate::Toggle::On,
+                save_password: false,
+            },
+        }
+    }
+}
+
+/// The answer of a vault thread: the opened password, or why not.
+type Unlock = crossbeam_channel::Receiver<Result<Zeroizing<String>>>;
+
+/// Wheel clicks per mouse wheel notch, with the menu's speed factor (at least 1).
+fn wheel_clicks(base: u32, factor: f32) -> u32 {
+    ((base as f32 * factor).round() as u32).max(1)
+}
+
+/// The display size to ask for: fixed (`max`) or following the screen size; raises pippin's cap when needed.
+fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
+    let cap = DisplayRequest::max_backing();
+    if max.0 > cap.0 || max.1 > cap.1 {
+        DisplayRequest::set_max_backing(max.0.max(cap.0), max.1.max(cap.1));
+    }
+    match r {
+        Resolution::Fixed => max,
+        Resolution::Dynamic => {
+            let d = a.dynamic_pixels(scale);
+            (d.0.min(max.0), d.1.min(max.1))
+        }
     }
 }
 
@@ -351,6 +418,14 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     num("width_m", &mut a.width_m);
     num("distance_m", &mut a.distance_m);
     num("height_m", &mut a.height_m);
+    num("cursor_scale", &mut a.cursor_scale);
+    num("scroll_speed", &mut a.scroll_speed);
+    if !typed("reverse_scroll") && let Some(v) = s.get::<bool>("reverse_scroll") {
+        a.reverse_scroll = v;
+    }
+    if !typed("wheel_clicks") && let Some(v) = s.get::<u32>("wheel_clicks").filter(|v| (1..=50).contains(v)) {
+        a.wheel_clicks = v;
+    }
     if !typed("layout") && let Some(v) = pick(s, "layout") {
         a.layout = v;
     }
@@ -409,7 +484,15 @@ fn value_name<T: clap::ValueEnum>(v: T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
 }
 
-pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> {
+pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<()> {
+    // Saved Macs (bookmarks), newest first.
+    let mut servers: Vec<Server> = saved.as_ref().map(|(_, s)| s.servers()).unwrap_or_default();
+    // Saved passwords (ADR 0008): next to the settings file; none with --no-settings.
+    let vault_path: Option<PathBuf> = saved.as_ref().map(|(p, _)| p.with_file_name("vault"));
+    let mut vault_list: Vec<(String, String)> = vault_path.as_deref().map(|p| Vault::load(p).list()).unwrap_or_default();
+    // A password to seal once the Mac accepts it (host, account, PIN, password), and a PIN being checked.
+    let mut pending_save: Option<(String, String, Zeroizing<String>, Zeroizing<String>)> = None;
+    let mut unlock: Option<(Unlock, (u32, u32))> = None;
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -488,14 +571,12 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
         }
     };
     // The Connect page, while there is no Mac (password typed in XR).
-    let mut form = matches!(source, Source::Waiting).then(|| ConnectForm {
-        host: args.host.clone().unwrap_or_default(),
-        user: args.user.clone().unwrap_or_default(),
-        password: String::new(),
-        focus: if args.host.is_none() { Field::Host } else if args.user.is_none() { Field::User } else { Field::Password },
-        error: None,
-        busy: false,
-    });
+    let mut form = matches!(source, Source::Waiting)
+        .then(|| ConnectForm::new(&args, panels == 2, args.resolution == Resolution::Dynamic, None));
+    let mut cursor_scale = args.cursor_scale;
+    // Scrolling: a factor on the stick speed and the wheel clicks (menu Input tab), and the direction.
+    let mut scroll_factor = 1.0f32;
+    let mut scroll_reverse = args.reverse_scroll;
 
     let hid = match args.keyboard {
         Devices::Auto => Some(Hid::start(HidOptions {
@@ -519,8 +600,15 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
     let mut menu_open = args.menu_open;
     let mut menu_button = false;
     let mut menu: Option<(Menu, MenuRenderer)> = None;
+    let pointer_config = PointerConfig { scroll_clicks_per_s: args.scroll_speed, ..Default::default() };
     let mut menu_pointer: Option<(f32, f32)> = None;
     let mut menu_pressed = false;
+    // The menu has its own steady pointer (trigger freeze and tremor filter, like the Mac screen): egui only
+    // counts a click if the pointer stays put between press and release.
+    let mut menu_ptr = Pointer::new(pointer_config);
+    let mut menu_ptr_at: Option<(u16, u16)> = None;
+    let mut menu_ptr_buttons = 0u8;
+    let mut menu_hand: Option<usize> = None;
     let mut last_dt = 0.0f32;
     let mut last_head = None;
     let mut cursor_shape = CursorKind::Dot;
@@ -534,7 +622,7 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
     let mut draw_ms: Vec<f32> = Vec::new();
     let mut gpu_ms: Vec<f32> = Vec::new();
     let mut exit_asked = false;
-    let mut pointer = Pointer::new(PointerConfig::default());
+    let mut pointer = Pointer::new(pointer_config);
     let mut pointer_events = 0u32;
     let mut last_hands = [screenpane_input::Hand::default(); 2];
     let mut snapshot_done = false;
@@ -550,9 +638,32 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             if news.connected
                 && let Some(mut f) = form.take()
             {
-                // Connected from the Connect page: remember where (for the settings), forget the password.
-                args.host = Some(std::mem::take(&mut f.host));
-                args.user = Some(std::mem::take(&mut f.user));
+                // Connected from the Connect page: remember where (a saved Mac, newest first), forget the
+                // password.
+                let o = f.options;
+                let server = Server { host: f.host.trim().to_owned(), user: f.user.trim().to_owned(),
+                    separate: o.separate, curtain: o.curtain, dual: o.dual, dynamic_resolution: o.dynamic_resolution,
+                    audio: o.audio };
+                servers.retain(|s| !(s.host == server.host && s.user == server.user));
+                servers.insert(0, server);
+                servers.truncate(MAX_SERVERS);
+                if let Some((path, s)) = saved.as_mut() {
+                    s.set_servers(&servers);
+                    if let Err(e) = s.save(path) {
+                        warn!("settings: {e:#}");
+                    }
+                }
+                if let (Some((host, user, pin, password)), Some(path)) = (pending_save.take(), vault_path.clone()) {
+                    vault_list.retain(|k| !(k.0 == host && k.1 == user));
+                    vault_list.push((host.clone(), user.clone()));
+                    std::thread::spawn(move || match Vault::load(&path).store(&host, &user, &pin, &password) {
+                        Ok(()) => info!("password saved for {user}@{host} (encrypted with the PIN)"),
+                        Err(e) => warn!("saving the password: {e:#}"),
+                    });
+                }
+                wipe(&mut f.pin);
+                args.host = Some(std::mem::take(&mut f.host).trim().to_owned());
+                args.user = Some(std::mem::take(&mut f.user).trim().to_owned());
                 wipe(&mut f.password);
                 menu_open = false;
             }
@@ -560,10 +671,11 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                 warn!("session ended: {reason}");
                 if args.password_prompt == PasswordPrompt::Xr || from_page {
                     // Back to the Connect page with the reason (a wrong password, the Mac went away).
-                    let f = form.get_or_insert_with(|| ConnectForm { host: args.host.clone().unwrap_or_default(),
-                        user: args.user.clone().unwrap_or_default(), password: String::new(), focus: Field::Password,
-                        error: None, busy: false });
+                    let f = form.get_or_insert_with(|| ConnectForm::new(&args, arrangement.panels == 2,
+                        resolution == Resolution::Dynamic, None));
                     wipe(&mut f.password);
+                    wipe(&mut f.pin);
+                    pending_save = None;
                     f.error = Some(reason);
                     f.busy = false;
                     f.focus = Field::Password;
@@ -575,7 +687,8 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             if news.restarted {
                 // The Mac forgot held keys and buttons with the old session.
                 let _ = mouse.release(0);
-                pointer = Pointer::new(PointerConfig::default());
+                pointer = Pointer::new(pointer_config);
+                pointer.set_scroll_speed(args.scroll_speed * scroll_factor);
             }
             for c in news.cursors.into_iter().filter(|_| !ended_live) {
                 cursor_shape = match (c.width, c.height, &c.rgba) {
@@ -677,7 +790,10 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                     (HidEvent::Button { button, down }, Some(s)) => {
                         pointer_ev.extend(mouse.button(s.canvas, button, down, pointer.buttons()));
                     }
-                    (HidEvent::Wheel(n), Some(s)) => pointer_ev.extend(mouse.wheel(s.canvas, n, pointer.buttons())),
+                    (HidEvent::Wheel(n), Some(s)) => {
+                        let n = n * wheel_clicks(args.wheel_clicks, scroll_factor) as i32;
+                        pointer_ev.extend(mouse.wheel(s.canvas, if scroll_reverse { -n } else { n }, pointer.buttons()));
+                    }
                     (HidEvent::Forwarding(false), _) => pointer_ev.extend(mouse.release(pointer.buttons())),
                     _ => {}
                 }
@@ -692,7 +808,15 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                 }
             }
         }
-        let cursor = screen.as_ref().and_then(|s| {
+        // On the menu: a small dot where the menu pointer is.
+        let menu_cursor = match (menu_open, menu_pointer) {
+            (true, Some(uv)) => {
+                let p = menu_panel(&arrangement);
+                Some(CursorDraw { at: p.point(uv, 0.004), yaw: p.yaw, shape: None })
+            }
+            _ => None,
+        };
+        let cursor = menu_cursor.or_else(|| screen.as_ref().and_then(|s| {
             let pos = last_pos?;
             let aimed = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
             let moused = mouse_used.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
@@ -706,11 +830,11 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             // The Mac's shape at the canvas scale (shape pixels taken as canvas pixels: unverified).
             let m_per_px = panel.width_m / ((panel.u_range.1 - panel.u_range.0) * s.canvas.0 as f32);
             let shape = match cursor_shape {
-                CursorKind::Mac(id) => Some((id, m_per_px)),
+                CursorKind::Mac(id) => Some((id, m_per_px * cursor_scale)),
                 _ => None,
             };
             Some(CursorDraw { at, yaw: panel.yaw, shape })
-        });
+        }));
         // The menu: draw it while open, then act on what was chosen.
         let mut actions = Vec::new();
         if menu_open {
@@ -742,7 +866,12 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                     width_m: arrangement.width_m / arrangement.panels as f32,
                     distance_m: arrangement.distance_m,
                     height_m: arrangement.height_m,
-                    connect: form.as_ref().map(ConnectForm::state),
+                    cursor_scale,
+                    scroll_speed: scroll_factor,
+                    scroll_reverse,
+                    layouts: LAYOUTS.iter().map(|l| l.0).collect(),
+                    layout: layout_index(&args.keyboard_layout, &args.keyboard_variant),
+                    connect: form.as_ref().map(|f| f.state(&servers, &vault_list)),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -753,6 +882,7 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             }
         }
         let mut new_pixels = false;
+        let mut connect_requested = false;
         actions.extend(typed.into_iter().map(Action::Key));
         for a in actions {
             match a {
@@ -780,13 +910,84 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                         }
                     }
                     if connect {
-                        connect_now(&mut form, &mut source, &args, first_pixels);
-                        from_page = true;
+                        connect_requested = true;
                     }
                 }
-                Action::Connect => {
-                    connect_now(&mut form, &mut source, &args, first_pixels);
-                    from_page = true;
+                Action::Connect => connect_requested = true,
+                Action::Option(o, v) => {
+                    if let Some(f) = form.as_mut() {
+                        let opts = &mut f.options;
+                        match o {
+                            Opt::Separate => opts.separate = v,
+                            Opt::Curtain => opts.curtain = v,
+                            Opt::Dual => opts.dual = v,
+                            Opt::DynamicResolution => opts.dynamic_resolution = v,
+                            Opt::Audio => opts.audio = v,
+                            Opt::SavePassword => opts.save_password = v,
+                        }
+                    }
+                }
+                Action::UseServer(i) => {
+                    if let (Some(f), Some(sv)) = (form.as_mut(), servers.get(i)) {
+                        f.host = sv.host.clone();
+                        f.user = sv.user.clone();
+                        f.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
+                            dynamic_resolution: sv.dynamic_resolution, audio: sv.audio,
+                            save_password: f.options.save_password };
+                        f.focus = Field::Password;
+                    }
+                }
+                Action::ForgetServer(i) => {
+                    if i < servers.len() {
+                        let gone = servers.remove(i);
+                        if let Some(path) = vault_path.as_deref() {
+                            if let Err(e) = Vault::load(path).forget(&gone.host, &gone.user) {
+                                warn!("forgetting the password: {e:#}");
+                            }
+                            vault_list.retain(|k| !(k.0 == gone.host && k.1 == gone.user));
+                        }
+                        if let Some((path, s)) = saved.as_mut() {
+                            s.set_servers(&servers);
+                            if let Err(e) = s.save(path) {
+                                warn!("settings: {e:#}");
+                            }
+                        }
+                    }
+                }
+                Action::Layout(i) => {
+                    if let Some(&(_, layout, variant)) = LAYOUTS.get(i) {
+                        let l = KeyboardLayout { model: args.keyboard_model.clone(), layout: layout.into(),
+                            variant: variant.into(), options: args.keyboard_options.clone() };
+                        match hid.as_ref().map(|h| h.set_layout(l)) {
+                            Some(Err(e)) => warn!("keyboard layout: {e:#}"),
+                            _ => {
+                                args.keyboard_layout = layout.into();
+                                args.keyboard_variant = variant.into();
+                            }
+                        }
+                    }
+                }
+                Action::CursorScale(c) => cursor_scale = c,
+                Action::ScrollSpeed(f) => {
+                    scroll_factor = f;
+                    pointer.set_scroll_speed(args.scroll_speed * f);
+                }
+                Action::ScrollReverse(r) => scroll_reverse = r,
+                Action::Disconnect => {
+                    if let Source::Live(live) = &mut source
+                        && let Some(s) = live.session.take()
+                    {
+                        s.shutdown();
+                    }
+                    if matches!(source, Source::Live(_)) {
+                        info!("disconnected");
+                        source = Source::Waiting;
+                        drop(converter.take());
+                        store.take();
+                        form = Some(ConnectForm::new(&args, arrangement.panels == 2, resolution == Resolution::Dynamic,
+                            None));
+                        from_page = true;
+                    }
                 }
                 Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
                 Action::Curtain(on) => {
@@ -826,6 +1027,74 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
                 Action::Quit => STOP.store(true, Ordering::Relaxed),
             }
         }
+        // Connect from the Connect page, with its options.
+        if connect_requested && let Some(f) = form.as_ref().filter(|f| !f.busy) {
+            let o = f.options;
+            args.session.kind = if o.separate { crate::SessionKind::Separate } else { crate::SessionKind::Share };
+            args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
+            args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
+            curtain_on = o.curtain;
+            let per = arrangement.width_m / arrangement.panels as f32;
+            arrangement.panels = if o.dual { 2 } else { 1 };
+            arrangement.width_m = per * arrangement.panels as f32;
+            resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
+            let want = wanted_pixels(&arrangement, resolution, max_for(arrangement.panels), args.scale as f32);
+            let f = form.as_mut().expect("form");
+            let key = (f.host.trim().to_owned(), f.user.trim().to_owned());
+            if f.password.is_empty() && vault_list.contains(&key) {
+                // A saved password: open it with the PIN, off the XR thread (Argon2id is slow on purpose).
+                match (vault_path.clone(), f.pin.is_empty()) {
+                    (_, true) => f.error = Some("Type the PIN.".into()),
+                    (None, _) => f.error = Some("Saved passwords need the settings file.".into()),
+                    (Some(path), false) => {
+                        let pin = Zeroizing::new(std::mem::take(&mut f.pin));
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Vault::load(&path).open(&key.0, &key.1, &pin));
+                        });
+                        f.busy = true;
+                        f.error = None;
+                        unlock = Some((rx, want));
+                    }
+                }
+            } else {
+                let save = f.options.save_password && !f.password.is_empty();
+                if save && f.pin.chars().count() < MIN_PIN {
+                    f.error = Some(format!("Type a PIN of at least {MIN_PIN} characters, or set Save password to No."));
+                } else {
+                    pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
+                        Zeroizing::new(f.password.clone())));
+                    connect_now(&mut form, &mut source, &args, want);
+                    if matches!(source, Source::Live(_)) {
+                        asked = want;
+                        from_page = true;
+                    } else {
+                        pending_save = None;
+                    }
+                }
+            }
+        }
+        // A saved password was opened with the PIN (or not).
+        if let Some((rx, want)) = &unlock
+            && let Ok(result) = rx.try_recv()
+        {
+            let want = *want;
+            unlock = None;
+            if let Some(f) = form.as_mut() {
+                f.busy = false;
+                match result {
+                    Ok(pw) => {
+                        f.password = String::clone(&pw);
+                        connect_now(&mut form, &mut source, &args, want);
+                        if matches!(source, Source::Live(_)) {
+                            asked = want;
+                            from_page = true;
+                        }
+                    }
+                    Err(e) => f.error = Some(format!("{e:#}")),
+                }
+            }
+        }
         // A new layout or resolution mode: ask the Mac for the matching display size now.
         if new_pixels {
             let max = max_for(arrangement.panels);
@@ -854,7 +1123,7 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             menu: menu_open.then(|| menu_panel(&arrangement)),
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
             cursor,
-            cursor_m: 0.012 * arrangement.distance_m / 1.5,
+            cursor_m: if menu_cursor.is_some() { 0.008 } else { 0.006 * cursor_scale * arrangement.distance_m / 1.5 },
             force: args.always_draw,
             passthrough: background == Background::Passthrough,
         };
@@ -898,18 +1167,29 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
             info!("menu {}", if menu_open { "open" } else { "closed" });
         }
         menu_button = pressed_menu;
-        // The ray on the menu: it gets the pointer (right hand first), and the Mac does not.
-        let on_menu = menu_open.then(|| {
-            let panel = menu_panel(&arrangement);
-            [1, 0].into_iter().find_map(|i| {
-                let h = info.hands[i];
-                h.ray.and_then(|r| panel.hit_local(&r)).map(|(_, uv)| (uv, h.select))
-            })
-        }).flatten();
-        (menu_pointer, menu_pressed) = match on_menu {
-            Some((uv, pressed)) => (Some(uv), pressed),
-            None => (None, false),
-        };
+        // The ray on the menu: it gets the pointer (right hand first), and the Mac does not. A press that started
+        // on the menu stays with the menu until it is released.
+        let menu_surface = Surface { panels: vec![menu_panel(&arrangement)], canvas: MENU_PX };
+        if menu_ptr_buttons == 0 {
+            menu_hand = menu_open.then(|| [1, 0].into_iter()
+                .find(|&i| info.hands[i].ray.is_some_and(|r| menu_surface.hit(&r).is_some()))).flatten();
+        }
+        let on_menu = menu_hand.map(|i| (i, info.hands[i]));
+        match on_menu {
+            Some((_, hand)) => {
+                for ev in menu_ptr.update(&menu_surface, &hand, info.dt) {
+                    menu_ptr_at = Some((ev.x, ev.y));
+                    menu_ptr_buttons = ev.buttons & screenpane_input::BTN_LEFT;
+                }
+                menu_pointer = menu_ptr_at.map(|(x, y)| (x as f32 / MENU_PX.0 as f32, y as f32 / MENU_PX.1 as f32));
+                menu_pressed = menu_ptr_buttons != 0;
+            }
+            None => {
+                (menu_pointer, menu_pressed) = (None, false);
+                menu_ptr = Pointer::new(pointer_config);
+                (menu_ptr_at, menu_ptr_buttons) = (None, 0);
+            }
+        }
         if let Some(s) = &screen {
             last_hands = info.hands;
             let before = arrangement;
@@ -942,7 +1222,11 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
         if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none() && on_menu.is_none()) {
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
-            for mut ev in pointer.update(s, &info.hands[active], info.dt) {
+            let mut hand = info.hands[active];
+            if scroll_reverse {
+                hand.scroll = -hand.scroll;
+            }
+            for mut ev in pointer.update(s, &hand, info.dt) {
                 ev.buttons |= mouse.buttons();
                 mouse.follow((ev.x, ev.y));
                 last_pos = Some((ev.x, ev.y));
@@ -977,6 +1261,11 @@ pub fn main(mut args: XrArgs, saved: Option<(PathBuf, Settings)>) -> Result<()> 
         s.set("width_m", format!("{:.3}", arrangement.width_m / arrangement.panels as f32));
         s.set("distance_m", format!("{:.3}", arrangement.distance_m));
         s.set("height_m", format!("{:.3}", arrangement.height_m));
+        s.set("cursor_scale", format!("{cursor_scale:.3}"));
+        s.set("scroll_speed", format!("{:.2}", args.scroll_speed * scroll_factor));
+        s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
+        s.set("reverse_scroll", scroll_reverse);
+        s.set_servers(&servers);
         s.set("layout", value_name(if arrangement.panels == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
         s.set("resolution", value_name(resolution));
         s.set("background", value_name(background));

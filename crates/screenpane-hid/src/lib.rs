@@ -58,6 +58,7 @@ pub struct Hid {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     rx: Receiver<HidEvent>,
+    layouts: Sender<KeyboardLayout>,
 }
 
 impl Hid {
@@ -67,15 +68,24 @@ impl Hid {
         info!("keyboard layout: {}", probe.layout_name());
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = unbounded();
+        let (layouts, layout_rx) = unbounded();
         let s = stop.clone();
         let thread = std::thread::Builder::new().name("hid".into())
-            .spawn(move || Reader::new(opts, tx).run(&s))
+            .spawn(move || Reader::new(opts, tx, layout_rx).run(&s))
             .context("starting the input thread")?;
-        Ok(Self { stop, thread: Some(thread), rx })
+        Ok(Self { stop, thread: Some(thread), rx, layouts })
     }
 
     pub fn events(&self) -> &Receiver<HidEvent> {
         &self.rx
+    }
+
+    /// Changes the keyboard layout for every keyboard (now and later ones). Held keys are released first. Fails if
+    /// the layout does not compile.
+    pub fn set_layout(&self, layout: KeyboardLayout) -> Result<()> {
+        let probe = KeyMapper::new(&layout)?;
+        info!("keyboard layout: {}", probe.layout_name());
+        self.layouts.send(layout).context("the input thread has stopped")
     }
 }
 
@@ -107,6 +117,7 @@ struct Dev {
 struct Reader {
     opts: HidOptions,
     tx: Sender<HidEvent>,
+    layouts: Receiver<KeyboardLayout>,
     devs: Vec<Dev>,
     /// Paths looked at and not used (so they are not opened again each scan).
     ignored: HashSet<PathBuf>,
@@ -114,13 +125,32 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(opts: HidOptions, tx: Sender<HidEvent>) -> Self {
-        Self { opts, tx, devs: Vec::new(), ignored: HashSet::new(), forwarding: true }
+    fn new(opts: HidOptions, tx: Sender<HidEvent>, layouts: Receiver<KeyboardLayout>) -> Self {
+        Self { opts, tx, layouts, devs: Vec::new(), ignored: HashSet::new(), forwarding: true }
+    }
+
+    /// A new layout from the app: new key mappers for every keyboard.
+    fn change_layout(&mut self, layout: KeyboardLayout) {
+        let mut released = Vec::new();
+        for d in &mut self.devs {
+            if let Some(k) = d.keys.as_mut() {
+                released.extend(k.release_all());
+                match KeyMapper::new(&layout) {
+                    Ok(m) => *k = m,
+                    Err(e) => warn!("{}: {e:#}", d.name),
+                }
+            }
+        }
+        self.send_keys(released);
+        self.opts.layout = layout;
     }
 
     fn run(mut self, stop: &AtomicBool) {
         let mut last_scan: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
+            while let Ok(l) = self.layouts.try_recv() {
+                self.change_layout(l);
+            }
             if last_scan.is_none_or(|t| t.elapsed() >= RESCAN) {
                 self.scan();
                 last_scan = Some(Instant::now());

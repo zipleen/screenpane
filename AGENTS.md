@@ -18,7 +18,7 @@ ScreenPane is a native Steam Frame XR app: Mac screen sharing (Apple High Perfor
 - Licenses: MIT/Apache/BSD ok. MPL: keep header. GPL/AGPL: read only, except pippin (AGPL-3.0-or-later), which we build on (ADR 0003): keep its headers; our code is AGPL-3.0-or-later (`// SPDX-License-Identifier: AGPL-3.0-or-later` on top of each file).
 - Write docs in short, simple English (ASD-STE100 style).
 - Log with `tracing` (`info!`, `debug!`, ...). Never log secrets.
-- Secrets (passwords, keys, tokens) are typed at run time and kept in memory only. Never take them as a command-line argument or environment variable, and never write them to disk, logs or the clipboard. Saved logins need an ADR first (the Frame had no Secret Service keyring on 2026-11-23).
+- Secrets (passwords, keys, tokens) are typed at run time and kept in memory only. Never take them as a command-line argument or environment variable, and never write them to disk, logs or the clipboard. The only exception: saved Mac passwords, encrypted with a PIN-derived key in `~/.config/screenpane/vault` (ADR 0008).
 - Build output must not be on the shared folder (`/Volumes/My Shared Files`): it cannot memory-map object files. Set `CARGO_TARGET_DIR` (see `docs/testing.md`).
 - Test tools and raw results stay in `tests/` (not in git). Put every finding in `docs/`.
 

@@ -16,6 +16,21 @@ const NEVER: [&str; 3] = ["password", "pass", "secret"];
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings(BTreeMap<String, String>);
 
+/// A saved Mac (bookmark): where, which account, and its connection options. Never a password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub host: String,
+    pub user: String,
+    pub separate: bool,
+    pub curtain: bool,
+    pub dual: bool,
+    pub dynamic_resolution: bool,
+    pub audio: bool,
+}
+
+/// At most this many saved Macs.
+pub const MAX_SERVERS: usize = 10;
+
 impl Settings {
     /// `$XDG_CONFIG_HOME/screenpane/settings.conf`, else `~/.config/screenpane/settings.conf`.
     pub fn default_path() -> Option<PathBuf> {
@@ -85,6 +100,32 @@ impl Settings {
         self.0.insert(key.to_owned(), v);
     }
 
+    /// The saved Macs, newest first (`server.N.*` keys).
+    pub fn servers(&self) -> Vec<Server> {
+        let flag = |n: usize, k: &str, default: bool| self.get::<bool>(&format!("server.{n}.{k}")).unwrap_or(default);
+        (0..MAX_SERVERS).map_while(|n| {
+            let host = self.get_str(&format!("server.{n}.host"))?.to_owned();
+            let user = self.get_str(&format!("server.{n}.user")).unwrap_or_default().to_owned();
+            Some(Server { host, user, separate: flag(n, "separate", false), curtain: flag(n, "curtain", true),
+                dual: flag(n, "dual", false), dynamic_resolution: flag(n, "dynamic_resolution", false),
+                audio: flag(n, "audio", true) })
+        }).collect()
+    }
+
+    /// Replaces the saved Macs.
+    pub fn set_servers(&mut self, list: &[Server]) {
+        self.0.retain(|k, _| !k.starts_with("server."));
+        for (n, s) in list.iter().take(MAX_SERVERS).enumerate() {
+            self.set(&format!("server.{n}.host"), &s.host);
+            self.set(&format!("server.{n}.user"), &s.user);
+            self.set(&format!("server.{n}.separate"), s.separate);
+            self.set(&format!("server.{n}.curtain"), s.curtain);
+            self.set(&format!("server.{n}.dual"), s.dual);
+            self.set(&format!("server.{n}.dynamic_resolution"), s.dynamic_resolution);
+            self.set(&format!("server.{n}.audio"), s.audio);
+        }
+    }
+
     /// Writes the file (a temporary file, then a rename, so a crash never leaves half a file).
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
@@ -134,5 +175,18 @@ mod tests {
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_macs_newest_first() {
+        let mac = |host: &str| Server { host: host.into(), user: "me".into(), separate: false, curtain: false,
+            dual: true, dynamic_resolution: false, audio: true };
+        let mut s = Settings::default();
+        s.set_servers(&[mac("a.local"), mac("b.local")]);
+        let back = Settings::parse(&s.to_text());
+        assert_eq!(back.servers(), vec![mac("a.local"), mac("b.local")]);
+        s.set_servers(&[mac("b.local")]);
+        assert_eq!(s.servers(), vec![mac("b.local")], "old entries are removed");
+        assert!(!s.to_text().contains("a.local"));
     }
 }

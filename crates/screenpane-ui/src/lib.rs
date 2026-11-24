@@ -2,6 +2,9 @@
 //! screenpane-ui: the menu in XR (ADR 0004), built with egui. No Vulkan or OpenXR here: the app gives the pointer
 //! (where the controller ray hits the menu panel, and the trigger), this crate gives back the actions and egui's
 //! output, which `screenpane-render` draws into the menu's swapchain image.
+//!
+//! Two pages: the settings (tabs Display, Mac, Keyboard) while connected, and the Connect page (tabs Mac, Saved,
+//! Options) before.
 
 use egui::{Pos2, Rect, Vec2};
 
@@ -19,6 +22,14 @@ pub struct MenuState {
     pub width_m: f32,
     pub distance_m: f32,
     pub height_m: f32,
+    /// Size of the pointer (the Mac's cursor), 1 = its own size.
+    pub cursor_scale: f32,
+    /// Scrolling (stick and mouse wheel): speed factor (1 = default) and reversed direction.
+    pub scroll_speed: f32,
+    pub scroll_reverse: bool,
+    /// Keyboard layouts to offer (labels) and the one in use (None: not in the list).
+    pub layouts: Vec<&'static str>,
+    pub layout: Option<usize>,
     /// Some: show the Connect page (host, account, password, on-screen keyboard) instead of the settings.
     pub connect: Option<ConnectState>,
 }
@@ -29,6 +40,32 @@ pub enum Field {
     Host,
     User,
     Password,
+    /// The PIN that encrypts a saved password (ADR 0008).
+    Pin,
+}
+
+/// Connection options chosen on the Connect page (they apply when connecting, and are kept per saved Mac).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// Log in to a session of your own (else: share the screen of the user at the Mac).
+    pub separate: bool,
+    pub curtain: bool,
+    pub dual: bool,
+    pub dynamic_resolution: bool,
+    pub audio: bool,
+    /// Save the password, encrypted with the PIN, after the Mac accepts it.
+    pub save_password: bool,
+}
+
+/// One option of `ConnectOptions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opt {
+    Separate,
+    Curtain,
+    Dual,
+    DynamicResolution,
+    Audio,
+    SavePassword,
 }
 
 /// What the Connect page shows. The password itself never reaches the menu (or egui): only its length.
@@ -37,11 +74,17 @@ pub struct ConnectState {
     pub host: String,
     pub user: String,
     pub password_len: usize,
+    pub pin_len: usize,
+    /// A password is saved for this Mac and account: the PIN alone connects.
+    pub saved_password: bool,
     pub focus: Field,
     /// Why the last try failed (for example a wrong password).
     pub error: Option<String>,
     /// A connection is being made.
     pub busy: bool,
+    /// Saved Macs (host, account), newest first.
+    pub servers: Vec<(String, String)>,
+    pub options: ConnectOptions,
 }
 
 /// A key typed into a text field: from the on-screen keyboard, or a Bluetooth keyboard (`text_key`).
@@ -73,7 +116,8 @@ impl Field {
         match self {
             Field::Host => Field::User,
             Field::User => Field::Password,
-            Field::Password => Field::Host,
+            Field::Password => Field::Pin,
+            Field::Pin => Field::Host,
         }
     }
 }
@@ -88,19 +132,50 @@ pub enum Action {
     Width(f32),
     Distance(f32),
     Height(f32),
+    CursorScale(f32),
+    ScrollSpeed(f32),
+    ScrollReverse(bool),
     Recentre,
+    /// Keyboard layout: index in `MenuState::layouts`.
+    Layout(usize),
+    /// Back to the Connect page.
+    Disconnect,
     Close,
     Quit,
     /// Connect page: a field was chosen, or a key typed into the chosen field.
     Focus(Field),
     Key(TextKey),
     Connect,
+    /// Connect page: fill in saved Mac `i`, or forget it.
+    UseServer(usize),
+    ForgetServer(usize),
+    Option(Opt, bool),
 }
 
 /// Limits of the sliders (the same as the grip controls in `screenpane-input`).
 pub const WIDTH_M: (f32, f32) = (0.3, 4.0);
 pub const DISTANCE_M: (f32, f32) = (0.4, 6.0);
 pub const HEIGHT_M: (f32, f32) = (-1.0, 1.0);
+pub const CURSOR_SCALE: (f32, f32) = (0.5, 8.0);
+pub const SCROLL_SPEED: (f32, f32) = (0.25, 8.0);
+/// One press of Bigger/Smaller or Closer/Farther: this factor.
+pub const STEP: f32 = 1.15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Display,
+    Mac,
+    Input,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ConnectTab {
+    #[default]
+    Mac,
+    Saved,
+    Options,
+}
 
 /// The menu's egui context and pointer state.
 pub struct Menu {
@@ -111,16 +186,17 @@ pub struct Menu {
     time: f64,
     pointer: Option<Pos2>,
     pressed: bool,
-    /// On-screen keyboard: Shift (for one key) and the symbols page.
-    keys: Keyboard,
+    ui: UiState,
     /// Where each named widget was in the last frame (points), for tests.
     #[cfg_attr(not(test), allow(dead_code))]
-    rects: std::collections::HashMap<String, Rect>,
+    rects: Rects,
 }
 
-/// The on-screen keyboard's own state.
+/// The menu's own state: tabs and the on-screen keyboard (Shift for one key, the symbols page).
 #[derive(Clone, Copy, Debug, Default)]
-struct Keyboard {
+struct UiState {
+    tab: SettingsTab,
+    connect_tab: ConnectTab,
     shift: bool,
     symbols: bool,
 }
@@ -139,6 +215,8 @@ impl MenuFrame {
     }
 }
 
+type Rects = std::collections::HashMap<String, Rect>;
+
 impl Menu {
     /// A menu drawn into an image of `size_px` pixels, at `pixels_per_point`.
     pub fn new(size_px: (u32, u32), pixels_per_point: f32) -> Self {
@@ -147,18 +225,18 @@ impl Menu {
         ctx.set_visuals(egui::Visuals::dark());
         // Larger text and targets than on a desktop: the menu is aimed at with a controller ray.
         ctx.all_styles_mut(|s| {
-            for (style, size) in [(egui::TextStyle::Heading, 30.0), (egui::TextStyle::Body, 22.0),
-                (egui::TextStyle::Button, 22.0), (egui::TextStyle::Small, 16.0)] {
+            for (style, size) in [(egui::TextStyle::Heading, 28.0), (egui::TextStyle::Body, 21.0),
+                (egui::TextStyle::Button, 21.0), (egui::TextStyle::Small, 16.0)] {
                 if let Some(f) = s.text_styles.get_mut(&style) {
                     f.size = size;
                 }
             }
-            s.spacing.item_spacing = Vec2::new(14.0, 14.0);
-            s.spacing.button_padding = Vec2::new(16.0, 10.0);
-            s.spacing.slider_width = 360.0;
+            s.spacing.item_spacing = Vec2::new(12.0, 12.0);
+            s.spacing.button_padding = Vec2::new(14.0, 9.0);
+            s.spacing.slider_width = 300.0;
             s.spacing.interact_size.y = 40.0;
         });
-        Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, keys: Keyboard::default(),
+        Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, ui: UiState::default(),
             rects: Default::default() }
     }
 
@@ -208,10 +286,12 @@ impl Menu {
         };
         let mut actions = Vec::new();
         let mut rects = Rects::new();
-        let keys = &mut self.keys;
-        let out = self.ctx.run_ui(input, |ui| match &state.connect {
-            Some(c) => draw_connect(ui, c, keys, &mut actions, &mut rects),
-            None => draw(ui, state, &mut actions, &mut rects),
+        let ui_state = &mut self.ui;
+        let out = self.ctx.run_ui(input, |ui| {
+            egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| match &state.connect {
+                Some(c) => draw_connect(ui, state, c, ui_state, &mut actions, &mut rects),
+                None => draw_settings(ui, state, ui_state, &mut actions, &mut rects),
+            });
         });
         self.rects = rects;
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -219,158 +299,318 @@ impl Menu {
     }
 }
 
-/// The menu's widgets.
-type Rects = std::collections::HashMap<String, Rect>;
+/// A button whose rect is kept (for tests) under `name`. True when clicked.
+fn button(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, selected: bool, size: Option<[f32; 2]>) -> bool {
+    let b = egui::Button::selectable(selected, label);
+    let r = match size {
+        Some(s) => ui.add_sized(s, b),
+        None => ui.add(b),
+    };
+    rects.insert(name.to_owned(), r.rect);
+    r.clicked()
+}
 
-/// The Connect page: three fields and an on-screen keyboard.
-fn draw_connect(ui: &mut egui::Ui, c: &ConnectState, kb: &mut Keyboard, actions: &mut Vec<Action>, rects: &mut Rects) {
-    egui::Frame::central_panel(ui.style()).inner_margin(20.0).show(ui, |ui| {
+/// A row of tabs.
+fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut T, names: &[(T, &str)]) {
+    ui.horizontal(|ui| {
+        for &(t, name) in names {
+            if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([150.0, 40.0])) {
+                *current = t;
+            }
+        }
+    });
+    ui.separator();
+}
+
+/// "label: [a] [b]": two choices, true for the first.
+fn choice(ui: &mut egui::Ui, rects: &mut Rects, label: &str, names: [&str; 2], value: bool) -> Option<bool> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.add_sized([210.0, 36.0], egui::Label::new(label));
+        for (name, v) in names.iter().zip([true, false]) {
+            if button(ui, rects, name, name, value == v, None) && value != v {
+                out = Some(v);
+            }
+        }
+    });
+    out
+}
+
+/// The keyboard layouts as a grid of buttons.
+fn layout_grid(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mut Vec<Action>) {
+    for row in s.layouts.chunks(4).enumerate() {
+        ui.horizontal(|ui| {
+            for (k, name) in row.1.iter().enumerate() {
+                let i = row.0 * 4 + k;
+                if button(ui, rects, name, name, s.layout == Some(i), Some([178.0, 40.0])) && s.layout != Some(i) {
+                    actions.push(Action::Layout(i));
+                }
+            }
+        });
+    }
+}
+
+/// One row: the layout in use, with buttons to go to the one before or after (compact form of the grid).
+fn layout_row(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mut Vec<Action>) {
+    let n = s.layouts.len();
+    if n == 0 {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add_sized([210.0, 36.0], egui::Label::new("Keyboard"));
+        let i = s.layout.unwrap_or(0);
+        if button(ui, rects, "Layout before", "\u{25c0}", false, Some([60.0, 40.0])) {
+            actions.push(Action::Layout((i + n - 1) % n));
+        }
+        ui.add_sized([230.0, 36.0], egui::Label::new(s.layout.map_or("other", |i| s.layouts[i])));
+        if button(ui, rects, "Layout after", "\u{25b6}", false, Some([60.0, 40.0])) {
+            actions.push(Action::Layout((i + 1) % n));
+        }
+    });
+}
+
+fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    ui.horizontal(|ui| {
+        ui.heading("ScreenPane");
+        ui.label(&s.status);
+    });
+    tabs(ui, rects, &mut st.tab, &[(SettingsTab::Display, "Display"), (SettingsTab::Mac, "Mac"),
+        (SettingsTab::Input, "Input")]);
+    match st.tab {
+        SettingsTab::Display => {
+            if let Some(v) = choice(ui, rects, "Background", ["Room", "Black"], s.passthrough) {
+                actions.push(Action::Passthrough(v));
+            }
+            if let Some(v) = choice(ui, rects, "Screens", ["Two", "One"], s.dual) {
+                actions.push(Action::Dual(v));
+            }
+            if let Some(v) = choice(ui, rects, "Resolution", ["Follows size", "Fixed"], s.dynamic_resolution) {
+                actions.push(Action::DynamicResolution(v));
+            }
+            let mut slider = |ui: &mut egui::Ui, name: &str, value: f32, range: (f32, f32), steps: Option<[&str; 2]>,
+                make: fn(f32) -> Action| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([110.0, 36.0], egui::Label::new(name));
+                    let mut v = value;
+                    let r = ui.add(egui::Slider::new(&mut v, range.0..=range.1).suffix(" m").fixed_decimals(2));
+                    rects.insert(name.to_owned(), r.rect);
+                    if r.changed() {
+                        actions.push(make(v));
+                    }
+                    if let Some([less, more]) = steps {
+                        if button(ui, rects, less, less, false, None) {
+                            actions.push(make((value / STEP).clamp(range.0, range.1)));
+                        }
+                        if button(ui, rects, more, more, false, None) {
+                            actions.push(make((value * STEP).clamp(range.0, range.1)));
+                        }
+                    }
+                });
+            };
+            slider(ui, "Size", s.width_m, WIDTH_M, Some(["Smaller", "Bigger"]), Action::Width);
+            slider(ui, "Distance", s.distance_m, DISTANCE_M, Some(["Closer", "Farther"]), Action::Distance);
+            slider(ui, "Height", s.height_m, HEIGHT_M, None, Action::Height);
+            ui.horizontal(|ui| {
+                if button(ui, rects, "Recentre", "Recentre", false, None) {
+                    actions.push(Action::Recentre);
+                }
+                ui.add_space(40.0);
+                ui.label("Pointer");
+                let c = s.cursor_scale;
+                if button(ui, rects, "Pointer smaller", "Smaller", false, None) {
+                    actions.push(Action::CursorScale((c / 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
+                }
+                if button(ui, rects, "Pointer bigger", "Bigger", false, None) {
+                    actions.push(Action::CursorScale((c * 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
+                }
+            });
+            ui.label(egui::RichText::new("Grip on a screen: move it. Grip + stick: distance and size.").small());
+        }
+        SettingsTab::Mac => {
+            ui.label(&s.status);
+            match s.curtain {
+                Some(c) => {
+                    if let Some(v) = choice(ui, rects, "Mac's own display", ["Curtain", "Show"], c) {
+                        actions.push(Action::Curtain(v));
+                    }
+                    ui.label(egui::RichText::new("Show: the Mac's own display, keyboard and mouse work too.").small());
+                }
+                None => {
+                    ui.label("Curtain: only for a shared screen.");
+                }
+            }
+            if button(ui, rects, "Disconnect", "Disconnect", false, None) {
+                actions.push(Action::Disconnect);
+            }
+        }
+        SettingsTab::Input => {
+            if let Some(v) = choice(ui, rects, "Scrolling", ["Normal", "Reversed"], !s.scroll_reverse) {
+                actions.push(Action::ScrollReverse(!v));
+            }
+            ui.horizontal(|ui| {
+                ui.add_sized([210.0, 36.0], egui::Label::new(format!("Scroll speed  x{:.2}", s.scroll_speed)));
+                let v = s.scroll_speed;
+                if button(ui, rects, "Scroll slower", "Slower", false, None) {
+                    actions.push(Action::ScrollSpeed((v / 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
+                }
+                if button(ui, rects, "Scroll faster", "Faster", false, None) {
+                    actions.push(Action::ScrollSpeed((v * 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
+                }
+            });
+            ui.label("Keyboard layout (the keyboard plugged into the Frame):");
+            layout_grid(ui, rects, s, actions);
+        }
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        if button(ui, rects, "Close menu", "Close menu", false, None) {
+            actions.push(Action::Close);
+        }
+        if button(ui, rects, "Quit", "Quit", false, None) {
+            actions.push(Action::Quit);
+        }
+    });
+}
+
+/// The Connect page: the Mac and password with an on-screen keyboard, saved Macs, and connection options.
+fn draw_connect(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>,
+    rects: &mut Rects) {
+    ui.horizontal(|ui| {
         ui.heading("Connect to your Mac");
         if let Some(e) = &c.error {
             ui.colored_label(egui::Color32::from_rgb(255, 120, 100), e);
         }
-        let dots = "\u{2022}".repeat(c.password_len);
-        for (field, label, text) in [(Field::Host, "Mac", c.host.as_str()), (Field::User, "Account", c.user.as_str()),
-            (Field::Password, "Password", dots.as_str())] {
-            ui.horizontal(|ui| {
-                ui.add_sized([130.0, 36.0], egui::Label::new(label));
-                let shown = if c.focus == field { format!("{text}|") } else { text.to_owned() };
-                let r = ui.add_sized([560.0, 40.0], egui::Button::selectable(c.focus == field, shown));
-                rects.insert(label.to_owned(), r.rect);
-                if r.clicked() {
-                    actions.push(Action::Focus(field));
-                }
-            });
-        }
-        ui.add_space(6.0);
-        let rows: [&str; 4] = if kb.symbols {
-            ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
-        } else {
-            ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
-        };
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-        for row in rows {
-            ui.horizontal(|ui| {
-                for ch in row.chars() {
-                    let ch = if kb.shift { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
-                    let r = ui.add_sized([64.0, 46.0], egui::Button::new(ch.to_string()));
-                    rects.insert(format!("key {ch}"), r.rect);
-                    if r.clicked() {
-                        actions.push(Action::Key(TextKey::Char(ch)));
-                        kb.shift = false;
+    });
+    tabs(ui, rects, &mut st.connect_tab, &[(ConnectTab::Mac, "Mac"), (ConnectTab::Saved, "Saved"),
+        (ConnectTab::Options, "Options")]);
+    match st.connect_tab {
+        ConnectTab::Mac => {
+            let dots = "\u{2022}".repeat(c.password_len);
+            let pin_dots = "\u{2022}".repeat(c.pin_len);
+            let password = if c.password_len == 0 && c.saved_password { "saved: type the PIN" } else { dots.as_str() };
+            let mut fields = vec![(Field::Host, "Mac", c.host.as_str()), (Field::User, "Account", c.user.as_str()),
+                (Field::Password, "Password", password)];
+            if c.options.save_password || c.saved_password {
+                fields.push((Field::Pin, "PIN", pin_dots.as_str()));
+            }
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            for (field, label, text) in fields {
+                ui.horizontal(|ui| {
+                    ui.add_sized([120.0, 34.0], egui::Label::new(label));
+                    let shown = if c.focus == field { format!("{text}|") } else { text.to_owned() };
+                    if button(ui, rects, label, &shown, c.focus == field, Some([600.0, 36.0])) {
+                        actions.push(Action::Focus(field));
                     }
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            let mut key = |ui: &mut egui::Ui, name: &str, w: f32, selected: bool| {
-                let r = ui.add_sized([w, 46.0], egui::Button::selectable(selected, name));
-                rects.insert(name.to_owned(), r.rect);
-                r.clicked()
+                });
+            }
+            ui.add_space(4.0);
+            let rows: [&str; 4] = if st.symbols {
+                ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
+            } else {
+                ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
             };
-            if key(ui, "Shift", 90.0, kb.shift) {
-                kb.shift = !kb.shift;
-            }
-            if key(ui, if kb.symbols { "abc" } else { "#+=" }, 80.0, false) {
-                kb.symbols = !kb.symbols;
-            }
-            if key(ui, "space", 200.0, false) {
-                actions.push(Action::Key(TextKey::Char(' ')));
-            }
-            if key(ui, "\u{232b}", 80.0, false) {
-                actions.push(Action::Key(TextKey::Backspace));
-            }
-            if key(ui, "Next", 90.0, false) {
-                actions.push(Action::Key(TextKey::Tab));
-            }
-            ui.add_enabled_ui(!c.busy, |ui| {
-                let r = ui.add_sized([150.0, 46.0], egui::Button::new(if c.busy { "Connecting" } else { "Connect" }));
-                rects.insert("Connect".to_owned(), r.rect);
-                if r.clicked() {
-                    actions.push(Action::Connect);
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            let r = ui.button("Quit");
-            rects.insert("Quit".to_owned(), r.rect);
-            if r.clicked() {
-                actions.push(Action::Quit);
-            }
-            ui.label(egui::RichText::new("A Bluetooth keyboard types here too.").small());
-        });
-    });
-}
-
-fn draw(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rects: &mut Rects) {
-    egui::Frame::central_panel(ui.style()).inner_margin(24.0).show(ui, |ui| {
-        ui.heading("ScreenPane");
-        ui.label(&s.status);
-        ui.separator();
-        let mut choice = |ui: &mut egui::Ui, label: &str, names: [&'static str; 2], value: bool, make: fn(bool) -> Action| {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                for (name, v) in names.iter().zip([true, false]) {
-                    let r = ui.selectable_label(value == v, *name);
-                    rects.insert(name.to_string(), r.rect);
-                    if r.clicked() && value != v {
-                        actions.push(make(v));
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for row in rows {
+                ui.horizontal(|ui| {
+                    for ch in row.chars() {
+                        let ch = if st.shift { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
+                        if button(ui, rects, &format!("key {ch}"), &ch.to_string(), false, Some([64.0, 40.0])) {
+                            actions.push(Action::Key(TextKey::Char(ch)));
+                            st.shift = false;
+                        }
                     }
-                }
-            });
-        };
-        choice(ui, "Background", ["Room", "Black"], s.passthrough, Action::Passthrough);
-        if let Some(c) = s.curtain {
-            choice(ui, "Mac's own display", ["Curtain", "Show"], c, Action::Curtain);
-        }
-        choice(ui, "Screens", ["Two", "One"], s.dual, Action::Dual);
-        choice(ui, "Resolution", ["Follows size", "Fixed"], s.dynamic_resolution, Action::DynamicResolution);
-        ui.separator();
-        let mut slider = |ui: &mut egui::Ui, name: &'static str, value: f32, range: (f32, f32), make: fn(f32) -> Action| {
-            ui.horizontal(|ui| {
-                ui.label(name);
-                let mut v = value;
-                let r = ui.add(egui::Slider::new(&mut v, range.0..=range.1).suffix(" m").fixed_decimals(2));
-                rects.insert(name.to_string(), r.rect);
-                if r.changed() {
-                    actions.push(make(v));
-                }
-            });
-        };
-        slider(ui, "Size", s.width_m, WIDTH_M, Action::Width);
-        slider(ui, "Distance", s.distance_m, DISTANCE_M, Action::Distance);
-        slider(ui, "Height", s.height_m, HEIGHT_M, Action::Height);
-        ui.separator();
-        ui.horizontal(|ui| {
-            for (name, a) in [("Recentre", Action::Recentre), ("Close menu", Action::Close), ("Quit", Action::Quit)] {
-                let r = ui.button(name);
-                rects.insert(name.to_string(), r.rect);
-                if r.clicked() {
-                    actions.push(a);
-                }
+                });
             }
-        });
-        ui.label(egui::RichText::new("Grip on a screen: move it. Grip + stick: distance and size.").small());
-    });
+            ui.horizontal(|ui| {
+                if button(ui, rects, "Shift", "Shift", st.shift, Some([90.0, 40.0])) {
+                    st.shift = !st.shift;
+                }
+                let sym = if st.symbols { "abc" } else { "#+=" };
+                if button(ui, rects, sym, sym, false, Some([80.0, 40.0])) {
+                    st.symbols = !st.symbols;
+                }
+                if button(ui, rects, "space", "space", false, Some([190.0, 40.0])) {
+                    actions.push(Action::Key(TextKey::Char(' ')));
+                }
+                if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([80.0, 40.0])) {
+                    actions.push(Action::Key(TextKey::Backspace));
+                }
+                if button(ui, rects, "Next", "Next", false, Some([90.0, 40.0])) {
+                    actions.push(Action::Key(TextKey::Tab));
+                }
+                ui.add_enabled_ui(!c.busy, |ui| {
+                    if button(ui, rects, "Connect", if c.busy { "Connecting" } else { "Connect" }, false,
+                        Some([150.0, 40.0])) {
+                        actions.push(Action::Connect);
+                    }
+                });
+            });
+        }
+        ConnectTab::Saved => {
+            if c.servers.is_empty() {
+                ui.label("No saved Macs yet: a Mac is saved after it connects.");
+            }
+            for (i, (host, user)) in c.servers.iter().enumerate().take(8) {
+                ui.horizontal(|ui| {
+                    if button(ui, rects, &format!("server {i}"), &format!("{host}  ({user})"), false, Some([560.0, 40.0])) {
+                        actions.push(Action::UseServer(i));
+                        st.connect_tab = ConnectTab::Mac;
+                    }
+                    if button(ui, rects, &format!("forget {i}"), "Forget", false, None) {
+                        actions.push(Action::ForgetServer(i));
+                    }
+                });
+            }
+        }
+        ConnectTab::Options => {
+            let o = c.options;
+            let mut opt = |ui: &mut egui::Ui, label: &str, names: [&str; 2], value: bool, which: Opt| {
+                if let Some(v) = choice(ui, rects, label, names, value) {
+                    actions.push(Action::Option(which, v));
+                }
+            };
+            opt(ui, "Session", ["Log in as me", "Share screen"], o.separate, Opt::Separate);
+            if !o.separate {
+                opt(ui, "Mac's own display", ["Curtain", "Show"], o.curtain, Opt::Curtain);
+            }
+            opt(ui, "Screens", ["Two", "One"], o.dual, Opt::Dual);
+            opt(ui, "Resolution", ["Follows size", "Fixed"], o.dynamic_resolution, Opt::DynamicResolution);
+            opt(ui, "Sound", ["On", "Off"], o.audio, Opt::Audio);
+            opt(ui, "Save password", ["With a PIN", "No"], o.save_password, Opt::SavePassword);
+            ui.label(egui::RichText::new("The PIN encrypts the saved password. Use 6 or more characters: a short PIN \
+                is easy to guess for someone who copies the file.").small());
+            layout_row(ui, rects, s, actions);
+        }
+    }
+    ui.separator();
+    if button(ui, rects, "Quit", "Quit", false, None) {
+        actions.push(Action::Quit);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LAYOUTS: [&str; 6] = ["US", "US (Mac)", "Portugal", "Portugal (Mac)", "UK", "UK (Mac)"];
+    /// The app's menu size (apps/screenpane/src/xr.rs, MENU_PX).
+    const SIZE: (u32, u32) = (1200, 1080);
+
     fn state() -> MenuState {
         MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
-            dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, connect: None }
+            dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, cursor_scale: 2.0,
+            scroll_speed: 1.0, scroll_reverse: false,
+            layouts: LAYOUTS.to_vec(),
+            layout: Some(0), connect: None }
     }
 
-    /// Clicks the widget `name`: aim, press, release. Returns the actions of the release frame.
-    fn click(m: &mut Menu, s: &MenuState, name: &str) -> Vec<Action> {
-        let r = m.rects[name];
-        let size = m.size_points();
-        let uv = (r.center().x / size.x, r.center().y / size.y);
-        run(m, s, Some(uv), false);
-        run(m, s, Some(uv), true);
-        run(m, s, Some(uv), false)
+    fn connect_state() -> MenuState {
+        MenuState { connect: Some(ConnectState { host: "mac.local".into(), user: "me".into(), password_len: 3,
+            pin_len: 0, saved_password: false,
+            focus: Field::Password, error: Some("wrong password".into()), busy: false,
+            servers: vec![("mac.local".into(), "me".into()), ("mini.local".into(), "you".into())],
+            options: ConnectOptions { separate: false, curtain: true, dual: false, dynamic_resolution: false,
+                audio: true, save_password: true } }), ..state() }
     }
 
     fn run(m: &mut Menu, s: &MenuState, at: Option<(f32, f32)>, pressed: bool) -> Vec<Action> {
@@ -379,38 +619,75 @@ mod tests {
         a
     }
 
+    /// Clicks the widget `name`: aim, press, release, then one more frame so the menu shows the result. Returns
+    /// the actions.
+    fn click(m: &mut Menu, s: &MenuState, name: &str) -> Vec<Action> {
+        let r = *m.rects.get(name).unwrap_or_else(|| panic!("no widget {name:?}"));
+        let size = m.size_points();
+        let uv = (r.center().x / size.x, r.center().y / size.y);
+        run(m, s, Some(uv), false);
+        run(m, s, Some(uv), true);
+        let a = run(m, s, Some(uv), false);
+        run(m, s, None, false);
+        a
+    }
+
+    fn fits(m: &Menu) {
+        let size = m.size_points();
+        for (name, r) in &m.rects {
+            assert!(r.max.x <= size.x && r.max.y <= size.y, "{name} fits in the menu: {r:?}");
+        }
+    }
+
     #[test]
-    fn buttons_give_actions() {
-        let mut m = Menu::new((1200, 960), 1.5);
+    fn display_tab_buttons_give_actions() {
+        let mut m = Menu::new(SIZE, 1.5);
         let s = state();
         let (a, out) = m.frame(&s, None, false, 0.016);
         assert!(a.is_empty());
         assert!(!out.primitives.is_empty(), "the menu draws something");
         assert!(!out.textures_delta.set.is_empty(), "the font texture comes with the first frame");
         out.discard();
-        for name in ["Black", "Show", "Two", "Follows size", "Size", "Recentre", "Quit"] {
-            let r = m.rects[name];
-            assert!(r.max.x <= 800.0 && r.max.y <= 640.0, "{name} fits in the menu: {r:?}");
-        }
+        fits(&m);
         assert_eq!(click(&mut m, &s, "Black"), vec![Action::Passthrough(false)]);
-        assert_eq!(click(&mut m, &s, "Show"), vec![Action::Curtain(false)]);
         assert_eq!(click(&mut m, &s, "Two"), vec![Action::Dual(true)]);
+        assert_eq!(click(&mut m, &s, "Bigger"), vec![Action::Width(1.8 * STEP)]);
+        assert_eq!(click(&mut m, &s, "Closer"), vec![Action::Distance(1.5 / STEP)]);
         assert_eq!(click(&mut m, &s, "Recentre"), vec![Action::Recentre]);
+        assert_eq!(click(&mut m, &s, "Pointer bigger"), vec![Action::CursorScale(2.5)]);
         assert_eq!(click(&mut m, &s, "Quit"), vec![Action::Quit]);
         assert_eq!(click(&mut m, &s, "Room"), vec![], "already chosen: no action");
     }
 
     #[test]
+    fn mac_and_keyboard_tabs() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = state();
+        run(&mut m, &s, None, false);
+        assert_eq!(click(&mut m, &s, "tab Mac"), vec![]);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Show"), vec![Action::Curtain(false)]);
+        assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect]);
+        assert_eq!(click(&mut m, &s, "tab Input"), vec![]);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Reversed"), vec![Action::ScrollReverse(true)]);
+        assert_eq!(click(&mut m, &s, "Scroll faster"), vec![Action::ScrollSpeed(1.5)]);
+        assert_eq!(click(&mut m, &s, "Portugal (Mac)"), vec![Action::Layout(3)]);
+        assert_eq!(click(&mut m, &s, "US"), vec![], "already in use");
+    }
+
+    #[test]
     fn no_curtain_choice_without_a_shared_session() {
-        let mut m = Menu::new((1200, 960), 1.5);
+        let mut m = Menu::new(SIZE, 1.5);
         let s = MenuState { curtain: None, ..state() };
         run(&mut m, &s, None, false);
+        click(&mut m, &s, "tab Mac");
         assert!(!m.rects.contains_key("Show"));
     }
 
     #[test]
     fn dragging_the_size_slider_changes_the_size() {
-        let mut m = Menu::new((1200, 960), 1.5);
+        let mut m = Menu::new(SIZE, 1.5);
         let s = state();
         run(&mut m, &s, None, false);
         let r = m.rects["Size"];
@@ -418,41 +695,52 @@ mod tests {
         let at = |x: f32| Some((x / size.x, r.center().y / size.y));
         run(&mut m, &s, at(r.left() + 20.0), false);
         run(&mut m, &s, at(r.left() + 20.0), true);
-        let a = run(&mut m, &s, at(r.right() - 120.0), true);
+        let a = run(&mut m, &s, at(r.right() - 100.0), true);
         let width = a.iter().find_map(|a| if let Action::Width(w) = a { Some(*w) } else { None });
         assert!(width.is_some_and(|w| w > 1.8), "{a:?}");
     }
 
-    fn connect_state() -> MenuState {
-        MenuState { connect: Some(ConnectState { host: "mac.local".into(), user: "me".into(), password_len: 3,
-            focus: Field::Password, error: Some("wrong password".into()), busy: false }), ..state() }
-    }
-
     #[test]
     fn connect_page_types_and_connects() {
-        let mut m = Menu::new((1200, 960), 1.5);
+        let mut m = Menu::new(SIZE, 1.5);
         let s = connect_state();
         run(&mut m, &s, None, false);
-        let size = m.size_points();
-        for (name, r) in &m.rects {
-            assert!(r.max.x <= size.x && r.max.y <= size.y, "{name} fits in the menu: {r:?}");
-        }
+        fits(&m);
         assert_eq!(click(&mut m, &s, "key q"), vec![Action::Key(TextKey::Char('q'))]);
         assert_eq!(click(&mut m, &s, "Shift"), vec![]);
-        run(&mut m, &s, None, false); // the keys show Shift from the next frame
         assert_eq!(click(&mut m, &s, "key Q"), vec![Action::Key(TextKey::Char('Q'))], "Shift: upper case");
         assert_eq!(click(&mut m, &s, "key w"), vec![Action::Key(TextKey::Char('w'))], "Shift was for one key");
         assert_eq!(click(&mut m, &s, "#+="), vec![]);
-        run(&mut m, &s, None, false);
         assert_eq!(click(&mut m, &s, "key @"), vec![Action::Key(TextKey::Char('@'))]);
         assert_eq!(click(&mut m, &s, "\u{232b}"), vec![Action::Key(TextKey::Backspace)]);
         assert_eq!(click(&mut m, &s, "Account"), vec![Action::Focus(Field::User)]);
+        assert_eq!(click(&mut m, &s, "PIN"), vec![Action::Focus(Field::Pin)], "save password on: a PIN field");
         assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect]);
     }
 
     #[test]
+    fn connect_page_saved_macs_and_options() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = connect_state();
+        run(&mut m, &s, None, false);
+        click(&mut m, &s, "tab Saved");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "forget 1"), vec![Action::ForgetServer(1)]);
+        assert_eq!(click(&mut m, &s, "server 1"), vec![Action::UseServer(1)]);
+        assert!(m.rects.contains_key("Password"), "choosing a saved Mac goes back to the Mac tab");
+        click(&mut m, &s, "tab Options");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Log in as me"), vec![Action::Option(Opt::Separate, true)]);
+        assert_eq!(click(&mut m, &s, "Show"), vec![Action::Option(Opt::Curtain, false)]);
+        assert_eq!(click(&mut m, &s, "Off"), vec![Action::Option(Opt::Audio, false)]);
+        assert_eq!(click(&mut m, &s, "No"), vec![Action::Option(Opt::SavePassword, false)]);
+        assert_eq!(click(&mut m, &s, "Layout after"), vec![Action::Layout(1)]);
+        assert_eq!(click(&mut m, &s, "Layout before"), vec![Action::Layout(5)], "wraps around");
+    }
+
+    #[test]
     fn busy_connect_page_cannot_connect_again() {
-        let mut m = Menu::new((1200, 960), 1.5);
+        let mut m = Menu::new(SIZE, 1.5);
         let mut s = connect_state();
         if let Some(c) = s.connect.as_mut() {
             c.busy = true;

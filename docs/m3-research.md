@@ -69,3 +69,31 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   (unverified: check the size against the Mac's own cursor live).
 - Reconnect: pippin's policy (`ui/reconnect.rs`, compiled unchanged by the shim): 1 s, doubling to 30 s, give up
   after 10 minutes without video. Not tested live yet.
+
+## First live use from the library (user, 2026-11-24)
+- Works end to end from the Steam library; Bluetooth and USB keyboard and mouse work; passthrough is useful to find
+  the keyboard; pointing and clicking on the Mac works; picture "looks perfect now".
+- Problems and fixes (2026-11-24, not yet checked in the headset):
+  - Wrong characters (`'` typed as `-`): the keyboard layout was xkb's default (US); the keyboard is Portuguese.
+    Fix: layout list in the menu (Input tab, and Connect page Options), applied live, saved.
+  - Menu buttons never clicked: egui counts a click only if the pointer stays put; the menu used the raw ray.
+    Fix: the menu has its own steady pointer (freeze on trigger pull, tremor filter) and a cursor dot.
+  - Stick scrolling slow (20 clicks/s): now up to 60/s, curved; mouse wheel 3 clicks per notch; reverse option;
+    speed factor in the Input tab.
+  - Mac pointer "so small": shape pixels were taken as canvas pixels; default scale now 2, Pointer
+    Smaller/Bigger in the menu (so the shapes are likely in points, unverified).
+  - The Mac's own display stayed black: curtain on (the default); "Show" is in the menu's Mac tab (the menu could
+    not be clicked before).
+  - Wanted: a button to grow the screen: Smaller/Bigger and Closer/Farther in the Display tab.
+  - Wanted: saved Macs, saved passwords, advanced options: Connect page tabs Saved and Options; passwords
+    encrypted with a PIN (ADR 0008).
+- Steam's "quit / resume" menu at every start (f1frame too): SteamVR's logs (`vrwebhelper_systemui.txt`,
+  2026-11-24 01:32) show the order: Steam starts the app and makes its in-game overlay (01:32:24.9); the app becomes
+  the scene app (01:32:29.2); Steam at once shows its own game menu for the app (`gamepadui.frame.menu`) in the
+  dashboard, which was still open from the library; it hides only on "Resume" (`HideDashboard return_to_game`,
+  01:32:34.9). So it is Steam's behaviour for a non-Steam shortcut started from the open dashboard, not our app.
+  OpenXR has no call to close the dashboard. Unverified: whether real Steam VR games skip it.
+- The run log confirmed the layout cause: `keyboard layout: English (US)` with an Apple Magic Keyboard.
+- xkb has no `es(mac)` layout (container and Frame): the menu list has Latin America instead.
+- Open: some letters seemed to be missing in the user's typed text ("he" for "the"); maybe the user, maybe dropped
+  key events. Check with the layout fixed.

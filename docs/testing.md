@@ -81,6 +81,10 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 - In the headset: start **ScreenPane** from the library. The Connect page shows (Mac, account, password, on-screen
   keyboard; a Bluetooth keyboard types too). After the first connection the Mac and account are saved; the
   password never is. A wrong password, or a session that ends for good, brings the Connect page back.
+- Connect page tabs: Mac (fields, on-screen keyboard), Saved (saved Macs: choose or forget), Options (session,
+  curtain, screens, resolution, sound, save password with a PIN, keyboard layout). Saved passwords: ADR 0008.
+- Menu tabs when connected: Display (background, screens, resolution, size/distance with buttons, height,
+  recentre, pointer size), Mac (curtain, disconnect), Input (scrolling direction and speed, keyboard layout).
 - Logs: `~/.local/state/screenpane/run-*.log` on the Frame (the last 10; never the password or typed keys).
 - From a terminal, `tools/frame.sh run xr ...` still asks for the password there (`--password-prompt terminal|xr`).
 
@@ -98,6 +102,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
 | Launcher: starts with no terminal, Connect page | `core_xr.rs`: `launcher_starts_on_the_connect_page` (runs `tools/ScreenPane`) |
 | Connect page and on-screen keyboard | `screenpane-ui`: `connect_page_*`, `keyboard_keysyms_become_text` |
+| Saved passwords (encrypted, 0600, bound to the Mac) | `apps/screenpane/src/vault.rs` tests |
 | Saved settings | `apps/screenpane/src/settings.rs` tests (never a password) |
 | Menu: actions, GPU drawing, in XR | `screenpane-ui` tests; `screenpane-render/tests/menu.rs`; `core_xr.rs` (`--menu-open`) |
 | Whole frames only | `screenpane-decode`: `assembly_*` |
