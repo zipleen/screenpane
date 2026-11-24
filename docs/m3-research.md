@@ -153,3 +153,16 @@ Source for the protocol: `../shellhop/docs/vnc-hdr.md` (rootshell-vnc, MIT; test
 - Decision for now: no HDR. Look again if the decode time has room to spare, if SteamVR takes HDR swapchains, or
   for a Frame with an HDR panel. The work: mode flag in pippin's display info, the HDR bit in the screen offer,
   10-bit planes in our converter, and a PQ-to-panel tone-mapping shader.
+
+## Steam's game menu at start: fixed (2026-11-24)
+- Cause (SteamVR logs, reproduced with `steam steam://rungameid/<id>`): when a non-Steam shortcut starts, Steam
+  itself opens the dashboard (`ShowDashboardOverlay ... "onShowOverlayRequestFromSteam"`, three times), and about
+  0.3 s after the app's XR session starts it shows the app's game menu there (`gamepadui.frame.menu`, Resume /
+  Quit). The dashboard then stays open until the user presses Resume. Same for f1frame (it has `OpenVR: 1` in
+  `shortcuts.vdf`, so that flag is not the fix).
+- OpenXR has no call to close the dashboard. SteamVR's own tool does: `/opt/steamvr/bin/linuxarm64/vrcmd
+  --hidedashboard` (run with `LD_LIBRARY_PATH` set to its folder). It logs `[HideDashboard] vrcmd ... Hiding`;
+  when already hidden, `already hidden. skipping`.
+- ScreenPane runs it 0.7, 2 and 4.5 s after its XR session starts (`--hide-steam-menu on|off`, default on).
+  Checked on the Frame: menu shown at 15:31:17.5, closed by vrcmd at 15:31:20.9 (nobody wearing the headset, so the
+  frame loop was slow), the next request skipped.

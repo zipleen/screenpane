@@ -122,6 +122,7 @@ print SKIPPED there).
 - `--layout single|dual`: one screen, or one wide display on two screens (asks for 7680x2160; unverified).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
+- `--hide-steam-menu on|off` (default on): closes Steam's Resume/Quit menu after the start (vrcmd --hidedashboard).
 - `--stats-panel` (or menu Mac tab): graphs of the last minute next to the screens.
 - `--virtual-display-attributes N` (default 0, as rootshell-vnc; Screen Sharing.app sends 4).
 - Two screens ask for two 4K Mac displays side by side (not one wide one).
