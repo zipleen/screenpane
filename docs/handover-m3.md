@@ -107,14 +107,18 @@ One Euro filter, analog trigger, `--session share|separate`, `--curtain on|off` 
 `--background passthrough|black`, `screenpane-hid` (evdev + xkbcommon, `--keyboard*`, `--mouse-speed`). All tests
 pass in the container; built and smoke-run on the Frame (no headset, no keyboard paired).
 
+Session 4 (2026-11-24): move/resize screens with the controller, `--layout dual` (pippin `set_max_backing`),
+`--resolution dynamic`, `--audio`, `--reconnect`, Mac cursor shapes, core suite (`tools/frame-test.sh`, all
+pass on the Frame unattended).
+
 ## Next steps, in order
-1. Headset checks: clicks with the new pointer (tune `PointerConfig` defaults), passthrough, `--curtain off`
-   with the Mac's own mouse and keyboard, and a paired Bluetooth keyboard and mouse.
-2. In-app controls with the controller: screen size and distance (user: "with the remote, later"), then menus
-   (ADR 0004, still proposed).
-3. Dynamic resolution: change the virtual display size when the screen size changes (`Session::resize`).
-4. Two screens (ADR 0006): configurable `MAX_BACKING` on the pippin branch, then two panels.
-5. `tools/frame-test.sh`; rebuild the container image (Dockerfile change).
+1. Live checks with the user: clicks (tune `PointerConfig`), passthrough, `--curtain off`, sound, cursor shape
+   size, reconnect (turn Wi-Fi off and on), `--layout dual` (does macOS accept 7680x2160?), dynamic resolution,
+   Bluetooth keyboard and mouse.
+2. Menus (ADR 0004, still proposed): connect, layout, curtain, size, without command-line options.
+3. Saved settings (not secrets): layout, screen place and size, keyboard layout.
+4. Start from the Frame's library (no terminal): needs password entry in XR (menu + keyboard).
+5. Rebuild the container image (Dockerfile change).
 
 ## Needs the user
 - Push branch `screenpane` of the pippin fork (`cd vendor/pippin && git push -u origin screenpane`) before

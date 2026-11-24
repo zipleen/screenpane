@@ -37,14 +37,32 @@ pub struct FrameInput {
     /// The panels (in the LOCAL space: origin at the head position when the app started), each showing its part
     /// of the canvas.
     pub panels: Vec<Screen>,
-    /// The cursor: point in space and the yaw of the panel it is on; None hides it.
-    pub cursor: Option<(Vec3, f32)>,
+    /// The cursor; None hides it.
+    pub cursor: Option<CursorDraw>,
     /// Cursor diameter in metres.
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
     pub force: bool,
     /// Show the room behind the screen (ALPHA_BLEND), if the runtime offers it; else a black background.
     pub passthrough: bool,
+}
+
+/// Where and how to draw the cursor.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorDraw {
+    /// The pointer position in space (the shape's hotspot goes here), on a panel turned by `yaw`.
+    pub at: Vec3,
+    pub yaw: f32,
+    /// The Mac's cursor shape (an id given to `set_cursor_shape`) and metres per shape pixel; None draws the dot.
+    pub shape: Option<(u32, f32)>,
+}
+
+/// A cursor shape from the Mac, as a static image.
+struct Shape {
+    swapchain: xr::Swapchain<xr::Vulkan>,
+    width: u32,
+    height: u32,
+    hotspot: (u32, u32),
 }
 
 /// Facts about one frame.
@@ -197,6 +215,8 @@ pub struct Xr {
     focused: bool,
     last_time: Option<xr::Time>,
     cursor: Option<xr::Swapchain<xr::Vulkan>>,
+    /// The Mac's cursor shapes by id.
+    shapes: std::collections::HashMap<u32, Shape>,
     /// A small fully transparent image: the projection layer that lets passthrough show (see `frame`).
     clear: Option<xr::Swapchain<xr::Vulkan>>,
     /// Blend mode of the last frame (logged when it changes).
@@ -298,7 +318,7 @@ impl Xr {
         Ok(Self {
             instance, session, waiter, stream, space, view_space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
-            cursor: None, clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
+            cursor: None, shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
     }
 
@@ -403,8 +423,28 @@ impl Xr {
         self.blend_modes.contains(&xr::EnvironmentBlendMode::ALPHA_BLEND)
     }
 
-    /// Makes a static image swapchain of `CURSOR_PX` square with the given RGBA pixels.
-    fn static_image(&self, rgba: &[u8]) -> Result<xr::Swapchain<xr::Vulkan>> {
+    /// Keeps the Mac's cursor shape `id` (straight-alpha RGBA, `width` x `height`, hotspot in pixels) for
+    /// `CursorDraw::shape`. Shapes are cached by id; at most 64 are kept.
+    pub fn set_cursor_shape(&mut self, id: u32, width: u32, height: u32, hotspot: (u32, u32), rgba: &[u8])
+        -> Result<()> {
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            bail!("cursor shape {width}x{height} with {} bytes", rgba.len());
+        }
+        if self.shapes.len() >= 64 {
+            self.shapes.clear();
+        }
+        let swapchain = self.static_image(width, height, rgba)?;
+        self.shapes.insert(id, Shape { swapchain, width, height, hotspot });
+        Ok(())
+    }
+
+    /// The cursor shape `id` is known (it was given to `set_cursor_shape`).
+    pub fn has_cursor_shape(&self, id: u32) -> bool {
+        self.shapes.contains_key(&id)
+    }
+
+    /// Makes a static image swapchain with the given RGBA pixels.
+    fn static_image(&self, width: u32, height: u32, rgba: &[u8]) -> Result<xr::Swapchain<xr::Vulkan>> {
         let (format, bgr) = [(vk::Format::R8G8B8A8_SRGB, false), (vk::Format::B8G8R8A8_SRGB, true)]
             .into_iter()
             .find(|(f, _)| self.formats.contains(&(f.as_raw() as i64)))
@@ -415,8 +455,8 @@ impl Xr {
                 | xr::SwapchainUsageFlags::SAMPLED,
             format: format.as_raw() as _,
             sample_count: 1,
-            width: CURSOR_PX,
-            height: CURSOR_PX,
+            width,
+            height,
             face_count: 1,
             array_size: 1,
             mip_count: 1,
@@ -426,10 +466,10 @@ impl Xr {
         sc.wait_image(xr::Duration::INFINITE)?;
         let mut px = rgba.to_vec();
         if bgr {
-            px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
         }
-        let r = screenpane_render::upload_rgba_once(&self.vk, vk::Image::from_raw(images[i as usize]), CURSOR_PX,
-            CURSOR_PX, &px);
+        let r = screenpane_render::upload_rgba_once(&self.vk, vk::Image::from_raw(images[i as usize]), width,
+            height, &px);
         sc.release_image()?;
         r?;
         Ok(sc)
@@ -438,7 +478,7 @@ impl Xr {
     /// Makes the cursor swapchain (a static image: a dot). Called once, lazily.
     fn ensure_cursor(&mut self) -> Result<()> {
         if self.cursor.is_none() {
-            self.cursor = Some(self.static_image(&screenpane_render::cursor_dot(CURSOR_PX))?);
+            self.cursor = Some(self.static_image(CURSOR_PX, CURSOR_PX, &screenpane_render::cursor_dot(CURSOR_PX))?);
         }
         Ok(())
     }
@@ -446,7 +486,7 @@ impl Xr {
     /// Makes the transparent image for passthrough. Called once, lazily.
     fn ensure_clear(&mut self) -> Result<()> {
         if self.clear.is_none() {
-            self.clear = Some(self.static_image(&vec![0u8; (CURSOR_PX * CURSOR_PX * 4) as usize])?);
+            self.clear = Some(self.static_image(CURSOR_PX, CURSOR_PX, &vec![0u8; (CURSOR_PX * CURSOR_PX * 4) as usize])?);
         }
         Ok(())
     }
@@ -556,14 +596,33 @@ impl Xr {
             }).collect(),
             None => Vec::new(),
         };
-        let cursor = match (input.cursor, self.cursor.as_ref(), quad) {
-            (Some((at, yaw)), Some(sc), Some(_)) => Some(xr::CompositionLayerQuad::new()
-                .space(&self.space)
-                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0).image_rect(small))
-                .pose(xr::Posef { orientation: yaw_quat(yaw), position: xr::Vector3f { x: at.x, y: at.y, z: at.z } })
-                .size(xr::Extent2Df { width: input.cursor_m, height: input.cursor_m })),
+        let cursor = match (input.cursor, quad) {
+            (Some(c), Some(_)) => {
+                // The Mac's shape with its hotspot on the pointer, or the dot centred on it.
+                let (sc, size, offset) = match c.shape.and_then(|(id, m)| self.shapes.get(&id).map(|s| (s, m))) {
+                    Some((s, m)) => (Some(&s.swapchain),
+                        (s.width as f32 * m, s.height as f32 * m),
+                        ((s.width as f32 / 2.0 - s.hotspot.0 as f32) * m, (s.hotspot.1 as f32 - s.height as f32 / 2.0) * m)),
+                    None => (self.cursor.as_ref(), (input.cursor_m, input.cursor_m), (0.0, 0.0)),
+                };
+                let (w, h) = match c.shape.and_then(|(id, _)| self.shapes.get(&id)) {
+                    Some(s) => (s.width as i32, s.height as i32),
+                    None => (CURSOR_PX as i32, CURSOR_PX as i32),
+                };
+                let o = screenpane_input::rotate_y(Vec3 { x: offset.0, y: offset.1, z: 0.0 }, c.yaw);
+                sc.map(|sc| xr::CompositionLayerQuad::new()
+                    .space(&self.space)
+                    // Straight alpha (the Mac's shapes and our dot).
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(xr::SwapchainSubImage::new().swapchain(sc).image_array_index(0)
+                        .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
+                            extent: xr::Extent2Di { width: w, height: h } }))
+                    .pose(xr::Posef { orientation: yaw_quat(c.yaw),
+                        position: xr::Vector3f { x: c.at.x + o.x, y: c.at.y + o.y, z: c.at.z + o.z } })
+                    .size(xr::Extent2Df { width: size.0, height: size.1 }))
+            }
             _ => None,
         };
         // Bottom to top: passthrough hole, screen, cursor.
@@ -598,6 +657,7 @@ impl Drop for Xr {
         // The swapchains and session must go before the Vulkan device.
         self.quad = None;
         self.cursor = None;
+        self.shapes.clear();
         self.clear = None;
     }
 }

@@ -5,6 +5,8 @@ use std::process::Command;
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // One shader today; add more names here.
+    #[allow(clippy::single_element_loop)]
     for name in ["yuv444_to_rgb.comp"] {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");

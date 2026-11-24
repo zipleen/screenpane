@@ -130,6 +130,20 @@ fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
 
 /// Asks for the password on the terminal and starts a pippin session. Events arrive on the returned channel.
 pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, Receiver<Event>)> {
+    let (cfg, request) = session_config(mac, stats_json)?;
+    Ok(start_session(cfg, request))
+}
+
+/// Starts a session (also for a reconnect, with `cfg.resumed` set). Events arrive on the returned channel.
+pub fn start_session(cfg: session::Config, request: DisplayRequest) -> (Session, Receiver<Event>) {
+    let (tx, rx) = unbounded();
+    let session = Session::start(cfg, request, Arc::new(stats::ChannelSink(tx)));
+    (session, rx)
+}
+
+/// Asks for the password on the terminal and makes the session settings. The password stays in memory only
+/// (in the returned config, for reconnects).
+pub fn session_config(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(session::Config, DisplayRequest)> {
     let host = resolve_ipv4(&mac.host, mac.port)?;
     let password = rpassword::prompt_password(format!("Password for {}@{}: ", mac.user, mac.host))
         .context("reading the password from the terminal")?;
@@ -172,9 +186,7 @@ pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, R
     let request = DisplayRequest::for_pixels(w, h, mac.scale);
     info!("asking for a virtual display of {}x{} points at {}x ({}x{} pixels)", request.width, request.height,
         request.scale, w, h);
-    let (tx, rx) = unbounded();
-    let session = Session::start(cfg, request, Arc::new(stats::ChannelSink(tx)));
-    Ok((session, rx))
+    Ok((cfg, request))
 }
 
 fn main() -> Result<()> {

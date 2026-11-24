@@ -71,3 +71,22 @@ fn xr_app_shows_the_test_streams() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Core test: the Mac's sound can play on the Frame: libfdk-aac loads (AAC-ELD decoder) and there is an audio
+/// output device, from an ssh session like `tools/frame.sh run`. Frame only (`SCREENPANE_XR_TEST=1`).
+#[test]
+fn audio_can_play_on_the_frame() {
+    if std::env::var("SCREENPANE_XR_TEST").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: Frame only; run with SCREENPANE_XR_TEST=1 (tools/frame-test.sh)");
+        return;
+    }
+    pippin_core::audio::aac::Decoder::new().expect("AAC-ELD decoder (libfdk-aac)");
+    let player = pippin_core::audio::Player::new().expect("audio output");
+    // 10 ms of a quiet 440 Hz tone (48 kHz stereo), as one packet would bring.
+    let pcm: Vec<i16> = (0..480).flat_map(|i| {
+        let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 500.0) as i16;
+        [v, v]
+    }).collect();
+    player.push(&pcm);
+    player.flush();
+}

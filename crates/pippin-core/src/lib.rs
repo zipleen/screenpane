@@ -23,6 +23,11 @@ pub mod rtp;
 #[path = "../../../vendor/pippin/src/session/mod.rs"]
 #[allow(dead_code, unused_imports)]
 pub mod session;
+/// pippin's reconnect policy (pure logic from its desktop UI): back-off between attempts, give up after 10
+/// minutes without video.
+#[path = "../../../vendor/pippin/src/ui/reconnect.rs"]
+#[allow(dead_code)]
+pub mod reconnect;
 #[path = "../../../vendor/pippin/src/video/mod.rs"]
 #[allow(dead_code, unused_imports)]
 pub mod video;

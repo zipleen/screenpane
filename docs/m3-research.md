@@ -58,3 +58,14 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   Performance mode is unverified.
 - Blend modes on the Frame's SteamVR: `[OPAQUE, ALPHA_BLEND]`. Passthrough (`--background passthrough`, the
   default) uses ALPHA_BLEND with a transparent projection layer, as f1frame does. Not yet seen in the headset.
+
+## Unattended runs on the Frame (2026-11-24)
+- `XR_KHR_composition_layer_cylinder`: not available on the Frame's SteamVR 2.18.2. A curved screen would need our
+  own rendering (a projection layer), not a compositor layer.
+- `--layout dual` with the clips (one 3840x2160 canvas on two panels): runs, 4.3-4.7 ms GPU per frame as before.
+- Audio: pippin's AAC-ELD decoder (libfdk-aac 2.0.3) and player (cpal, PipeWire 1.6.8 through ALSA) start from an
+  ssh session. Live sound not heard yet.
+- Mac cursor shapes are drawn with their hotspot on the pointer; shape pixels are taken as canvas pixels
+  (unverified: check the size against the Mac's own cursor live).
+- Reconnect: pippin's policy (`ui/reconnect.rs`, compiled unchanged by the shim): 1 s, doubling to 30 s, give up
+  after 10 minutes without video. Not tested live yet.

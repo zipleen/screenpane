@@ -11,15 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use pippin_core::session::{Event, Session};
+use crossbeam_channel::Receiver;
+use pippin_core::reconnect::{OnEnd, Reconnector};
+use pippin_core::session::{self, CursorShape, Event, Session};
 use pippin_core::video::decoder::{Layout, Picture};
 use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, TileStore, pin_current_thread};
 use screenpane_render::{CanvasLayout, Converter, PlaneData};
 use screenpane_hid::{Hid, HidEvent, HidOptions, KeyboardLayout};
 use pippin_core::proto::messages::DisplayRequest;
 use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Surface};
-use screenpane_xr::{FrameInput, Status, Xr};
-use tracing::{info, warn};
+use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
+use tracing::{debug, info, warn};
 
 #[derive(clap::Args)]
 pub struct XrArgs {
@@ -97,9 +99,24 @@ pub struct XrArgs {
     pub snapshot: Option<PathBuf>,
     #[arg(long, default_value_t = 5)]
     pub snapshot_after: u64,
+    /// Reconnect by itself when the connection drops (pippin's policy: waits 1 s, then up to 30 s between tries;
+    /// gives up after 10 minutes without a picture). The password stays in memory only.
+    #[arg(long, value_enum, default_value_t = crate::Toggle::On)]
+    pub reconnect: crate::Toggle,
     /// Append pippin's per-second metrics (JSON lines) to this file (live only).
     #[arg(long)]
     pub stats_json: Option<PathBuf>,
+}
+
+/// Which cursor to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorKind {
+    /// Our dot (before the Mac sends a shape, and for clips).
+    Dot,
+    /// The Mac's shape with this id.
+    Mac(u32),
+    /// The Mac hid its pointer (a 0x0 shape).
+    Hidden,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +152,109 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// Keeps the source alive while the loop runs.
 enum Source {
     Clip(#[allow(dead_code)] ClipPlayer),
-    Live(Session),
+    Live(Box<Live>),
+}
+
+impl Source {
+    /// The live session, while one is up.
+    fn session(&self) -> Option<&Session> {
+        match self {
+            Source::Live(l) => l.session.as_ref(),
+            Source::Clip(_) => None,
+        }
+    }
+}
+
+/// A live Mac session that comes back by itself after a drop.
+struct Live {
+    /// Settings with the password (memory only), for reconnects.
+    cfg: session::Config,
+    /// The display size to ask for (also after a reconnect).
+    request: DisplayRequest,
+    session: Option<Session>,
+    rx: Option<Receiver<Event>>,
+    reconnector: Reconnector,
+    retry_due: Option<Instant>,
+    session_args: crate::SessionArgs,
+}
+
+/// What a live session reported this frame, for the main loop.
+#[derive(Default)]
+struct LiveNews {
+    /// The session ended for good (with the reason).
+    ended: Option<String>,
+    cursors: Vec<CursorShape>,
+    /// A new session started: input state on the Mac is gone.
+    restarted: bool,
+}
+
+impl Live {
+    fn start(cfg: session::Config, request: DisplayRequest, reconnect: bool, session_args: crate::SessionArgs)
+        -> Self {
+        let (session, rx) = crate::start_session(cfg.clone(), request);
+        Self { cfg, request, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
+            retry_due: None, session_args }
+    }
+
+    /// Handles the session's events; reconnects when it is time.
+    fn poll(&mut self, store: &TileStore) -> LiveNews {
+        let mut news = LiveNews::default();
+        if self.retry_due.is_some_and(|t| Instant::now() >= t) {
+            self.retry_due = None;
+            info!("reconnecting");
+            let cfg = session::Config { resumed: true, ..self.cfg.clone() };
+            let (session, rx) = crate::start_session(cfg, self.request);
+            (self.session, self.rx) = (Some(session), Some(rx));
+            news.restarted = true;
+        }
+        let events: Vec<Event> = self.rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for ev in events {
+            match ev {
+                Event::Frame => {
+                    if let Some(s) = &self.session {
+                        s.frames().take().into_iter().for_each(|(t, p)| store.put(t, p));
+                    }
+                    self.reconnector.video();
+                }
+                Event::Canvas { width, height } => {
+                    info!("canvas {width}x{height}");
+                    store.set_canvas(width, height);
+                }
+                Event::Connected => {
+                    info!("{}", if self.reconnector.reconnecting() { "reconnected" } else { "connected" });
+                    self.reconnector.connected();
+                    if let Some(s) = &self.session {
+                        crate::on_connected(s, &self.session_args);
+                    }
+                }
+                Event::Cursor(c) => news.cursors.push(c),
+                Event::Reconfigure => {
+                    if let Some(s) = &self.session {
+                        s.resize(self.request);
+                    }
+                }
+                Event::Closed(m) => self.end(m.unwrap_or_else(|| "closed by the host".into()), false, &mut news),
+                Event::Lost(m) => self.end(m, true, &mut news),
+            }
+        }
+        news
+    }
+
+    fn end(&mut self, reason: String, retryable: bool, news: &mut LiveNews) {
+        match self.reconnector.ended(retryable) {
+            OnEnd::Retry(delay) => {
+                warn!("{reason}; reconnecting in {} s", delay.as_secs());
+                // Joins the old threads, so the UDP ports are free for the next session.
+                if let Some(s) = self.session.take() {
+                    s.shutdown();
+                }
+                self.rx = None;
+                self.retry_due = Some(Instant::now() + delay);
+            }
+            OnEnd::Exit => news.ended = Some(reason),
+            OnEnd::GiveUp => news.ended = Some(format!("gave up reconnecting after 10 minutes without video ({reason})")),
+        }
+    }
 }
 
 pub fn main(args: XrArgs) -> Result<()> {
@@ -145,7 +264,7 @@ pub fn main(args: XrArgs) -> Result<()> {
     }
     let store = Arc::new(TileStore::default());
     let times = Arc::new(DecodeTimes::default());
-    let ended = Arc::new(AtomicBool::new(false));
+    let mut ended = false;
 
     // The XR session first: if SteamVR is not there, fail before asking for a password.
     let mut xr = Xr::new("ScreenPane")?;
@@ -169,7 +288,7 @@ pub fn main(args: XrArgs) -> Result<()> {
         Resolution::Dynamic => fit(arrangement.dynamic_pixels(args.scale as f32)),
     };
 
-    let (source, expected_tiles) = match &args.clip_dir {
+    let (mut source, expected_tiles) = match &args.clip_dir {
         Some(dir) => {
             let mut files = Vec::new();
             for i in 0.. {
@@ -204,34 +323,9 @@ pub fn main(args: XrArgs) -> Result<()> {
             if let Err(e) = pin_current_thread(&FRAME_FAST_CPUS) {
                 warn!("{e:#}");
             }
-            let (session, rx) = crate::connect(&mac, args.stats_json.clone())?;
-            let (s2, store2, ended2) = (session.clone(), store.clone(), ended.clone());
-            let session_args = args.session.clone();
-            std::thread::Builder::new().name("events".into()).spawn(move || {
-                for ev in rx.iter() {
-                    match ev {
-                        Event::Frame => s2.frames().take().into_iter().for_each(|(t, p)| store2.put(t, p)),
-                        Event::Canvas { width, height } => {
-                            info!("canvas {width}x{height}");
-                            store2.set_canvas(width, height);
-                        }
-                        Event::Connected => {
-                            info!("connected");
-                            crate::on_connected(&s2, &session_args);
-                        }
-                        Event::Closed(m) => {
-                            warn!("session closed: {}", m.unwrap_or_else(|| "by the host".into()));
-                            ended2.store(true, Ordering::Relaxed);
-                        }
-                        Event::Lost(m) => {
-                            warn!("connection lost: {m}");
-                            ended2.store(true, Ordering::Relaxed);
-                        }
-                        Event::Cursor(_) | Event::Reconfigure => {}
-                    }
-                }
-            })?;
-            (Source::Live(session), None)
+            let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
+            let live = Live::start(cfg, request, args.reconnect == crate::Toggle::On, args.session.clone());
+            (Source::Live(Box::new(live)), None)
         }
     };
 
@@ -250,6 +344,7 @@ pub fn main(args: XrArgs) -> Result<()> {
     let mut keys_sent = 0u32;
 
     let mut mover = Mover::default();
+    let mut cursor_shape = CursorKind::Dot;
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
     let mut asked = first_pixels;
     let mut resized_at: Option<Instant> = None;
@@ -267,7 +362,37 @@ pub fn main(args: XrArgs) -> Result<()> {
 
     loop {
         let timed_out = args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds);
-        if (STOP.load(Ordering::Relaxed) || timed_out || ended.load(Ordering::Relaxed)) && !exit_asked {
+        // Live session: events, reconnects, cursor shapes.
+        if let Source::Live(live) = &mut source {
+            let news = live.poll(&store);
+            if let Some(reason) = news.ended {
+                warn!("session ended: {reason}");
+                ended = true;
+            }
+            if news.restarted {
+                // The Mac forgot held keys and buttons with the old session.
+                let _ = mouse.release(0);
+                pointer = Pointer::new(PointerConfig::default());
+            }
+            for c in news.cursors {
+                cursor_shape = match (c.width, c.height, &c.rgba) {
+                    (0, _, _) | (_, 0, _) => CursorKind::Hidden,
+                    (w, h, Some(rgba)) if c.fresh || !xr.has_cursor_shape(c.cache_id) => {
+                        let hot = (c.hotspot.0.min(w - 1) as u32, c.hotspot.1.min(h - 1) as u32);
+                        match xr.set_cursor_shape(c.cache_id, w as u32, h as u32, hot, rgba) {
+                            Ok(()) => CursorKind::Mac(c.cache_id),
+                            Err(e) => {
+                                debug!("cursor shape: {e:#}");
+                                CursorKind::Dot
+                            }
+                        }
+                    }
+                    _ if xr.has_cursor_shape(c.cache_id) => CursorKind::Mac(c.cache_id),
+                    _ => CursorKind::Dot,
+                };
+            }
+        }
+        if (STOP.load(Ordering::Relaxed) || timed_out || ended) && !exit_asked {
             info!("stopping");
             exit_asked = true;
             xr.request_exit()?;
@@ -322,7 +447,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                 match (ev, screen.as_ref()) {
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
-                        if let Source::Live(session) = &source {
+                        if let Some(session) = source.session() {
                             session.key(down, keysym);
                         }
                     }
@@ -341,7 +466,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                     mouse_used = Some(Instant::now());
                     last_pos = Some((ev.x, ev.y));
                     pointer_events += 1;
-                    if let Source::Live(session) = &source {
+                    if let Some(session) = source.session() {
                         session.pointer(ev.buttons, ev.x, ev.y);
                     }
                 }
@@ -351,12 +476,20 @@ pub fn main(args: XrArgs) -> Result<()> {
             let pos = last_pos?;
             let aimed = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
             let moused = mouse_used.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-            if !(aimed || moused) || mover.grabbing().is_some() {
+            if !(aimed || moused) || mover.grabbing().is_some() || cursor_shape == CursorKind::Hidden {
                 return None;
             }
             let uv = (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32);
             // 5 mm in front of the screen, so it is never hidden by it.
-            s.locate(uv, 0.005).map(|(i, p)| (p, s.panels[i].yaw))
+            let (i, at) = s.locate(uv, 0.005)?;
+            let panel = &s.panels[i];
+            // The Mac's shape at the canvas scale (shape pixels taken as canvas pixels: unverified).
+            let m_per_px = panel.width_m / ((panel.u_range.1 - panel.u_range.0) * s.canvas.0 as f32);
+            let shape = match cursor_shape {
+                CursorKind::Mac(id) => Some((id, m_per_px)),
+                _ => None,
+            };
+            Some(CursorDraw { at, yaw: panel.yaw, shape })
         });
         let frame_input = FrameInput {
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
@@ -408,7 +541,7 @@ pub fn main(args: XrArgs) -> Result<()> {
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
         if args.resolution == Resolution::Dynamic
-            && let (Some(t), Source::Live(session)) = (resized_at, &source)
+            && let (Some(t), Source::Live(live)) = (resized_at, &mut source)
             && t.elapsed() >= Duration::from_millis(700)
             && mover.grabbing().is_none()
         {
@@ -418,7 +551,8 @@ pub fn main(args: XrArgs) -> Result<()> {
                 let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
                 info!("dynamic resolution: asking for {}x{} points ({}x{} pixels)", req.width, req.height,
                     want.0, want.1);
-                if session.resize(req) {
+                live.request = req;
+                if live.session.as_ref().is_some_and(|s| s.resize(req)) {
                     asked = want;
                 }
             }
@@ -431,7 +565,7 @@ pub fn main(args: XrArgs) -> Result<()> {
                 mouse.follow((ev.x, ev.y));
                 last_pos = Some((ev.x, ev.y));
                 pointer_events += 1;
-                if let Source::Live(session) = &source {
+                if let Some(session) = source.session() {
                     session.pointer(ev.buttons, ev.x, ev.y);
                 }
             }
@@ -458,7 +592,9 @@ pub fn main(args: XrArgs) -> Result<()> {
     }
 
     drop(converter);
-    if let Source::Live(s) = source {
+    if let Source::Live(live) = source
+        && let Some(s) = live.session
+    {
         s.shutdown();
     }
     info!("done after {:.1} s", start.elapsed().as_secs_f32());
@@ -470,7 +606,7 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
     use std::io::Write;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     write!(f, "P6\n{} {}\n255\n", l.width, l.height)?;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         f.write_all(&px[..3])?;
     }
     Ok(())

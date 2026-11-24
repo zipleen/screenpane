@@ -75,6 +75,34 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 
 `--always-draw` draws even when nobody wears the headset; `--snapshot` saves the converted picture (PPM).
 
+## Core test suite (run it before every commit)
+`tools/frame-test.sh` syncs the tree to the Frame and runs every test there, unattended (nobody wears the
+headset; SteamVR must run). Exit code 0: the core features still work. It runs with `SCREENPANE_REQUIRE_GPU=1`
+and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
+
+| Feature | Test |
+|---|---|
+| Decode Apple-like tiles (4:4:4 HEVC) | `screenpane-render/tests/pipeline.rs`: `every_fixture_tile_decodes_to_planar_444` |
+| Colour conversion (CPU reference) | `pipeline.rs`: `cpu_conversion_shows_the_pattern`; `cpu::tests` |
+| GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
+| The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
+| Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
+| Whole frames only | `screenpane-decode`: `assembly_*` |
+| Pointer and clicks | `screenpane-input`: click, freeze, drag, filter, mouse tests |
+| Screens: hit test, two panels, move/resize | `screenpane-input`: `turned_panel_*`, `two_panels_*`, `grip_*`, `stick_click_*` |
+| Keyboard layouts | `screenpane-hid`: `keymap::tests` |
+| pippin protocol, RTP, reconnect policy | pippin's own tests (compiled by `pippin-core`) |
+
+`tools/container.sh test` runs the same tests in the build container (GPU on lavapipe; the XR and audio tests
+print SKIPPED there).
+
+## Live options (2026-11-24)
+- `--layout single|dual`: one screen, or one wide display on two screens (asks for 7680x2160; unverified).
+- `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
+- `--reconnect on|off` (default on), `--audio on|off` (default on).
+- In XR: grip on a screen moves it; grip + stick up/down: farther/closer; grip + stick left/right: smaller/bigger;
+  grip + stick click: back in front of you.
+
 ## Live options (2026-11-23)
 - `--session share|separate`: share the console user's screen, or log in to your own session (pippin `Alt`).
 - `--curtain on|off` (share only, default on) and `--curtain-note TEXT`.
