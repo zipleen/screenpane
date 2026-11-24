@@ -1,6 +1,7 @@
 # 0004 Menus with egui, rendered into a quad layer
 
-Status: proposed 2026-11-23 (not yet decided by the user).
+Status: built 2026-11-24 (the user asked to "start building the rest of the features"); the user still has to
+see it in the headset and accept it.
 
 ## Context
 - M3 needs menus in XR: connect, layout (one or two screens), size and distance, keyboard options.
@@ -20,7 +21,19 @@ Status: proposed 2026-11-23 (not yet decided by the user).
 - The controller ray hit on the menu quad gives egui its pointer position; trigger is the primary button.
 - Use StereoKit only if egui-ash-renderer cannot work with our ash version or on the Frame's GPU.
 
+## As built (2026-11-24)
+- `crates/screenpane-ui`: the menu (egui), no Vulkan: settings in (`MenuState`), actions out (`Action`), with
+  headless tests that click its buttons and drag a slider.
+- `crates/screenpane-render/src/menu.rs`: `MenuRenderer` (render pass, cleared to transparent, sRGB output),
+  with a GPU test (`tests/menu.rs`) that reads the drawn menu back.
+- `screenpane-xr`: menu swapchain and quad layer; the left controller's menu button. The app: the ray on the menu
+  gets the pointer; actions apply at once (passthrough, curtain, one or two screens, resolution, size, distance,
+  height, recentre, quit). `--menu-open` starts with it open (the core XR test uses it).
+- Fonts: egui's default fonts are compiled in (egui's `default_fonts` feature). Their licences (Ubuntu Font
+  Licence, OFL, MIT; unverified list) are not in the AGENTS.md list (MIT/Apache/BSD): the user must agree, or we
+  ship our own font.
+
 ## Consequences
-- New dependencies: `egui`, `egui-ash-renderer` (MIT). Check that the ash versions match before writing code.
+- New dependencies: `egui` (MIT OR Apache-2.0), `egui-ash-renderer` (MIT).
 - Menu rendering runs only when the menu is open or changed, so it does not cost time per frame.
 - Text input in menus (host name) needs the keyboard path of ADR 0005.

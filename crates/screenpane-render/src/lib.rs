@@ -14,6 +14,7 @@ use ash::vk;
 
 pub mod cpu;
 pub mod headless;
+pub mod menu;
 
 static SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv444_to_rgb.comp.spv"));
 

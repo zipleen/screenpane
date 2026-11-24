@@ -6,6 +6,7 @@ members = [
     "crates/screenpane-hid",
     "crates/screenpane-input",
     "crates/screenpane-render",
+    "crates/screenpane-ui",
     "crates/screenpane-xr",
     "apps/screenpane",
 ]

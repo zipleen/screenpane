@@ -19,7 +19,10 @@ use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, T
 use screenpane_render::{CanvasLayout, Converter, PlaneData};
 use screenpane_hid::{Hid, HidEvent, HidOptions, KeyboardLayout};
 use pippin_core::proto::messages::DisplayRequest;
-use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Surface};
+use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Screen, Surface,
+    Vec3, rotate_y};
+use screenpane_render::menu::MenuRenderer;
+use screenpane_ui::{Action, Menu, MenuState};
 use screenpane_xr::{CursorDraw, FrameInput, Status, Xr};
 use tracing::{debug, info, warn};
 
@@ -91,6 +94,9 @@ pub struct XrArgs {
     /// Background behind the screen: the room (passthrough, if SteamVR offers it) or black.
     #[arg(long, value_enum, default_value_t = Background::Passthrough)]
     pub background: Background,
+    /// Start with the menu open (the left controller's menu button opens and closes it).
+    #[arg(long)]
+    pub menu_open: bool,
     /// Debug: convert and submit even when the runtime shows nothing (headset not worn).
     #[arg(long)]
     pub always_draw: bool,
@@ -106,6 +112,18 @@ pub struct XrArgs {
     /// Append pippin's per-second metrics (JSON lines) to this file (live only).
     #[arg(long)]
     pub stats_json: Option<PathBuf>,
+}
+
+/// Size of the menu image (pixels) and panel width (metres).
+const MENU_PX: (u32, u32) = (1200, 960);
+const MENU_WIDTH_M: f32 = 0.6;
+
+/// The menu panel: in front of the user, below the middle of the screens, facing them.
+fn menu_panel(a: &Arrangement) -> Screen {
+    let d = (a.distance_m - 0.3).clamp(0.45, 0.8);
+    let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, a.yaw);
+    Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, width_m: MENU_WIDTH_M,
+        height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0) }
 }
 
 /// Which cursor to draw.
@@ -282,6 +300,8 @@ pub fn main(args: XrArgs) -> Result<()> {
     if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
         DisplayRequest::set_max_backing(max_pixels.0, max_pixels.1);
     }
+    // The largest display for a number of panels: --pixels for the layout we started with, else 4K per panel.
+    let max_for = |n: u32| if n == panels { max_pixels } else { (3840 * n, 2160) };
     let fit = |(w, h): (u32, u32)| (w.min(max_pixels.0), h.min(max_pixels.1));
     let first_pixels = match args.resolution {
         Resolution::Fixed => max_pixels,
@@ -344,6 +364,17 @@ pub fn main(args: XrArgs) -> Result<()> {
     let mut keys_sent = 0u32;
 
     let mut mover = Mover::default();
+    let mut background = args.background;
+    let mut resolution = args.resolution;
+    let mut curtain_on = args.session.curtain == crate::Curtain::On;
+    // The menu: open or not, the left menu button last frame, the pointer on it.
+    let mut menu_open = args.menu_open;
+    let mut menu_button = false;
+    let mut menu: Option<(Menu, MenuRenderer)> = None;
+    let mut menu_pointer: Option<(f32, f32)> = None;
+    let mut menu_pressed = false;
+    let mut last_dt = 0.0f32;
+    let mut last_head = None;
     let mut cursor_shape = CursorKind::Dot;
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
     let mut asked = first_pixels;
@@ -491,12 +522,118 @@ pub fn main(args: XrArgs) -> Result<()> {
             };
             Some(CursorDraw { at, yaw: panel.yaw, shape })
         });
+        // The menu: draw it while open, then act on what was chosen.
+        let mut actions = Vec::new();
+        if menu_open {
+            if menu.is_none() {
+                match xr.ensure_menu(MENU_PX.0, MENU_PX.1).and_then(|(images, format, srgb)|
+                    MenuRenderer::new(xr.vk(), format, srgb, MENU_PX, &images))
+                {
+                    Ok(r) => menu = Some((Menu::new(MENU_PX, 1.5), r)),
+                    Err(e) => {
+                        warn!("menu: {e:#}");
+                        menu_open = false;
+                    }
+                }
+            }
+            if let Some((m, r)) = menu.as_mut() {
+                let status = match &source {
+                    Source::Clip(_) => "Test clips (no Mac)".to_owned(),
+                    Source::Live(l) => format!("{} {}", if l.session.is_some() { "Mac" } else { "Reconnecting to" },
+                        args.host.as_deref().unwrap_or("?")),
+                };
+                let state = MenuState {
+                    status,
+                    passthrough: background == Background::Passthrough,
+                    curtain: (matches!(source, Source::Live(_)) && args.session.kind == crate::SessionKind::Share)
+                        .then_some(curtain_on),
+                    dual: arrangement.panels == 2,
+                    dynamic_resolution: resolution == Resolution::Dynamic,
+                    width_m: arrangement.width_m / arrangement.panels as f32,
+                    distance_m: arrangement.distance_m,
+                    height_m: arrangement.height_m,
+                };
+                let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
+                actions = a;
+                if let Err(e) = xr.draw_menu(&mut |i| r.draw(i, &f.primitives, &mut f.textures_delta, f.pixels_per_point)) {
+                    warn!("menu: {e:#}");
+                }
+                f.discard();
+            }
+        }
+        let mut new_pixels = false;
+        for a in actions {
+            info!("menu: {a:?}");
+            match a {
+                Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
+                Action::Curtain(on) => {
+                    curtain_on = on;
+                    if let Source::Live(live) = &mut source {
+                        live.session_args.curtain = if on { crate::Curtain::On } else { crate::Curtain::Off };
+                        if let Some(s) = &live.session {
+                            s.set_curtain(on, &args.session.curtain_note);
+                        }
+                    }
+                }
+                Action::Dual(on) => {
+                    let per = arrangement.width_m / arrangement.panels as f32;
+                    arrangement.panels = if on { 2 } else { 1 };
+                    arrangement.width_m = per * arrangement.panels as f32;
+                    new_pixels = true;
+                }
+                Action::DynamicResolution(on) => {
+                    resolution = if on { Resolution::Dynamic } else { Resolution::Fixed };
+                    new_pixels = true;
+                }
+                Action::Width(w) => {
+                    arrangement.width_m = w * arrangement.panels as f32;
+                    resized_at = Some(Instant::now());
+                }
+                Action::Distance(d) => arrangement.distance_m = d,
+                Action::Height(h) => arrangement.height_m = h,
+                Action::Recentre => {
+                    if let Some(head) = &last_head {
+                        let h: &screenpane_input::Ray = head;
+                        let f = h.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+                        arrangement.yaw = (-f.x).atan2(-f.z);
+                        arrangement.height_m = h.position.y;
+                    }
+                }
+                Action::Close => menu_open = false,
+                Action::Quit => STOP.store(true, Ordering::Relaxed),
+            }
+        }
+        // A new layout or resolution mode: ask the Mac for the matching display size now.
+        if new_pixels {
+            let max = max_for(arrangement.panels);
+            if max.0 > DisplayRequest::max_backing().0 || max.1 > DisplayRequest::max_backing().1 {
+                DisplayRequest::set_max_backing(max.0, max.1);
+            }
+            let want = match resolution {
+                Resolution::Fixed => max,
+                Resolution::Dynamic => {
+                    let d = arrangement.dynamic_pixels(args.scale as f32);
+                    (d.0.min(max.0), d.1.min(max.1))
+                }
+            };
+            if let Source::Live(live) = &mut source
+                && want != asked
+            {
+                let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
+                info!("asking for {}x{} points ({}x{} pixels)", req.width, req.height, want.0, want.1);
+                live.request = req;
+                if live.session.as_ref().is_some_and(|s| s.resize(req)) {
+                    asked = want;
+                }
+            }
+        }
         let frame_input = FrameInput {
+            menu: menu_open.then(|| menu_panel(&arrangement)),
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
             cursor,
             cursor_m: 0.012 * arrangement.distance_m / 1.5,
             force: args.always_draw,
-            passthrough: args.background == Background::Passthrough,
+            passthrough: background == Background::Passthrough,
         };
 
         let has_new = pending.iter().any(Option::is_some);
@@ -530,6 +667,26 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
             _ => xr.frame(&frame_input, None)?,
         };
+        last_dt = info.dt;
+        last_head = info.head;
+        let pressed_menu = info.hands.iter().any(|h| h.menu);
+        if pressed_menu && !menu_button {
+            menu_open = !menu_open;
+            info!("menu {}", if menu_open { "open" } else { "closed" });
+        }
+        menu_button = pressed_menu;
+        // The ray on the menu: it gets the pointer (right hand first), and the Mac does not.
+        let on_menu = menu_open.then(|| {
+            let panel = menu_panel(&arrangement);
+            [1, 0].into_iter().find_map(|i| {
+                let h = info.hands[i];
+                h.ray.and_then(|r| panel.hit_local(&r)).map(|(_, uv)| (uv, h.select))
+            })
+        }).flatten();
+        (menu_pointer, menu_pressed) = match on_menu {
+            Some((uv, pressed)) => (Some(uv), pressed),
+            None => (None, false),
+        };
         if let Some(s) = &screen {
             last_hands = info.hands;
             let before = arrangement;
@@ -540,13 +697,15 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
-        if args.resolution == Resolution::Dynamic
+        if resolution == Resolution::Dynamic
             && let (Some(t), Source::Live(live)) = (resized_at, &mut source)
             && t.elapsed() >= Duration::from_millis(700)
             && mover.grabbing().is_none()
         {
             resized_at = None;
-            let want = fit(arrangement.dynamic_pixels(args.scale as f32));
+            let max = max_for(arrangement.panels);
+            let d = arrangement.dynamic_pixels(args.scale as f32);
+            let want = (d.0.min(max.0), d.1.min(max.1));
             if want != asked {
                 let req = DisplayRequest::for_pixels(want.0, want.1, args.scale);
                 info!("dynamic resolution: asking for {}x{} points ({}x{} pixels)", req.width, req.height,
@@ -558,7 +717,7 @@ pub fn main(args: XrArgs) -> Result<()> {
             }
         }
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
-        if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none()) {
+        if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none() && on_menu.is_none()) {
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
             for mut ev in pointer.update(s, &info.hands[active], info.dt) {
                 ev.buttons |= mouse.buttons();
@@ -591,6 +750,7 @@ pub fn main(args: XrArgs) -> Result<()> {
         log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms, &mut gpu_ms);
     }
 
+    drop(menu);
     drop(converter);
     if let Source::Live(live) = source
         && let Some(s) = live.session

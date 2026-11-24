@@ -87,6 +87,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
 | The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
+| Menu: actions, GPU drawing, in XR | `screenpane-ui` tests; `screenpane-render/tests/menu.rs`; `core_xr.rs` (`--menu-open`) |
 | Whole frames only | `screenpane-decode`: `assembly_*` |
 | Pointer and clicks | `screenpane-input`: click, freeze, drag, filter, mouse tests |
 | Screens: hit test, two panels, move/resize | `screenpane-input`: `turned_panel_*`, `two_panels_*`, `grip_*`, `stick_click_*` |
@@ -100,7 +101,8 @@ print SKIPPED there).
 - `--layout single|dual`: one screen, or one wide display on two screens (asks for 7680x2160; unverified).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
-- In XR: grip on a screen moves it; grip + stick up/down: farther/closer; grip + stick left/right: smaller/bigger;
+- In XR: the left controller's menu button opens the menu (`--menu-open` starts with it open);
+  grip on a screen moves it; grip + stick up/down: farther/closer; grip + stick left/right: smaller/bigger;
   grip + stick click: back in front of you.
 
 ## Live options (2026-11-23)

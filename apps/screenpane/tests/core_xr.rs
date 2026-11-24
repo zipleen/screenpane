@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Core test, end to end: the real app (`screenpane xr`) in XR with the committed test streams
 //! (`fixtures/tiles-1080p`), nobody wearing the headset (`--always-draw`). It checks that the app starts an XR
-//! session, decodes and draws the tiles, submits passthrough, stops by itself, and that the converted picture
-//! (`--snapshot`) shows each tile's colour in the right place.
+//! session, decodes and draws the tiles, draws the menu, submits passthrough, stops by itself, and that the
+//! converted picture (`--snapshot`) shows each tile's colour in the right place.
 //!
 //! Needs SteamVR (the Frame), so it runs only with `SCREENPANE_XR_TEST=1` (`tools/frame-test.sh` sets it).
 //! Elsewhere it prints SKIPPED and passes.
@@ -43,16 +43,18 @@ fn xr_app_shows_the_test_streams() {
     let snap = dir.join("snap.ppm");
     let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
         .args(["xr", "--clip-dir"]).arg(root.join("fixtures/tiles-1080p"))
-        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off"])
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open"])
         .arg("--snapshot").arg(&snap)
         .env("NO_COLOR", "1")
         .output()
         .expect("running screenpane");
     let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "screenpane failed ({}):\n{log}", out.status);
-    for want in ["canvas layout", "submitting blend mode ALPHA_BLEND", "snapshot saved", "done after"] {
+    for want in ["canvas layout", "submitting blend mode ALPHA_BLEND", "snapshot saved", "done after",
+        "menu swapchain"] {
         assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
     }
+    assert!(!log.contains("menu:"), "the menu failed:\n{log}");
     let drawn: u32 = log.lines()
         .filter_map(|l| l.split("drawn ").nth(1)?.split(')').next()?.trim().parse::<u32>().ok())
         .sum();

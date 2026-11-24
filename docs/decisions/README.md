@@ -8,7 +8,7 @@ Each ADR has Status (with date and the user's words if the user decided), Contex
 | [0001](0001-apple-screen-sharing-only.md) | Use only Apple's Screen Sharing protocol | accepted 2026-11-15 |
 | [0002](0002-module-layout.md) | Module layout: Rust workspace that uses pippin unchanged | proposed 2026-11-23 |
 | [0003](0003-build-on-pippin.md) | Build the Frame client on pippin (AGPL-3.0), in Rust | accepted 2026-11-23 |
-| [0004](0004-ui-egui.md) | Menus with egui, rendered into a quad layer | proposed 2026-11-23 |
+| [0004](0004-ui-egui.md) | Menus with egui, rendered into a quad layer | built 2026-11-24, to accept |
 | [0005](0005-keyboard-mouse-evdev.md) | Keyboard and mouse: read evdev devices on the Frame | accepted 2026-11-23 |
 | [0006](0006-two-screens.md) | Two screens: one wide canvas shown as two panels | accepted 2026-11-24 |
 | [0007](0007-pippin-fork-branch.md) | pippin changes: a branch on the user's fork | accepted 2026-11-23 |

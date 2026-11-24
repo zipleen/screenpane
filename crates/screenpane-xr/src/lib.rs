@@ -39,6 +39,8 @@ pub struct FrameInput {
     pub panels: Vec<Screen>,
     /// The cursor; None hides it.
     pub cursor: Option<CursorDraw>,
+    /// The menu panel (drawn with `draw_menu`); None hides it.
+    pub menu: Option<Screen>,
     /// Cursor diameter in metres.
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
@@ -55,6 +57,14 @@ pub struct CursorDraw {
     pub yaw: f32,
     /// The Mac's cursor shape (an id given to `set_cursor_shape`) and metres per shape pixel; None draws the dot.
     pub shape: Option<(u32, f32)>,
+}
+
+/// The menu's swapchain.
+struct MenuQuad {
+    swapchain: xr::Swapchain<xr::Vulkan>,
+    width: u32,
+    height: u32,
+    has_image: bool,
 }
 
 /// A cursor shape from the Mac, as a static image.
@@ -90,6 +100,7 @@ struct Controls {
     /// Grip (move the screen) and thumbstick click (recentre).
     squeeze: xr::Action<f32>,
     stick_click: xr::Action<bool>,
+    menu: xr::Action<bool>,
     hands: [xr::Path; 2],
     aim_spaces: [xr::Space; 2],
 }
@@ -106,6 +117,7 @@ impl Controls {
         let scroll = set.create_action::<xr::Vector2f>("scroll", "Scroll", &hands)?;
         let squeeze = set.create_action::<f32>("grip", "Move the screen", &hands)?;
         let stick_click = set.create_action::<bool>("recentre", "Recentre", &hands)?;
+        let menu = set.create_action::<bool>("menu", "Menu", &hands)?;
 
         // Profiles SteamVR can map to most controllers. On the Steam Frame SteamVR uses oculus/touch_controller
         // (logged 2026-11-23). A profile the runtime rejects is skipped.
@@ -121,6 +133,7 @@ impl Controls {
         suggest("/interaction_profiles/khr/simple_controller", &[
             xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
             xr::Binding::new(&select, p(l, "select/click")?), xr::Binding::new(&select, p(r, "select/click")?),
+            xr::Binding::new(&menu, p(l, "menu/click")?), xr::Binding::new(&menu, p(r, "menu/click")?),
         ])?;
         suggest("/interaction_profiles/valve/index_controller", &[
             xr::Binding::new(&aim, p(l, "aim/pose")?), xr::Binding::new(&aim, p(r, "aim/pose")?),
@@ -139,6 +152,8 @@ impl Controls {
             xr::Binding::new(&select_value, p(l, "trigger/value")?),
             xr::Binding::new(&select_value, p(r, "trigger/value")?),
             xr::Binding::new(&secondary, p(l, "y/click")?), xr::Binding::new(&secondary, p(r, "b/click")?),
+            // The left controller's menu button (the right one belongs to the system).
+            xr::Binding::new(&menu, p(l, "menu/click")?),
             xr::Binding::new(&scroll, p(l, "thumbstick")?), xr::Binding::new(&scroll, p(r, "thumbstick")?),
             xr::Binding::new(&squeeze, p(l, "squeeze/value")?), xr::Binding::new(&squeeze, p(r, "squeeze/value")?),
             xr::Binding::new(&stick_click, p(l, "thumbstick/click")?),
@@ -149,7 +164,7 @@ impl Controls {
             aim.create_space(session, hands[0], xr::Posef::IDENTITY)?,
             aim.create_space(session, hands[1], xr::Posef::IDENTITY)?,
         ];
-        Ok(Self { set, aim, select, select_value, secondary, scroll, squeeze, stick_click, hands, aim_spaces })
+        Ok(Self { set, aim, select, select_value, secondary, scroll, squeeze, stick_click, menu, hands, aim_spaces })
     }
 
     fn read(&self, session: &xr::Session<xr::Vulkan>, base: &xr::Space, time: xr::Time) -> Result<[Hand; 2]> {
@@ -180,6 +195,8 @@ impl Controls {
             hand.squeeze = if sq.is_active { sq.current_state } else { 0.0 };
             let sc = self.stick_click.state(session, sub)?;
             hand.stick_click = sc.is_active && sc.current_state;
+            let mn = self.menu.state(session, sub)?;
+            hand.menu = mn.is_active && mn.current_state;
         }
         Ok(out)
     }
@@ -215,6 +232,7 @@ pub struct Xr {
     focused: bool,
     last_time: Option<xr::Time>,
     cursor: Option<xr::Swapchain<xr::Vulkan>>,
+    menu: Option<MenuQuad>,
     /// The Mac's cursor shapes by id.
     shapes: std::collections::HashMap<u32, Shape>,
     /// A small fully transparent image: the projection layer that lets passthrough show (see `frame`).
@@ -318,7 +336,7 @@ impl Xr {
         Ok(Self {
             instance, session, waiter, stream, space, view_space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
-            cursor: None, shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
+            cursor: None, menu: None, shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
     }
 
@@ -415,6 +433,46 @@ impl Xr {
         let images = swapchain.enumerate_images()?.into_iter().map(vk::Image::from_raw).collect::<Vec<_>>();
         info!("quad swapchain {width}x{height} {format:?}, {} images", images.len());
         self.quad = Some(Quad { swapchain, images, width, height, bgr, has_image: false });
+        Ok(())
+    }
+
+    /// Makes the menu swapchain (once). Returns its images, format and whether the format is sRGB, for the
+    /// menu renderer (`screenpane_render::menu::MenuRenderer`).
+    pub fn ensure_menu(&mut self, width: u32, height: u32) -> Result<(Vec<vk::Image>, vk::Format, bool)> {
+        let (format, srgb) = [(vk::Format::R8G8B8A8_SRGB, true), (vk::Format::B8G8R8A8_SRGB, true),
+            (vk::Format::R8G8B8A8_UNORM, false)]
+            .into_iter()
+            .find(|(f, _)| self.formats.contains(&(f.as_raw() as i64)))
+            .context("no RGBA swapchain format for the menu")?;
+        if self.menu.is_none() {
+            let swapchain = self.session.create_swapchain(&xr::SwapchainCreateInfo {
+                create_flags: xr::SwapchainCreateFlags::EMPTY,
+                usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+                format: format.as_raw() as _,
+                sample_count: 1,
+                width,
+                height,
+                face_count: 1,
+                array_size: 1,
+                mip_count: 1,
+            }).context("creating the menu swapchain")?;
+            info!("menu swapchain {width}x{height} {format:?}");
+            self.menu = Some(MenuQuad { swapchain, width, height, has_image: false });
+        }
+        let images = self.menu.as_ref().map(|m| m.swapchain.enumerate_images()).transpose()?
+            .unwrap_or_default().into_iter().map(vk::Image::from_raw).collect();
+        Ok((images, format, srgb))
+    }
+
+    /// Draws the next menu image: `draw` gets the image index and must submit its GPU work before it returns.
+    pub fn draw_menu(&mut self, draw: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        let m = self.menu.as_mut().context("no menu swapchain (call ensure_menu)")?;
+        let index = m.swapchain.acquire_image()?;
+        m.swapchain.wait_image(xr::Duration::INFINITE)?;
+        let r = draw(index as usize);
+        m.swapchain.release_image()?;
+        r?;
+        m.has_image = true;
         Ok(())
     }
 
@@ -625,12 +683,29 @@ impl Xr {
             }
             _ => None,
         };
-        // Bottom to top: passthrough hole, screen, cursor.
+        let menu = match (&input.menu, self.menu.as_ref().filter(|m| m.has_image && state.should_render)) {
+            (Some(p), Some(m)) => Some(xr::CompositionLayerQuad::new()
+                .space(&self.space)
+                // egui draws premultiplied alpha; the corners are transparent.
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(&m.swapchain).image_array_index(0)
+                    .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di { width: m.width as i32, height: m.height as i32 } }))
+                .pose(xr::Posef { orientation: yaw_quat(p.yaw),
+                    position: xr::Vector3f { x: p.center.x, y: p.center.y, z: p.center.z } })
+                .size(xr::Extent2Df { width: p.width_m, height: p.height_m })),
+            _ => None,
+        };
+        // Bottom to top: passthrough hole, screens, menu, cursor.
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
         if let Some(l) = &projection {
             layers.push(l);
         }
         for l in &screens {
+            layers.push(l);
+        }
+        if let Some(l) = &menu {
             layers.push(l);
         }
         if let Some(l) = &cursor {
@@ -657,6 +732,7 @@ impl Drop for Xr {
         // The swapchains and session must go before the Vulkan device.
         self.quad = None;
         self.cursor = None;
+        self.menu = None;
         self.shapes.clear();
         self.clear = None;
     }

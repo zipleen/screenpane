@@ -312,6 +312,8 @@ pub struct Hand {
     pub stick_click: bool,
     /// Grip, 0..1.
     pub squeeze: f32,
+    /// The menu button.
+    pub menu: bool,
 }
 
 /// A pointer event for the Mac: Apple button mask and canvas pixel.

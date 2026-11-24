@@ -11,7 +11,11 @@ repository.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 ash = "0.38"
+# Menus (ADR 0004): egui-ash-renderer 0.13 uses ash 0.38 and egui 0.36, like us (checked 2026-11-24).
+egui = { version = "0.36.2", default-features = false }
+egui-ash-renderer = "0.13.0"
 
 [dev-dependencies]
 pippin-core = { path = "../pippin-core" }
 screenpane-decode = { path = "../screenpane-decode" }
+screenpane-ui = { path = "../screenpane-ui" }
