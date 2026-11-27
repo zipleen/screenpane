@@ -221,3 +221,11 @@ Question (user): can the Frame's microphone reach the Mac, for video calls?
   (0x2: the second video stream); the answer flags were 0x1 (0x0 before; meaning unknown). The Mac's
   `kTCCServiceMicrophone` requests happen in every session, also without a microphone. Conclusion stays: no
   microphone path in a High Performance session.
+- Mac side, disassembled (`ScreensharingAgent`, arm64e, macOS 27.0.1, `-[SSUDPSender sendToRemoteAddress:...]`):
+  the audio stream's configuration comes from `[audioAnswerNegotiator generateMediaStreamConfigurationWithError:]`,
+  the AVConference negotiator's answer to the viewer's audio offer. Then the agent sets the SRTP keys, reads
+  `direction`, and if it is not 1 it only logs "audio direction set to %ld" and goes on to
+  `createAVCAudioStreamWithRemoteAddress:...audioConfig:`. So the direction is not fixed by the agent: an
+  offer the negotiator answers with another direction would give a two-way stream (unverified). Not known:
+  which offer field gives that, and where the Mac would play what it receives (probably its speakers, through
+  AVConference's render sink, not a microphone device that a call app can use).
