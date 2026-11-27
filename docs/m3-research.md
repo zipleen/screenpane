@@ -185,3 +185,27 @@ not be read (blocked).
   its depots with SteamPipe (steamcmd) (partner.steamgames.com/doc/sdk/uploading); not looked at further.
 - What it could still give us: the official arm64 runtime container (Sniper) instead of the bare system, and
   Valve's supported install path instead of `steamos-add-to-steam`.
+
+## Microphone: Frame to Mac (2026-11-27)
+Question (user): can the Frame's microphone reach the Mac, for video calls?
+- Apple's viewer can do it (verified in the binary, macOS 27.0.1): Screen Sharing.app has the menu item
+  "Mute Microphone", the string "Microphone not available", and the methods `audioChatSupported`,
+  `audioChatEnabled`, `toggleAudioChat:`, `setAudioChatMuted:`. Apple calls it "audio chat". Apple's public
+  page on High Performance mentions only stereo audio from the Mac (support.apple.com/guide/remote-desktop/apdf8e09f5a9).
+- Mac side: `ScreensharingAgent` logs "audio direction set to %ld" and "config direction = %ld expect %ld";
+  `screensharingd` asked TCC for `kTCCServiceMicrophone` at connect (`server-2displays.txt`). Where the sound
+  comes out on the Mac (a virtual microphone device?) is unverified.
+- In the two-display capture (`viewer-2displays.txt`, `server-2displays.txt`; microphone off): the viewer logs
+  `enable microphone 0`; its audio stream is `vcMediaStreamDirection = 2` and the Mac's is `1` (in AVConference
+  1 is probably send and 2 receive: unverified). Both use AAC-ELD (codec type 16), stereo, payload type 101,
+  UDP 5900. The 0x1c message has a flags field (`message flags 0x0`); a microphone flag there is possible.
+- Not known: what the viewer changes when the microphone is on (the audio offer, the 0x1c flags, or a separate
+  message). pippin's audio offer (`offers.rs`, `media_blob`) has six fields we send as 0 or fixed; rootshell-vnc
+  (MIT) has no microphone support.
+- What ScreenPane would need: (1) the switch the Mac expects; (2) the Frame's microphone from PipeWire, encoded
+  as AAC-ELD with libfdk-aac (pippin already loads it at run time to decode; it also encodes), sent as SRTP on
+  the audio stream with our audio keys.
+- Next step: a capture with the microphone on. On the MacBook, Screen Sharing to the Mac mini in High
+  Performance, unmute the microphone, speak for a few seconds; `log stream --info --debug` on both Macs, as for
+  the two-display capture. Compare with the capture above: `message flags`, audio offer length,
+  `vcMediaStreamDirection`, "audio direction set to".
