@@ -229,3 +229,22 @@ Question (user): can the Frame's microphone reach the Mac, for video calls?
   offer the negotiator answers with another direction would give a two-way stream (unverified). Not known:
   which offer field gives that, and where the Mac would play what it receives (probably its speakers, through
   AVConference's render sink, not a microphone device that a call app can use).
+
+### Microphone experiment on the Mac VM (2026-11-27)
+Source: AVConference.framework read at run time (ObjC runtime, `+[AVCMediaStreamNegotiatorSettings
+negotiatorSettingsForMode:deviceRole:options:errorString:]`), and three connections from the build container
+to this Mac (macOS 27.0.1 VM) with `log stream` on the Mac.
+- Negotiator modes (role 1 = offerer, the viewer; role 2 = answerer, the Mac): 1 iPadCompanion, 2
+  AirplayMirroring, 3 RemoteCamera, 4 **RemoteMic** (viewer direction 1 = send, audio capture source 2; Mac
+  direction 2 = receive, audio render sink 2, mono), 5 CoreDeviceScreenSharing, 6 CoreDeviceSystemAudio,
+  7 RemoteDesktopScreenSharing (our video), 8 RemoteDesktopSystemAudio (our audio: Mac sends), 9
+  NearbyScreenSharing, 10 NearbySystemAudio, 11 LiveVoiceAmplifier, 12/13 CompositorServices, 14
+  ImmersiveAudio, 16 **CoreDeviceMic** (like 4, render sink 1).
+- With our audio offer in mode 4 (experiment: `PIPPIN_AUDIO_MODE=4`, not committed), the Mac accepts it:
+  "audio direction set to 2", an AVCAudioStream with `vcMediaStreamDirection = 2`, `AudioRenderSink = 2`,
+  one channel, and it starts. Video works as before. The Mac then sends no sound to us: one audio stream only.
+- No new audio device appeared on the Mac during the session (CoreAudio device list every second): only "Apple
+  Virtual Sound Device". We sent no audio yet (only pippin's heartbeat packets).
+- Open: what the Mac does with received audio (render sink 2: its speakers, or an input device that appears
+  when audio flows?). Next step: send real audio (AAC-ELD, mono, with libfdk-aac) in mode 4 and watch the
+  Mac's audio devices and logs.
