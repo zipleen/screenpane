@@ -262,3 +262,4 @@ to this Mac (macOS 27.0.1 VM) with `log stream` on the Mac.
 - Conclusion: Apple's Screen Sharing gets the microphone sound to the Mac but drops it there. A microphone for
   call apps needs a program on the Mac with a virtual audio device (plan B, the user's idea: a small helper
   app with a HAL plugin, fed by ScreenPane over the network).
+- Built (2026-11-27): the helper (`mac/mic-helper`) and the sender in ScreenPane. See ADR 0010.

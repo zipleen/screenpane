@@ -109,6 +109,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | Pointer and clicks | `screenpane-input`: click, freeze, drag, filter, mouse tests |
 | Screens: hit test, two panels, move/resize | `screenpane-input`: `turned_panel_*`, `two_panels_*`, `grip_*`, `stick_click_*` |
 | Keyboard layouts | `screenpane-hid`: `keymap::tests` |
+| Microphone protocol, pairing, saved pairing | `screenpane-mic` tests; `screenpane` `mic::`, `vault::` |
 | pippin protocol, RTP, reconnect policy | pippin's own tests (compiled by `pippin-core`) |
 
 Seen once (2026-11-24): `launcher_starts_on_the_connect_page` failed when the suite ran about 10 s after a live
@@ -122,6 +123,26 @@ print SKIPPED there).
 - `--layout single|dual`: one screen, or two Mac displays of 3840x2160 on two screens (ADR 0009). Two screens have
   their own size: `--dual-width-m` (1.25, the user's choice 2026-11-27) and `--dual-distance-m` (1.0).
 - The stats panel starts left of the screens and moves like a screen (grip; stick click puts it back).
+
+## Microphone to the Mac (2026-11-27, ADR 0010)
+- Mac: build and test the helper with `mac/mic-helper/build.sh test` (needs no installed driver). Install and use:
+  `mac/mic-helper/README.md`.
+- Frame: the menu's **Mic** tab: switch, pair (Allow on the Mac, then type its code; a PIN saves the pairing), unlock,
+  forget. The log lines start with `mic:`. The switch is saved as `mic`.
+- Unit tests: `screenpane-mic` (protocol vectors of `PROTOCOL.md`, also on the Mac with
+  `cargo test -p screenpane-mic`), `screenpane` `mic::` and `vault::`, `screenpane-ui` `mic_tab_*`.
+- Without the headset: start a test helper on the Mac (`remote-mic-test serve --seconds 60`, which allows every
+  request and prints the code), then on the Frame:
+  `~/screenpane/target/release/examples/mic-client <mac> [--seconds 20] [--mic]` (build it with
+  `cargo build --release -p screenpane-mic --example mic-client`; type the code). It sends a 440 Hz tone, or the
+  microphone with `--mic`. On the Mac, `record-mic 5 out.wav` records the virtual microphone.
+- Measured 2026-11-27, Frame to the Mac VM over Wi-Fi, tone: 30 s recorded with no lost frames and no gaps; in two
+  16 s runs, 28 to 44 ms waiting in the helper's buffer and at most 34 ms between packets. One earlier run had 17
+  short underruns in its first 5 s (cause unknown).
+- The microphone itself gave only zeros with the headset not worn (SteamOS noise suppression, or the headset's own
+  muting: unverified). **To check with the headset on.**
+- To check with the user: Google Meet on the Mac lists "Remote Microphone" and hears the voice; whether the voice
+  comes back on the Frame through the Mac's sound (then use the driver); the delay by ear.
 
 ## Debugging the picture (2026-11-27)
 - `--log FILTER` (or `log = FILTER` in `~/.config/screenpane/settings.conf`, for the launcher), tracing EnvFilter

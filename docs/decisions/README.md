@@ -14,3 +14,4 @@ Each ADR has Status (with date and the user's words if the user decided), Contex
 | [0007](0007-pippin-fork-branch.md) | pippin changes: a branch on the user's fork | accepted 2026-11-23 |
 | [0008](0008-saved-passwords.md) | Saved passwords: encrypted with a key made from a PIN | accepted 2026-11-24 |
 | [0009](0009-two-displays-two-streams.md) | Two screens: two Mac displays, two video streams | built 2026-11-27 |
+| [0010](0010-remote-mic-helper.md) | The Frame's microphone on the Mac: our own small helper | built 2026-11-27, to accept |
