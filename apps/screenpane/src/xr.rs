@@ -48,16 +48,16 @@ pub struct XrArgs {
     pub user: Option<String>,
     #[arg(long, default_value_t = 5900)]
     pub port: u16,
-    /// Virtual display size in backing pixels, WIDTHxHEIGHT (default: 3840x2160, or 7680x2160 with
-    /// `--layout dual`). With `--resolution dynamic`: the largest size asked for.
+    /// Virtual display size in backing pixels, WIDTHxHEIGHT (default: 3840x2160). With `--resolution dynamic`: the
+    /// largest size asked for. Not with `--layout dual`: each display is 3840x2160 (change it on the Mac).
     #[arg(long, value_parser = crate::parse_size)]
     pub pixels: Option<(u32, u32)>,
     /// fixed: ask for `--pixels` once. dynamic: the virtual display follows the screen size (resize it with
     /// grip + stick left/right): a bigger screen shows more of the desktop, at the same text size.
     #[arg(long, value_enum, default_value_t = Resolution::Fixed)]
     pub resolution: Resolution,
-    /// single: one screen. dual: one wide virtual display shown as two screens side by side (asks the Mac for
-    /// 7680x2160; whether macOS allows more than 3840x2160 is not known yet).
+    /// single: one screen. dual: two Mac displays (Apple's "two virtual displays", High Performance: one video
+    /// stream each, 3840x2160 each), shown as two screens side by side.
     #[arg(long, value_enum, default_value_t = LayoutKind::Single)]
     pub layout: LayoutKind,
     #[arg(long, default_value_t = 2.0)]
@@ -76,6 +76,12 @@ pub struct XrArgs {
     /// Screen distance in metres.
     #[arg(long, default_value_t = 1.5)]
     pub distance_m: f32,
+    /// Width of each screen in metres with two screens (`--layout dual`): about a 32-inch monitor (0.71 m).
+    #[arg(long, default_value_t = 0.72)]
+    pub dual_width_m: f32,
+    /// Screen distance in metres with two screens.
+    #[arg(long, default_value_t = 1.0)]
+    pub dual_distance_m: f32,
     /// Screen centre height relative to the start position, in metres.
     #[arg(long, default_value_t = 0.0)]
     pub height_m: f32,
@@ -249,6 +255,31 @@ impl ConnectForm {
     }
 }
 
+/// Size and distance of the screens, kept apart for one screen and for two (two Mac displays are two monitors on
+/// a desk, not one wall cut in half).
+struct ScreenSizes {
+    /// Width of one screen and distance, metres: one screen, two screens.
+    single: (f32, f32),
+    dual: (f32, f32),
+}
+
+impl ScreenSizes {
+    /// Changes `a` to `panels` screens: keeps the size of the layout it leaves, takes the one of the new layout.
+    fn switch(&mut self, a: &mut Arrangement, panels: u32) {
+        self.keep(a);
+        a.panels = panels.max(1);
+        let (w, d) = if a.panels > 1 { self.dual } else { self.single };
+        a.width_m = w * a.panels as f32;
+        a.distance_m = d;
+    }
+
+    /// Remembers the size of the layout in use.
+    fn keep(&mut self, a: &Arrangement) {
+        let now = (a.width_m / a.panels.max(1) as f32, a.distance_m);
+        if a.panels > 1 { self.dual = now } else { self.single = now }
+    }
+}
+
 /// The answer of a vault thread: the opened password, or why not.
 type Unlock = crossbeam_channel::Receiver<Result<Zeroizing<String>>>;
 
@@ -257,8 +288,16 @@ fn wheel_clicks(base: u32, factor: f32) -> u32 {
     ((base as f32 * factor).round() as u32).max(1)
 }
 
-/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel.
+/// Pixels of each of two Mac displays: Apple's default (1920x1080 points at 2x). The Mac does not resize two
+/// virtual displays; change their size on the Mac (System Settings > Displays).
+const TWO_DISPLAY_PIXELS: (u32, u32) = (3840, 2160);
+
+/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel. Two displays:
+/// always [`TWO_DISPLAY_PIXELS`].
 fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
+    if a.panels > 1 {
+        return TWO_DISPLAY_PIXELS;
+    }
     match r {
         Resolution::Fixed => max,
         Resolution::Dynamic => {
@@ -270,14 +309,25 @@ fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) ->
 }
 
 /// Asks the live session for `displays` Mac displays of `pixels` each (side by side), now and after reconnects.
+/// One display is resized in the session. The number of displays is asked for at login (two displays: one video
+/// stream each), so a change from one to two or back starts a new session.
 fn ask_displays(live: &mut Live, pixels: (u32, u32), displays: u32, scale: f64) -> bool {
     let req = DisplayRequest::for_pixels(pixels.0, pixels.1, scale);
     info!("asking for {displays} display(s) of {}x{} points ({}x{} pixels)", req.width, req.height, pixels.0,
         pixels.1);
+    let restart = displays != live.displays;
     live.request = req;
     live.displays = displays;
+    if restart {
+        live.restart();
+        return true;
+    }
+    if displays > 1 {
+        // Apple's viewer never resizes two virtual displays.
+        return true;
+    }
     let Some(s) = live.session.as_ref() else { return false };
-    if displays > 1 { s.resize_displays(&vec![req; displays as usize]) } else { s.resize(req) }
+    s.resize(req)
 }
 
 /// What the Mac reports about its own display (DisplayInfo2 flags), in words.
@@ -373,9 +423,36 @@ struct LiveNews {
 impl Live {
     fn start(cfg: session::Config, request: DisplayRequest, displays: u32, reconnect: bool,
         session_args: crate::SessionArgs) -> Self {
-        let (session, rx) = crate::start_session(cfg.clone(), request);
+        let (session, rx) = crate::start_session(cfg.clone(), request, displays);
         Self { cfg, request, displays, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
             retry_due: None, session_args }
+    }
+
+    /// A new session now, with the current request and number of displays (the old one ends first, so its UDP
+    /// ports are free).
+    fn restart(&mut self) {
+        info!("new session for {} display(s)", self.displays);
+        if let Some(s) = self.session.take() {
+            s.shutdown();
+        }
+        self.rx = None;
+        self.retry_due = Some(Instant::now());
+    }
+
+    /// Takes the new pictures of every display into `store`. Display 2's tiles come after display 1's: the
+    /// canvas is both displays side by side, one column of tiles each.
+    fn take_frames(s: &Session, store: &TileStore) {
+        let mut per_display = 0;
+        for d in 0..2 {
+            let Some(frames) = s.display_frames(d) else { break };
+            for (t, p) in frames.take() {
+                // Tiles per display: from the canvas height and the tile height (Apple: 4 tiles of 544 at 2160).
+                if per_display == 0 {
+                    per_display = store.canvas().map_or(4, |(_, h)| h.div_ceil(p.height.max(1)) as usize).max(1);
+                }
+                store.put(t + d * per_display, p);
+            }
+        }
     }
 
     /// Handles the session's events; reconnects when it is time.
@@ -385,7 +462,7 @@ impl Live {
             self.retry_due = None;
             info!("reconnecting");
             let cfg = session::Config { resumed: true, ..self.cfg.clone() };
-            let (session, rx) = crate::start_session(cfg, self.request);
+            let (session, rx) = crate::start_session(cfg, self.request, self.displays);
             (self.session, self.rx) = (Some(session), Some(rx));
             news.restarted = true;
         }
@@ -394,7 +471,7 @@ impl Live {
             match ev {
                 Event::Frame => {
                     if let Some(s) = &self.session {
-                        s.frames().take().into_iter().for_each(|(t, p)| store.put(t, p));
+                        Self::take_frames(s, store);
                     }
                     self.reconnector.video();
                 }
@@ -408,15 +485,11 @@ impl Live {
                     news.connected = true;
                     if let Some(s) = &self.session {
                         crate::on_connected(s, &self.session_args);
-                        // Two displays: the first one comes with the handshake; ask for all of them now.
-                        if self.displays > 1 {
-                            s.resize_displays(&vec![self.request; self.displays as usize]);
-                        }
                     }
                 }
                 Event::Cursor(c) => news.cursors.push(c),
                 Event::Reconfigure => {
-                    if let Some(s) = &self.session {
+                    if let Some(s) = self.session.as_ref().filter(|_| self.displays == 1) {
                         s.resize(self.request);
                     }
                 }
@@ -462,6 +535,8 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     };
     num("width_m", &mut a.width_m);
     num("distance_m", &mut a.distance_m);
+    num("dual_width_m", &mut a.dual_width_m);
+    num("dual_distance_m", &mut a.dual_distance_m);
     num("height_m", &mut a.height_m);
     num("cursor_scale", &mut a.cursor_scale);
     num("scroll_speed", &mut a.scroll_speed);
@@ -563,8 +638,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         LayoutKind::Single => 1,
         LayoutKind::Dual => 2,
     };
-    let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: args.distance_m,
-        width_m: args.width_m * panels as f32, panels, gap_m: 0.02 };
+    let mut sizes = ScreenSizes { single: (args.width_m, args.distance_m),
+        dual: (args.dual_width_m, args.dual_distance_m) };
+    let (w, d) = if panels > 1 { sizes.dual } else { sizes.single };
+    let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
+        width_m: w * panels as f32, panels, gap_m: 0.02 };
     // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
     let max_pixels = args.pixels.unwrap_or((3840, 2160));
     if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
@@ -812,22 +890,29 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 bail!("picture layout {:?}: only planar 4:4:4 is supported", first.layout);
             }
             let (width, tile_height) = (first.width, first.height);
+            // Two Mac displays: the canvas is both side by side, one column of tiles per display.
+            let columns = match store.canvas() {
+                Some((w, _)) if w >= 2 * width => 2,
+                _ => 1,
+            };
             let (height, tiles) = match (store.canvas(), expected_tiles) {
-                (Some((_, h)), _) => (h, h.div_ceil(tile_height)),
+                (Some((_, h)), _) => (h, h.div_ceil(tile_height) * columns),
                 (None, Some(n)) => (n * tile_height, n),
                 (None, None) => (tile_height * 4, 4),
             };
-            let layout = CanvasLayout { width, tile_height, tiles, height };
+            let layout = CanvasLayout { width, tile_height, tiles, height, columns };
             if converter.as_ref().is_none_or(|c| c.layout() != layout) {
                 info!("canvas layout {layout:?}");
                 drop(converter.take()); // free the old Vulkan objects first
                 converter = Some(Converter::new(xr.vk(), layout)?);
-                xr.ensure_quad(width, height)?;
+                xr.ensure_quad(layout.canvas_width(), height)?;
             }
+            // Tiles of a display that is gone (two displays, then one) do not fit the canvas.
+            pending.truncate(tiles as usize);
         }
 
         // The screens for this frame.
-        let screen: Option<Surface> = converter.as_ref().map(|c| arrangement.surface((c.layout().width,
+        let screen: Option<Surface> = converter.as_ref().map(|c| arrangement.surface((c.layout().canvas_width(),
             c.layout().height)));
         // Keyboard and mouse: keys go to the Mac (or to the Connect page); the mouse moves the same pointer as the
         // controller.
@@ -1070,9 +1155,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::Dual(on) => {
-                    let per = arrangement.width_m / arrangement.panels as f32;
-                    arrangement.panels = if on { 2 } else { 1 };
-                    arrangement.width_m = per * arrangement.panels as f32;
+                    sizes.switch(&mut arrangement, if on { 2 } else { 1 });
                     new_pixels = true;
                 }
                 Action::DynamicResolution(on) => {
@@ -1104,9 +1187,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
             args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
             curtain_on = o.curtain;
-            let per = arrangement.width_m / arrangement.panels as f32;
-            arrangement.panels = if o.dual { 2 } else { 1 };
-            arrangement.width_m = per * arrangement.panels as f32;
+            sizes.switch(&mut arrangement, if o.dual { 2 } else { 1 });
             resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
             let want = wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32);
             let f = form.as_mut().expect("form");
@@ -1337,7 +1418,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if let Some((v, r)) = stats_view.as_mut() {
                 let canvas = converter.as_ref().map(|c| c.layout());
                 let mut summary = vec![match canvas {
-                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.width, l.height,
+                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.canvas_width(), l.height,
                         l.tiles, asked.1, asked.0.0, asked.0.1),
                     None => "No picture yet".to_owned(),
                 }];
@@ -1356,8 +1437,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     }
 
     if let Some((path, mut s)) = saved {
-        s.set("width_m", format!("{:.3}", arrangement.width_m / arrangement.panels as f32));
-        s.set("distance_m", format!("{:.3}", arrangement.distance_m));
+        sizes.keep(&arrangement);
+        s.set("width_m", format!("{:.3}", sizes.single.0));
+        s.set("distance_m", format!("{:.3}", sizes.single.1));
+        s.set("dual_width_m", format!("{:.3}", sizes.dual.0));
+        s.set("dual_distance_m", format!("{:.3}", sizes.dual.1));
         s.set("height_m", format!("{:.3}", arrangement.height_m));
         s.set("cursor_scale", format!("{cursor_scale:.3}"));
         s.set("scroll_speed", format!("{:.2}", args.scroll_speed * scroll_factor));
@@ -1404,7 +1488,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
 fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    write!(f, "P6\n{} {}\n255\n", l.width, l.height)?;
+    write!(f, "P6\n{} {}\n255\n", l.canvas_width(), l.height)?;
     for px in rgba.as_chunks::<4>().0 {
         f.write_all(&px[..3])?;
     }

@@ -111,7 +111,7 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   sends SetDisplay before the first media message, the Mac makes two video receivers; without it, it "combines
   the desktops into that receiver" (its comment). ScreenPane now asks for two 4K displays that way (pippin
   `resize_displays`, commit 7774240) and shows the combined canvas on two panels. What the Mac sends back is not
-  seen yet.
+  seen yet. Update 2026-11-27: wrong (one stream, cut in half on the Frame); see ADR 0009.
 - The Mac's own display stayed black with curtain "Show". Two causes are possible: (1) the attributes field
   (0x7E) of our display info was 4 (copied from Screen Sharing.app); rootshell-vnc sends 0, and the user says
   High Performance mode in it keeps the Mac usable; ScreenPane now sends 0 by default

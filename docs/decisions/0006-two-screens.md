@@ -1,6 +1,7 @@
 # 0006 Two screens: one wide canvas shown as two panels
 
 Status: accepted 2026-11-24 (user asked for "the 1 or 2 screens" option). Option 1 built: `--layout dual`.
+Replaced 2026-11-27 by ADR 0009 (two displays as Apple's viewer asks for them, two video streams).
 
 ## Context
 - User, 2026-11-23: two 4K screens, for more space.

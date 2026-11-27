@@ -37,24 +37,41 @@ impl VkContext {
     }
 }
 
-/// Geometry of the tiled canvas.
+/// Geometry of the tiled canvas: `columns` columns of tiles side by side (one per Mac display), each column a
+/// stack of horizontal tiles. Tile `t` is in column `t / tiles_per_column()`, row `t % tiles_per_column()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasLayout {
-    /// Width of the canvas and of every tile, in pixels.
+    /// Width of one column and of every tile, in pixels.
     pub width: u32,
     /// Coded height of one tile (Apple: 544 at 4K, with padded rows).
     pub tile_height: u32,
+    /// Tiles in all columns.
     pub tiles: u32,
-    /// Visible canvas height (Apple: 2160 at 4K). At most `tiles * tile_height`.
+    /// Visible canvas height (Apple: 2160 at 4K). At most `tiles_per_column() * tile_height`.
     pub height: u32,
+    /// Columns (Mac displays side by side), at least 1.
+    pub columns: u32,
 }
 
 impl CanvasLayout {
-    fn plane_height(&self) -> u32 {
-        self.tiles * self.tile_height
+    /// Width of the whole canvas (all columns), in pixels.
+    pub fn canvas_width(&self) -> u32 {
+        self.width * self.columns.max(1)
     }
+    pub fn tiles_per_column(&self) -> u32 {
+        self.tiles.div_ceil(self.columns.max(1))
+    }
+    fn plane_height(&self) -> u32 {
+        self.tiles_per_column() * self.tile_height
+    }
+    /// Bytes of one plane in the staging buffer: every tile, one after the other.
     fn plane_bytes(&self) -> usize {
-        self.width as usize * self.plane_height() as usize
+        self.tiles as usize * self.tile_height as usize * self.width as usize
+    }
+    /// Where tile `t` goes in the plane images.
+    fn tile_origin(&self, t: u32) -> (u32, u32) {
+        let per = self.tiles_per_column().max(1);
+        ((t / per) * self.width, (t % per) * self.tile_height)
     }
 }
 
@@ -107,15 +124,17 @@ unsafe impl Send for Converter {}
 
 impl Converter {
     pub fn new(vk: &VkContext, layout: CanvasLayout) -> Result<Self> {
-        if layout.height > layout.plane_height() || layout.width == 0 || layout.tiles == 0 {
+        if layout.height > layout.plane_height() || layout.width == 0 || layout.tiles == 0 || layout.columns == 0
+            || !layout.tiles.is_multiple_of(layout.columns)
+        {
             bail!("bad canvas layout {layout:?}");
         }
         let d = &vk.device;
         unsafe {
-            let plane = |format| make_image(vk, layout.width, layout.plane_height(), format,
+            let plane = |format| make_image(vk, layout.canvas_width(), layout.plane_height(), format,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
             let planes = [plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?];
-            let rgba = make_image(vk, layout.width, layout.height, vk::Format::R8G8B8A8_UNORM,
+            let rgba = make_image(vk, layout.canvas_width(), layout.height, vk::Format::R8G8B8A8_UNORM,
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
 
             let size = (3 * layout.plane_bytes()) as u64;
@@ -280,7 +299,7 @@ impl Converter {
                         buffer_row_length: 0,
                         buffer_image_height: 0,
                         image_subresource: layers,
-                        image_offset: vk::Offset3D { x: 0, y: (t * l.tile_height) as i32, z: 0 },
+                        image_offset: vk::Offset3D { x: l.tile_origin(t).0 as i32, y: l.tile_origin(t).1 as i32, z: 0 },
                         image_extent: vk::Extent3D { width: l.width, height: l.tile_height, depth: 1 },
                     }).collect();
                 if !regions.is_empty() {
@@ -300,10 +319,10 @@ impl Converter {
             // 2. Convert.
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[self.set], &[]);
-            let params: [u32; 4] = [l.width, l.height, bgr as u32, 0];
+            let params: [u32; 4] = [l.canvas_width(), l.height, bgr as u32, 0];
             let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_ne_bytes()).collect();
             d.cmd_push_constants(self.cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            d.cmd_dispatch(self.cmd, l.width.div_ceil(16), l.height.div_ceil(16), 1);
+            d.cmd_dispatch(self.cmd, l.canvas_width().div_ceil(16), l.height.div_ceil(16), 1);
 
             // 3. RGBA -> target.
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
@@ -317,7 +336,7 @@ impl Converter {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[vk::ImageCopy {
                     src_subresource: layers, src_offset: vk::Offset3D::default(),
                     dst_subresource: layers, dst_offset: vk::Offset3D::default(),
-                    extent: vk::Extent3D { width: l.width, height: l.height, depth: 1 },
+                    extent: vk::Extent3D { width: l.canvas_width(), height: l.height, depth: 1 },
                 }]);
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[
@@ -346,7 +365,7 @@ impl Converter {
         }
         let d = &self.vk.device;
         let l = self.layout;
-        let size = l.width as u64 * l.height as u64 * 4;
+        let size = l.canvas_width() as u64 * l.height as u64 * 4;
         unsafe {
             self.wait_idle()?;
             let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size)
@@ -367,7 +386,7 @@ impl Converter {
                     image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0, base_array_layer: 0, layer_count: 1 },
                     image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: l.width, height: l.height, depth: 1 },
+                    image_extent: vk::Extent3D { width: l.canvas_width(), height: l.height, depth: 1 },
                 }]);
             d.end_command_buffer(self.cmd)?;
             d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence)?;

@@ -28,7 +28,7 @@ It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's lib
 ## M3 — like visionOS (built 2026-11-23/24; headset checks open)
 Built (details: `docs/m3-research.md`, `docs/testing.md`): steady controller clicks, Bluetooth/USB keyboard and
 mouse (any xkb layout), share or separate session, curtain on/off, passthrough, audio, move/resize screens with the
-grip, one or two screens (one wide display), fixed or dynamic resolution, reconnect, the Mac's cursor shapes, a
+grip, one or two screens (two Mac displays, two video streams: ADR 0009), fixed or dynamic resolution, reconnect, the Mac's cursor shapes, a
 menu in XR, saved settings, and a core test suite that runs on the Frame unattended (`tools/frame-test.sh`).
 Open:
 - Headset and live checks with the user (`docs/handover-m3.md`, "Next steps").

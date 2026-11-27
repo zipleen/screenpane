@@ -136,13 +136,14 @@ fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
 /// Asks for the password on the terminal and starts a pippin session. Events arrive on the returned channel.
 pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, Receiver<Event>)> {
     let (cfg, request) = session_config(mac, stats_json)?;
-    Ok(start_session(cfg, request))
+    Ok(start_session(cfg, request, 1))
 }
 
-/// Starts a session (also for a reconnect, with `cfg.resumed` set). Events arrive on the returned channel.
-pub fn start_session(cfg: session::Config, request: DisplayRequest) -> (Session, Receiver<Event>) {
+/// Starts a session (also for a reconnect, with `cfg.resumed` set) with `displays` Mac displays of `request` each
+/// (1, or 2 as Apple's "two virtual displays": one video stream per display). Events arrive on the returned channel.
+pub fn start_session(cfg: session::Config, request: DisplayRequest, displays: u32) -> (Session, Receiver<Event>) {
     let (tx, rx) = unbounded();
-    let session = Session::start(cfg, request, Arc::new(stats::ChannelSink(tx)));
+    let session = Session::start_displays(cfg, request, displays as usize, Arc::new(stats::ChannelSink(tx)));
     (session, rx)
 }
 

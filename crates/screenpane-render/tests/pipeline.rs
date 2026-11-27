@@ -116,7 +116,7 @@ fn gpu_conversion_matches_cpu_reference() {
         Err(e) => panic!("no Vulkan device: {e:#}"),
     };
     eprintln!("Vulkan device: {}", gpu.device_name);
-    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT };
+    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT, columns: 1 };
     let target = gpu.target(WIDTH, HEIGHT).expect("target image");
     let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
     let tiles: Vec<Vec<Picture>> = (0..TILES).map(decode_tile).collect();
@@ -153,6 +153,55 @@ fn gpu_conversion_matches_cpu_reference() {
     }
     drop(conv);
     drop(target);
+}
+
+/// Two Mac displays: two columns of tiles side by side (tiles 0-3 display 1, 4-7 display 2). Display 1 shows
+/// frame 3 of the fixtures, display 2 frame 6; each half of the canvas must match the CPU reference of its frame.
+#[test]
+fn gpu_two_columns_side_by_side() {
+    let gpu = match Headless::new() {
+        Ok(g) => g,
+        Err(e) if std::env::var("SCREENPANE_REQUIRE_GPU").as_deref() != Ok("1") => {
+            eprintln!("SKIPPED: no Vulkan device ({e:#}); set SCREENPANE_REQUIRE_GPU=1 to fail instead");
+            return;
+        }
+        Err(e) => panic!("no Vulkan device: {e:#}"),
+    };
+    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: 2 * TILES as u32, height: HEIGHT,
+        columns: 2 };
+    assert_eq!(layout.canvas_width(), 2 * WIDTH);
+    let target = gpu.target(2 * WIDTH, HEIGHT).expect("target image");
+    let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
+    let tiles: Vec<Vec<Picture>> = (0..TILES).map(decode_tile).collect();
+    let frames = [3, 6];
+    // CPU reference per display: its tiles stacked, cut to the visible height.
+    let expected: Vec<Vec<u8>> = frames.iter().map(|&f| {
+        let mut e: Vec<u8> = tiles.iter().flat_map(|pics| tile_to_rgba(&planes(&pics[f]))).collect();
+        e.truncate((WIDTH * HEIGHT * 4) as usize);
+        e
+    }).collect();
+    conv.wait_idle().unwrap();
+    for (d, &f) in frames.iter().enumerate() {
+        for (t, pics) in tiles.iter().enumerate() {
+            conv.put_tile((d * TILES + t) as u32, planes(&pics[f])).unwrap();
+        }
+    }
+    conv.submit(target.image(), false).unwrap();
+    let got = conv.read_rgba().unwrap();
+    assert_eq!(got.len(), (2 * WIDTH * HEIGHT * 4) as usize);
+    for (d, want) in expected.iter().enumerate() {
+        for y in 0..HEIGHT {
+            let row = &got[((y * 2 * WIDTH + d as u32 * WIDTH) * 4) as usize..][..(WIDTH * 4) as usize];
+            let ref_row = &want[(y * WIDTH * 4) as usize..][..(WIDTH * 4) as usize];
+            if let Some(i) = row.iter().zip(ref_row).position(|(&g, &e)| g.abs_diff(e) > GPU_TOLERANCE) {
+                panic!("display {}: GPU differs from CPU at ({}, {y})", d + 1, i / 4);
+            }
+        }
+        // The white square of tile 2 is in the frame of that display.
+        let x = d as u32 * WIDTH + square_x(frames[d]) + 32;
+        assert!(near(pixel(&got, 2 * WIDTH, x, 2 * TILE_HEIGHT + 132), [255; 3], COLOUR_TOLERANCE),
+            "display {}: white square", d + 1);
+    }
 }
 
 /// Replays a local recording of a real Apple stream: `tests/recordings/<name>.hevc` (pippin's `PIPPIN_DUMP_HEVC`

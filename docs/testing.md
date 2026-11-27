@@ -119,12 +119,14 @@ session. If it happens again, keep the run log it prints.
 print SKIPPED there).
 
 ## Live options (2026-11-24)
-- `--layout single|dual`: one screen, or one wide display on two screens (asks for 7680x2160; unverified).
+- `--layout single|dual`: one screen, or two Mac displays of 3840x2160 on two screens (ADR 0009). Two screens have
+  their own size: `--dual-width-m` (0.72) and `--dual-distance-m` (1.0).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
 - `--stats-panel` (or menu Mac tab): graphs of the last minute next to the screens.
 - `--virtual-display-attributes N` (default 0, as rootshell-vnc; Screen Sharing.app sends 4).
-- Two screens ask for two 4K Mac displays side by side (not one wide one).
+- Two screens: the log shows `asking for 2 virtual displays`, `video answers: ...` (two entries: the Mac accepted
+  both streams), `display 2: video stream on UDP port 5902` and a canvas of 7680x2160.
 - Saved settings: `~/.config/screenpane/settings.conf` (`--settings PATH`, `--no-settings`). Written when the app
   ends: screen size, distance and height, layout, resolution, background, curtain, keyboard layout, and the
   Mac's host and account name (never the password). Options you type win. So after one run,
