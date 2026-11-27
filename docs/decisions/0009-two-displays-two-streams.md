@@ -44,3 +44,26 @@ screens". The user made two displays work in another project (shellhop, `../shel
 - The user sees "3 good frames, then 1 from before". Seen in the log: `Could not find ref with POC n` from the
   decoder (16 times in 6 minutes), 419 NACKs with no retransmission arriving (`nacked_arrived` 0), keyframes
   after gaps. Cause not known yet: diagnostics added (`docs/testing.md`, "Debugging the picture").
+
+## Second live test (2026-11-27, 11:52, debug log on)
+Source: `run-20261127-115237.log` on the Frame (3 minutes, per-tile debug lines), `/proc/net/snmp`.
+- No decode errors: 0 damaged pictures, 0 pictures out of order ("back 0"), 0 decoder failures.
+- The Frame drops no packets: UDP `RcvbufErrors` 0, socket `drops` 0. About 1,500 packets/s.
+- Packets are lost before the Frame (Wi-Fi or Mac): 95 losses in 3 minutes, display 2 about 4 times more than
+  display 1 (78 to 17). NACKs are sent, but no retransmission is used, so each loss stops that tile until the
+  next keyframe: median 44 ms, 10% over 255 ms, worst 3.2 s. The other tiles keep moving: that tile looks old.
+- Display 1 shows about 29 frames/s, display 2 about 20 (tiles of one frame arrive further apart: held 16 ms
+  against 10 ms). Once, display 2 got nothing for about 1.5 s and then 100 pictures at once (75 skipped).
+- The GPU is too slow for 90 Hz when both screens change: GPU time per XR frame is 11-14 ms (budget 11.1 ms), so
+  the XR rate drops to 77-85 frames/s (SteamVR shows "slow frames"). With one screen changing it is 7-8 ms.
+  Cause: the converter turns the whole 7680x2160 canvas into RGBA and copies all of it to the panel image for
+  every update, also when only one tile changed (`screenpane-render`, `Converter::submit`).
+- Curtain: on (the default) blanks the Mac's own display, seen in this test. Changing it in the menu during a
+  session seems to do nothing; it takes effect at the next connect (user report, unverified why).
+- Fix (same day): the converter converts only the tiles that changed, and copies into each swapchain image only
+  the tiles that image does not have yet (`screenpane-render`; test `gpu_partial_updates_reach_every_target`).
+  It assumes the runtime keeps a swapchain image's contents between uses (unverified for SteamVR; if screens
+  flicker with old pictures, `--full-canvas-copy` is the old way). Effect on the Frame: not measured yet.
+- Wi-Fi (user's access point page and `iw dev wlan0 link`, 2026-11-27): the Frame is on 5 GHz, channel 36
+  (5180 MHz, 80 MHz wide), signal -48 to -55 dBm, receive rate 720 Mbit/s to 1.2 Gbit/s, not on 6 GHz.
+  `rx drop misc` was 845 since connected. The stats panel now shows the link and drops (`docs/testing.md`).

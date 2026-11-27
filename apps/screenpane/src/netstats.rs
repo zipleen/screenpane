@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Numbers for the stats panel, once per second: pippin's metrics line (network, decoding, audio; written by
-//! pippin's stats writer to a file, see `Config::stats_json`), CPU load from `/proc`, and the app's own counts.
+//! Numbers for the stats panel, once per second: pippin's metrics lines (network, decoding, audio; written by
+//! pippin's stats writer to a file, see `Config::stats_json`; display 2 has its own file), CPU load from `/proc`,
+//! the Wi-Fi link (`iw`, in a thread), packets the Frame dropped (`/proc/net/snmp`), and the app's own counts.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -22,6 +23,20 @@ pub struct Sample {
     pub decode_worst_ms: f32,
     pub keyframes_ps: f32,
     pub nacks_ps: f32,
+    /// Resent packets that arrived (after a NACK), per second.
+    pub resent_ps: f32,
+    /// Display 2 (two screens): bandwidth, worst tile's loss, NACKs and resent packets that arrived.
+    pub mbps2: f32,
+    pub loss2_pct: f32,
+    pub nacks2_ps: f32,
+    pub resent2_ps: f32,
+    pub keyframes2_ps: f32,
+    /// Wi-Fi: signal (dBm), receive link rate (Mbit/s), and packets dropped per second: by the Wi-Fi driver
+    /// ("rx drop misc") and by the Frame's UDP sockets (full receive buffer).
+    pub wifi_dbm: f32,
+    pub wifi_rx_mbit: f32,
+    pub wifi_drops_ps: f32,
+    pub udp_drops_ps: f32,
     pub rtt_ms: f32,
     pub frozen_ms: f32,
     pub audio_pps: f32,
@@ -33,6 +48,27 @@ pub struct Sample {
     /// The app: pictures per second of the slowest tile, GPU ms per update.
     pub pictures_min: f32,
     pub gpu_ms: f32,
+}
+
+impl Sample {
+    /// Every value unknown (NaN): a chart shows a gap where a source said nothing this second.
+    pub fn unknown() -> Self {
+        let n = f32::NAN;
+        Self { mbps: n, presented_fps: n, tile_fps_min: n, loss_pct: n, jitter_ms: n, decode_avg_ms: n,
+            decode_worst_ms: n, keyframes_ps: n, nacks_ps: n, resent_ps: n, mbps2: n, loss2_pct: n, nacks2_ps: n,
+            resent2_ps: n, keyframes2_ps: n, wifi_dbm: n, wifi_rx_mbit: n, wifi_drops_ps: n, udp_drops_ps: n,
+            rtt_ms: n, frozen_ms: n, audio_pps: n, audio_sound_ps: n, cpu_total: n, cpu_fast_max: n, cpu_self: n,
+            pictures_min: n, gpu_ms: n }
+    }
+
+    /// Takes display 2's network numbers from a sample parsed from display 2's line.
+    pub fn set_display2(&mut self, d2: &Sample) {
+        self.mbps2 = d2.mbps;
+        self.loss2_pct = d2.loss_pct;
+        self.nacks2_ps = d2.nacks_ps;
+        self.resent2_ps = d2.resent_ps;
+        self.keyframes2_ps = d2.keyframes_ps;
+    }
 }
 
 /// Fills the network, decoding and audio numbers from one pippin metrics line (JSON). False if it does not parse.
@@ -47,6 +83,7 @@ pub fn parse_line(line: &str, s: &mut Sample) -> bool {
     s.rtt_ms = f("rtt_ms");
     s.frozen_ms = f("frozen_ms");
     s.nacks_ps = f("nacks") / dt;
+    s.resent_ps = f("nacked_arrived") / dt;
     s.audio_pps = f("audio_pps");
     s.audio_sound_ps = f("audio_sound_ps");
     // Keyframe requests by cause (kf_gap, kf_decode, ...): not the by-kind counts or the suppressed ones.
@@ -147,6 +184,145 @@ impl StatsFile {
     }
 }
 
+/// Sum of two counts where NaN (unknown, or no display 2) counts as 0, unless both are NaN.
+fn sum(a: f32, b: f32) -> f32 {
+    if a.is_nan() && b.is_nan() { f32::NAN } else { a.max(0.0) + b.max(0.0) }
+}
+
+/// The Wi-Fi link, from `iw dev <if> link` and `iw dev <if> station dump`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wifi {
+    pub interface: String,
+    pub freq_mhz: f32,
+    pub signal_dbm: f32,
+    pub rx_mbit: f32,
+    pub tx_mbit: f32,
+    /// The rx rate's details, as iw prints them (width, MCS, streams).
+    pub rx_detail: String,
+    /// Counters since the link came up.
+    pub rx_drop_misc: u64,
+    pub beacon_loss: u64,
+    pub tx_retries: u64,
+    pub tx_failed: u64,
+}
+
+impl Wifi {
+    /// "5 GHz", "6 GHz" or "2.4 GHz" from the frequency.
+    pub fn band(&self) -> &'static str {
+        match self.freq_mhz {
+            f if f >= 5925.0 => "6 GHz",
+            f if f >= 4900.0 => "5 GHz",
+            _ => "2.4 GHz",
+        }
+    }
+}
+
+/// Parses `iw dev <if> link` and `iw dev <if> station dump` output. None if not connected.
+pub fn parse_iw(interface: &str, link: &str, station: &str) -> Option<Wifi> {
+    if !link.starts_with("Connected to") {
+        return None;
+    }
+    let mut w = Wifi { interface: interface.to_owned(), ..Default::default() };
+    let num = |v: &str| v.split_whitespace().next().and_then(|x| x.parse::<f32>().ok()).unwrap_or(f32::NAN);
+    for l in link.lines().chain(station.lines()) {
+        let Some((k, v)) = l.trim().split_once(':') else { continue };
+        let v = v.trim();
+        let int = || v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        match k.trim() {
+            "freq" => w.freq_mhz = num(v),
+            "signal" => w.signal_dbm = num(v),
+            "rx bitrate" => {
+                w.rx_mbit = num(v);
+                w.rx_detail = v.split_once("MBit/s").map_or("", |(_, r)| r.trim()).to_owned();
+            }
+            "tx bitrate" => w.tx_mbit = num(v),
+            "rx drop misc" => w.rx_drop_misc = int(),
+            "beacon loss" => w.beacon_loss = int(),
+            "tx retries" => w.tx_retries = int(),
+            "tx failed" => w.tx_failed = int(),
+            _ => {}
+        }
+    }
+    Some(w)
+}
+
+/// Reads the Wi-Fi link once per second in its own thread (`iw` takes a few ms; not on the render thread).
+pub struct WifiWatch {
+    latest: std::sync::Arc<std::sync::Mutex<Option<Wifi>>>,
+}
+
+impl WifiWatch {
+    pub fn start() -> Self {
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out = latest.clone();
+        let spawned = std::thread::Builder::new().name("wifi-stats".into()).spawn(move || {
+            let iw = |args: &[&str]| std::process::Command::new("iw").args(args).output().ok()
+                .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            // Wireless interfaces; the Frame also has an access point interface (wlanap), not connected anywhere.
+            let interfaces: Vec<String> = std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten()
+                .filter(|e| e.path().join("wireless").exists())
+                .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            if interfaces.is_empty() || iw(&["--version"]).is_none() {
+                tracing::debug!("Wi-Fi stats: no wireless interface or no iw");
+                return;
+            }
+            loop {
+                let found = interfaces.iter().find_map(|i| {
+                    let link = iw(&["dev", i, "link"])?;
+                    let station = iw(&["dev", i, "station", "dump"]).unwrap_or_default();
+                    parse_iw(i, &link, &station)
+                });
+                if let Ok(mut l) = out.lock() {
+                    *l = found;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("Wi-Fi stats: {e}");
+        }
+        Self { latest }
+    }
+
+    pub fn latest(&self) -> Option<Wifi> {
+        self.latest.lock().ok().and_then(|l| l.clone())
+    }
+}
+
+/// UDP receive-buffer errors (`RcvbufErrors` in `/proc/net/snmp`): packets the kernel dropped because a socket's
+/// buffer was full.
+pub fn udp_rcvbuf_errors(snmp: &str) -> Option<u64> {
+    let mut udp = snmp.lines().filter(|l| l.starts_with("Udp:"));
+    let (names, values) = (udp.next()?, udp.next()?);
+    let i = names.split_whitespace().position(|n| n == "RcvbufErrors")?;
+    values.split_whitespace().nth(i)?.parse().ok()
+}
+
+/// Turns counters into per-second rates between calls.
+#[derive(Default)]
+pub struct Rates {
+    last: Option<(u64, u64, std::time::Instant)>,
+}
+
+impl Rates {
+    /// (Wi-Fi driver drops/s, UDP buffer drops/s). NaN when a counter is unknown or on the first call.
+    pub fn sample(&mut self, wifi_drops: Option<u64>, udp_drops: Option<u64>) -> (f32, f32) {
+        let now = std::time::Instant::now();
+        let (w, u) = (wifi_drops.unwrap_or(u64::MAX), udp_drops.unwrap_or(u64::MAX));
+        let out = match self.last {
+            Some((pw, pu, at)) => {
+                let secs = now.duration_since(at).as_secs_f32().max(1e-3);
+                let rate = |a: u64, b: u64| if a == u64::MAX || b == u64::MAX || a < b { f32::NAN }
+                    else { (a - b) as f32 / secs };
+                (rate(w, pw), rate(u, pu))
+            }
+            None => (f32::NAN, f32::NAN),
+        };
+        self.last = Some((w, u, now));
+        out
+    }
+}
+
 /// The last minute of samples.
 #[derive(Default)]
 pub struct History {
@@ -168,8 +344,8 @@ impl History {
     /// The charts of the panel.
     pub fn charts(&self) -> Vec<Chart> {
         vec![
-            Chart { title: "Bandwidth", unit: "Mbps", lines: vec![("", self.series(|s| s.mbps))], min_top: 20.0,
-                warn_above: None },
+            Chart { title: "Bandwidth", unit: "Mbps", lines: vec![("display 1", self.series(|s| s.mbps)),
+                ("display 2", self.series(|s| s.mbps2))], min_top: 20.0, warn_above: None },
             Chart { title: "Frames per second", unit: "fps", lines: vec![("shown", self.series(|s| s.presented_fps)),
                 ("slowest tile", self.series(|s| s.tile_fps_min))], min_top: 60.0, warn_above: None },
             Chart { title: "Decode time per picture", unit: "ms", lines: vec![("avg", self.series(|s| s.decode_avg_ms)),
@@ -177,11 +353,18 @@ impl History {
             Chart { title: "CPU", unit: "%", lines: vec![("Frame", self.series(|s| s.cpu_total)),
                 ("busiest fast core", self.series(|s| s.cpu_fast_max)), ("ScreenPane", self.series(|s| s.cpu_self))],
                 min_top: 100.0, warn_above: Some(90.0) },
-            Chart { title: "Packet loss (worst tile)", unit: "%", lines: vec![("", self.series(|s| s.loss_pct))],
-                min_top: 1.0, warn_above: Some(1.0) },
+            Chart { title: "Packet loss (worst tile)", unit: "%", lines: vec![("display 1", self.series(|s| s.loss_pct)),
+                ("display 2", self.series(|s| s.loss2_pct))], min_top: 1.0, warn_above: Some(1.0) },
             Chart { title: "Keyframes and resends", unit: "per s", lines: vec![
-                ("keyframes", self.series(|s| s.keyframes_ps)), ("resends", self.series(|s| s.nacks_ps))],
+                ("keyframes", self.series(|s| sum(s.keyframes_ps, s.keyframes2_ps))),
+                ("resends asked", self.series(|s| sum(s.nacks_ps, s.nacks2_ps))),
+                ("resends arrived", self.series(|s| sum(s.resent_ps, s.resent2_ps)))],
                 min_top: 2.0, warn_above: None },
+            Chart { title: "Wi-Fi link (receive)", unit: "Mbit/s", lines: vec![("rate", self.series(|s| s.wifi_rx_mbit))],
+                min_top: 100.0, warn_above: None },
+            Chart { title: "Dropped on the Frame", unit: "packets/s", lines: vec![
+                ("Wi-Fi driver", self.series(|s| s.wifi_drops_ps)), ("UDP buffer full", self.series(|s| s.udp_drops_ps))],
+                min_top: 1.0, warn_above: Some(0.5) },
             Chart { title: "Round trip / frozen", unit: "ms", lines: vec![("RTT", self.series(|s| s.rtt_ms)),
                 ("frozen", self.series(|s| s.frozen_ms))], min_top: 20.0, warn_above: None },
             Chart { title: "Audio", unit: "packets/s", lines: vec![("received", self.series(|s| s.audio_pps)),
@@ -243,6 +426,42 @@ mod tests {
         }
         assert_eq!(h.samples.len(), 60);
         assert_eq!(h.charts()[0].lines[0].1.last(), Some(&99.0));
-        assert_eq!(h.charts().len(), 8);
+        assert_eq!(h.charts().len(), 10);
+    }
+
+    const LINK: &str = "Connected to 9a:2a:6f:c6:5b:4e (on wlan0)\n\tSSID: home\n\tfreq: 5180.0\n\tsignal: -48 dBm\n\
+        \trx bitrate: 720.6 MBit/s 80MHz EHT-MCS 7 EHT-NSS 2 EHT-GI 0\n\ttx bitrate: 864.8 MBit/s 80MHz EHT-MCS 8\n";
+    const STATION: &str = "Station 9a:2a:6f:c6:5b:4e (on wlan0)\n\ttx retries:\t3\n\ttx failed:\t1\n\
+        \tbeacon loss:\t2\n\trx drop misc:\t845\n\tsignal:  \t-48 [-50, -52] dBm\n";
+
+    #[test]
+    fn parses_iw() {
+        let w = parse_iw("wlan0", LINK, STATION).unwrap();
+        assert_eq!((w.freq_mhz, w.signal_dbm, w.rx_mbit, w.tx_mbit), (5180.0, -48.0, 720.6, 864.8));
+        assert_eq!(w.band(), "5 GHz");
+        assert_eq!(w.rx_detail, "80MHz EHT-MCS 7 EHT-NSS 2 EHT-GI 0");
+        assert_eq!((w.rx_drop_misc, w.beacon_loss, w.tx_retries, w.tx_failed), (845, 2, 3, 1));
+        assert_eq!(parse_iw("wlanap", "Not connected.\n", ""), None);
+        assert_eq!(Wifi { freq_mhz: 5955.0, ..Default::default() }.band(), "6 GHz");
+    }
+
+    #[test]
+    fn udp_drops() {
+        let snmp = "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors\n\
+            Udp: 1574568 40 0 62894 7 0\nUdpLite: InDatagrams NoPorts\nUdpLite: 0 0\n";
+        assert_eq!(udp_rcvbuf_errors(snmp), Some(7));
+        assert_eq!(udp_rcvbuf_errors("nothing"), None);
+    }
+
+    #[test]
+    fn display2_and_sums() {
+        let mut d2 = Sample::unknown();
+        assert!(parse_line(&LINE.replace('\n', ""), &mut d2));
+        let mut s = Sample::unknown();
+        s.set_display2(&d2);
+        assert_eq!((s.mbps2, s.loss2_pct, s.nacks2_ps), (20.0, 1.0, 5.0));
+        assert!(s.mbps.is_nan(), "display 1 unknown");
+        assert_eq!(sum(f32::NAN, 2.0), 2.0);
+        assert!(sum(f32::NAN, f32::NAN).is_nan());
     }
 }

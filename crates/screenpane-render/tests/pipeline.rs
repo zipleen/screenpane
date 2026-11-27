@@ -204,6 +204,59 @@ fn gpu_two_columns_side_by_side() {
     }
 }
 
+/// Only changed tiles are converted and copied, and a swapchain has several images: each image must still end
+/// up with every tile's newest picture. Two targets stand for two swapchain images, used in turn.
+#[test]
+fn gpu_partial_updates_reach_every_target() {
+    let gpu = match Headless::new() {
+        Ok(g) => g,
+        Err(e) if std::env::var("SCREENPANE_REQUIRE_GPU").as_deref() != Ok("1") => {
+            eprintln!("SKIPPED: no Vulkan device ({e:#}); set SCREENPANE_REQUIRE_GPU=1 to fail instead");
+            return;
+        }
+        Err(e) => panic!("no Vulkan device: {e:#}"),
+    };
+    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT, columns: 1 };
+    let a = gpu.target(WIDTH, HEIGHT).expect("target image");
+    let b = gpu.target(WIDTH, HEIGHT).expect("target image");
+    let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
+    let tiles: Vec<Vec<Picture>> = (0..TILES).map(decode_tile).collect();
+    // The picture each tile shows after each step.
+    let mut shown = [3usize; TILES];
+    // 1. Every tile, frame 3, into A.
+    conv.wait_idle().unwrap();
+    for (t, pics) in tiles.iter().enumerate() {
+        conv.put_tile(t as u32, planes(&pics[3])).unwrap();
+    }
+    conv.submit(a.image(), false).unwrap();
+    // 2. Tile 1 changes, into B (B was never written: it gets every tile).
+    conv.wait_idle().unwrap();
+    conv.put_tile(1, planes(&tiles[1][6])).unwrap();
+    shown[1] = 6;
+    conv.submit(b.image(), false).unwrap();
+    // 3. Tile 3 (partly padding rows) changes, into A: A must get tile 1 too.
+    conv.wait_idle().unwrap();
+    conv.put_tile(3, planes(&tiles[3][6])).unwrap();
+    shown[3] = 6;
+    conv.submit(a.image(), false).unwrap();
+    conv.wait_idle().unwrap();
+
+    let expect = |shown: &[usize; TILES]| -> Vec<u8> {
+        let mut e: Vec<u8> = tiles.iter().zip(shown).flat_map(|(pics, &f)| tile_to_rgba(&planes(&pics[f]))).collect();
+        e.truncate((WIDTH * HEIGHT * 4) as usize);
+        e
+    };
+    let mut before = shown;
+    before[3] = 3;
+    for (name, img, want) in [("A", &a, expect(&shown)), ("B", &b, expect(&before))] {
+        let got = img.read(WIDTH, HEIGHT).unwrap();
+        if let Some(i) = got.iter().zip(&want).position(|(&g, &e)| g.abs_diff(e) > GPU_TOLERANCE) {
+            let (x, y) = ((i / 4) as u32 % WIDTH, (i / 4) as u32 / WIDTH);
+            panic!("target {name}: differs from the CPU reference at ({x}, {y}), tile {}", y / TILE_HEIGHT);
+        }
+    }
+}
+
 /// Replays a local recording of a real Apple stream: `tests/recordings/<name>.hevc` (pippin's `PIPPIN_DUMP_HEVC`
 /// output) with `<name>.idx` next to it (one line per access unit: `tile offset length time_us`; needs the
 /// upstream patch in `docs/upstream/`). Recordings are private screen content: never commit them.

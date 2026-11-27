@@ -134,6 +134,12 @@ print SKIPPED there).
   replay a glitch offline (`replays_local_recordings` in `crates/screenpane-render/tests/pipeline.rs`). Private
   screen content: never in git.
 - Display 2's metrics: `stats-<pid>-display2.jsonl` next to display 1's.
+- Network in the stats panel: bandwidth and packet loss per display, resends asked and arrived, the Wi-Fi
+  receive rate, and packets dropped on the Frame (by the Wi-Fi driver, "rx drop misc"; by a full UDP socket
+  buffer, `RcvbufErrors`). The summary says the Wi-Fi band, channel frequency, signal and rate (`iw`). With debug
+  logs on, the log has a `Wi-Fi ...` line every 30 s.
+- `--full-canvas-copy`: convert and copy the whole canvas for every update (before 2026-11-27), not only the
+  changed tiles. To compare GPU time (stats panel, "gpu ms" in the log), or if screens flicker with old pictures.
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).

@@ -26,7 +26,7 @@ use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::stats::StatsView;
 use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, TextKey};
 
-use crate::netstats::{Cpu, History, Sample, StatsFile, parse_line};
+use crate::netstats::{Cpu, History, Rates, Sample, StatsFile, WifiWatch, parse_line, udp_rcvbuf_errors};
 use crate::settings::{MAX_SERVERS, Server, Settings};
 use crate::vault::{MIN_PIN, Vault};
 use zeroize::Zeroizing;
@@ -139,6 +139,11 @@ pub struct XrArgs {
     /// Debug: convert and submit even when the runtime shows nothing (headset not worn).
     #[arg(long)]
     pub always_draw: bool,
+    /// Debug: convert and copy the whole canvas for every update (the old way), not only the tiles that changed.
+    /// To compare GPU time, or if the screens flicker with old pictures (a runtime that does not keep swapchain
+    /// images; unverified for SteamVR until tested).
+    #[arg(long)]
+    pub full_canvas_copy: bool,
     /// Debug: write every access unit the decoders get (Annex B, with an index next to it) to this file, and
     /// display 2's to `<name>-display2.<ext>`, for replaying a glitch offline. Private screen content: keep it on
     /// the Frame or in `tests/`, never in git.
@@ -677,6 +682,13 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
     }
     let mut stats_file = args.stats_json.as_deref().map(StatsFile::new);
+    // Display 2's metrics: pippin writes them next to display 1's, as `<stem>-display2<ext>`.
+    let stats_path2 = args.stats_json.as_deref().map(display2_path);
+    let mut stats_file2 = stats_path2.as_deref().map(StatsFile::new);
+    // The Wi-Fi link: read in a thread, started when the stats panel is first shown or debug logs are on.
+    let mut wifi: Option<WifiWatch> = None;
+    let mut drop_rates = Rates::default();
+    let mut wifi_logged: Option<Instant> = None;
     let mut history = History::default();
     let mut cpu = Cpu::default();
     let mut stats_on = args.stats_panel;
@@ -925,7 +937,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if converter.as_ref().is_none_or(|c| c.layout() != layout) {
                 info!("canvas layout {layout:?}");
                 drop(converter.take()); // free the old Vulkan objects first
-                converter = Some(Converter::new(xr.vk(), layout)?);
+                let mut conv = Converter::new(xr.vk(), layout)?;
+                conv.partial = !args.full_canvas_copy;
+                converter = Some(conv);
                 xr.ensure_quad(layout.canvas_width(), height)?;
             }
             // Tiles of a display that is gone (two displays, then one) do not fit the canvas.
@@ -1447,13 +1461,33 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             &mut drawn, &mut draw_ms, &mut gpu_ms)
         {
             // One stats sample per second: pippin's line (if new), CPU, and our own counts.
-            let mut sample = Sample { mbps: f32::NAN, presented_fps: f32::NAN, tile_fps_min: f32::NAN,
-                loss_pct: f32::NAN, jitter_ms: f32::NAN, decode_avg_ms: f32::NAN, decode_worst_ms: f32::NAN,
-                keyframes_ps: f32::NAN, nacks_ps: f32::NAN, rtt_ms: f32::NAN, frozen_ms: f32::NAN,
-                audio_pps: f32::NAN, audio_sound_ps: f32::NAN, ..Default::default() };
+            let mut sample = Sample::unknown();
             if let Some(line) = stats_file.as_mut().and_then(StatsFile::newest) {
                 parse_line(&line, &mut sample);
             }
+            if let Some(line) = stats_file2.as_mut().and_then(StatsFile::newest) {
+                let mut d2 = Sample::unknown();
+                if parse_line(&line, &mut d2) {
+                    sample.set_display2(&d2);
+                }
+            }
+            if wifi.is_none() && (stats_on || tracing::enabled!(tracing::Level::DEBUG)) {
+                wifi = Some(WifiWatch::start());
+            }
+            let link = wifi.as_ref().and_then(WifiWatch::latest);
+            if let Some(w) = &link {
+                (sample.wifi_dbm, sample.wifi_rx_mbit) = (w.signal_dbm, w.rx_mbit);
+                // Every 30 s in the log: the link explains loss the Frame does not see (it drops nothing itself).
+                if wifi_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    wifi_logged = Some(Instant::now());
+                    info!("Wi-Fi {}: {} ({} MHz), signal {} dBm, receive {} Mbit/s ({}), send {} Mbit/s; \
+                        since connected: rx drop misc {}, beacon loss {}, tx retries {}, tx failed {}", w.interface,
+                        w.band(), w.freq_mhz, w.signal_dbm, w.rx_mbit, w.rx_detail, w.tx_mbit, w.rx_drop_misc,
+                        w.beacon_loss, w.tx_retries, w.tx_failed);
+                }
+            }
+            let udp = std::fs::read_to_string("/proc/net/snmp").ok().and_then(|t| udp_rcvbuf_errors(&t));
+            (sample.wifi_drops_ps, sample.udp_drops_ps) = drop_rates.sample(link.as_ref().map(|w| w.rx_drop_misc), udp);
             (sample.cpu_total, sample.cpu_fast_max, sample.cpu_self) = cpu.sample();
             sample.pictures_min = pictures_min;
             sample.gpu_ms = gpu;
@@ -1483,6 +1517,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }];
                 if let Some(m) = mac_state(source.session().and_then(Session::session_flags)) {
                     summary.push(format!("Mac's own display: {m}"));
+                }
+                if let Some(w) = wifi.as_ref().and_then(WifiWatch::latest) {
+                    summary.push(format!("Wi-Fi: {} ({:.0} MHz), signal {:.0} dBm, receive {:.0} Mbit/s ({})", w.band(),
+                        w.freq_mhz, w.signal_dbm, w.rx_mbit, w.rx_detail));
                 }
                 let mut f = v.frame("Stats (last minute)", &summary, &history.charts(), 1.0);
                 if let Err(e) = xr.draw_panel(UiPanel::Stats, &mut |i| r.draw(i, &f.primitives, &mut f.textures_delta,
@@ -1538,9 +1576,19 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     }
     if own_stats && let Some(p) = &args.stats_json {
         let _ = std::fs::remove_file(p);
+        if let Some(p2) = &stats_path2 {
+            let _ = std::fs::remove_file(p2);
+        }
     }
     info!("done after {:.1} s", start.elapsed().as_secs_f32());
     Ok(())
+}
+
+/// Where pippin writes display 2's metrics: `<stem>-display2<ext>` next to `path`.
+fn display2_path(path: &std::path::Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    path.with_file_name(format!("{stem}-display2{ext}"))
 }
 
 /// Writes RGBA bytes as a binary PPM (RGB) image.

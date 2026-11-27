@@ -3,8 +3,11 @@
 //! copies it into a swapchain image.
 //!
 //! Flow per update: the CPU copies changed tiles into a mapped staging buffer; a command buffer copies them into
-//! three R8 plane images, a compute shader converts the canvas to RGBA8 (BT.709, full range), and the result is
-//! copied into the target image, which ends in `COLOR_ATTACHMENT_OPTIMAL` (what OpenXR expects on release).
+//! three R8 plane images, a compute shader converts the changed tiles to RGBA8 (BT.709, full range), and the tiles
+//! the target image does not have yet are copied into it. The target ends in `COLOR_ATTACHMENT_OPTIMAL` (what
+//! OpenXR expects on release). A swapchain has several images, so the converter remembers, per target image,
+//! which tiles changed since that image was last written. Only changed tiles cost GPU time (two 4K displays are
+//! 8 tiles; converting the whole 7680x2160 canvas for every update was over the 11 ms of a 90 Hz frame).
 //! One update at a time: `begin_update` waits for the previous one (simple; M1).
 
 use std::io::Cursor;
@@ -73,6 +76,19 @@ impl CanvasLayout {
         let per = self.tiles_per_column().max(1);
         ((t / per) * self.width, (t % per) * self.tile_height)
     }
+    /// The visible part of tile `t` in the canvas: origin and size. None if the tile is all padding.
+    fn tile_rect(&self, t: u32) -> Option<(u32, u32, u32, u32)> {
+        let (x, y) = self.tile_origin(t);
+        (y < self.height).then(|| (x, y, self.width, self.tile_height.min(self.height - y)))
+    }
+}
+
+/// A target image (one of a swapchain's images) and the tiles it does not have yet.
+struct Target {
+    image: vk::Image,
+    stale: Vec<bool>,
+    /// Written at least once: it is in COLOR_ATTACHMENT_OPTIMAL and holds the other tiles.
+    written: bool,
 }
 
 /// One plane of a decoded tile: `height` rows of `width` bytes, `stride` bytes apart.
@@ -110,6 +126,13 @@ pub struct Converter {
     dirty: Vec<bool>,
     /// Images were never written: their layout is UNDEFINED.
     fresh: bool,
+    /// Target images seen so far (a swapchain's images), with their stale tiles.
+    targets: Vec<Target>,
+    /// Byte order of the last conversion (a change converts every tile again).
+    last_bgr: Option<bool>,
+    /// Convert and copy only changed tiles (default). False: the whole canvas every time (to compare, or if a
+    /// runtime does not keep swapchain image contents; unverified that every runtime does).
+    pub partial: bool,
     /// Two timestamps around each submit (None if the queue has no timestamps).
     queries: Option<vk::QueryPool>,
     /// Nanoseconds per timestamp tick.
@@ -183,7 +206,7 @@ impl Converter {
             let pipeline_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
                 .set_layouts(&[set_layout])
                 .push_constant_ranges(&[vk::PushConstantRange {
-                    stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }]), None)?;
+                    stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }]), None)?;
             let code = ash::util::read_spv(&mut Cursor::new(SHADER))?;
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
             let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default()
@@ -212,7 +235,7 @@ impl Converter {
             Ok(Self {
                 vk: vk.clone(), layout, planes, rgba, staging, staging_memory, staging_ptr, sampler, set_layout, pool,
                 set, pipeline_layout, pipeline, cmd_pool, cmd, fence, dirty: vec![true; layout.tiles as usize],
-                fresh: true, queries, tick_ns: limits.timestamp_period, query_pending: false, last_gpu_ms: None,
+                fresh: true, targets: Vec::new(), last_bgr: None, partial: true, queries, tick_ns: limits.timestamp_period, query_pending: false, last_gpu_ms: None,
             })
         }
     }
@@ -262,11 +285,41 @@ impl Converter {
         Ok(())
     }
 
-    /// Records and submits: upload dirty tiles, convert, copy into `target` (an image of at least the canvas size,
-    /// usage TRANSFER_DST). `target` ends in COLOR_ATTACHMENT_OPTIMAL. `bgr`: the target is B8G8R8A8.
+    /// Forgets the target images (call when the swapchain is made again: its images are new).
+    pub fn forget_targets(&mut self) {
+        self.targets.clear();
+    }
+
+    /// Records and submits: upload dirty tiles, convert them, copy the tiles `target` does not have into it (an
+    /// image of at least the canvas size, usage TRANSFER_DST). `target` ends in COLOR_ATTACHMENT_OPTIMAL. `bgr`:
+    /// the target is B8G8R8A8.
     pub fn submit(&mut self, target: vk::Image, bgr: bool) -> Result<()> {
-        let d = &self.vk.device;
         let l = self.layout;
+        let all = self.fresh || !self.partial || self.last_bgr != Some(bgr);
+        let convert: Vec<u32> = (0..l.tiles).filter(|&t| all || self.dirty[t as usize]).collect();
+        self.last_bgr = Some(bgr);
+        for tg in &mut self.targets {
+            for &t in &convert {
+                tg.stale[t as usize] = true;
+            }
+        }
+        let ti = match self.targets.iter().position(|tg| tg.image == target) {
+            Some(i) => i,
+            None => {
+                if self.targets.len() >= 8 {
+                    self.targets.clear(); // old swapchain images
+                }
+                self.targets.push(Target { image: target, stale: vec![true; l.tiles as usize], written: false });
+                self.targets.len() - 1
+            }
+        };
+        let tg = &mut self.targets[ti];
+        let copy: Vec<u32> = (0..l.tiles).filter(|&t| !self.partial || !tg.written || tg.stale[t as usize]).collect();
+        let target_old = if tg.written && self.partial { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }
+            else { vk::ImageLayout::UNDEFINED };
+        tg.stale.iter_mut().for_each(|s| *s = false);
+        tg.written = true;
+        let d = &self.vk.device;
         let color = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0,
             layer_count: 1 };
@@ -316,28 +369,42 @@ impl Converter {
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(), &[], &[], &pre_compute);
 
-            // 2. Convert.
+            // 2. Convert the changed tiles (all of them: one dispatch for the canvas).
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[self.set], &[]);
-            let params: [u32; 4] = [l.canvas_width(), l.height, bgr as u32, 0];
-            let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            d.cmd_push_constants(self.cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            d.cmd_dispatch(self.cmd, l.canvas_width().div_ceil(16), l.height.div_ceil(16), 1);
+            let rects: Vec<(u32, u32, u32, u32)> = if convert.len() == l.tiles as usize {
+                vec![(0, 0, l.canvas_width(), l.height)]
+            } else {
+                convert.iter().filter_map(|&t| l.tile_rect(t)).collect()
+            };
+            for (x, y, w, h) in rects {
+                let params: [u32; 5] = [x, y, x + w, y + h, bgr as u32];
+                let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                d.cmd_push_constants(self.cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                d.cmd_dispatch(self.cmd, w.div_ceil(16), h.div_ceil(16), 1);
+            }
 
             // 3. RGBA -> target.
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(), &[], &[], &[
                     barrier(self.rgba.image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ),
-                    barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    barrier(target, target_old, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
                 ]);
-            d.cmd_copy_image(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[vk::ImageCopy {
-                    src_subresource: layers, src_offset: vk::Offset3D::default(),
-                    dst_subresource: layers, dst_offset: vk::Offset3D::default(),
-                    extent: vk::Extent3D { width: l.canvas_width(), height: l.height, depth: 1 },
-                }]);
+            let regions: Vec<vk::ImageCopy> = if copy.len() == l.tiles as usize {
+                vec![(0, 0, l.canvas_width(), l.height)]
+            } else {
+                copy.iter().filter_map(|&t| l.tile_rect(t)).collect()
+            }.into_iter().map(|(x, y, w, h)| {
+                let at = vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
+                vk::ImageCopy { src_subresource: layers, src_offset: at, dst_subresource: layers, dst_offset: at,
+                    extent: vk::Extent3D { width: w, height: h, depth: 1 } }
+            }).collect();
+            if !regions.is_empty() {
+                d.cmd_copy_image(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
+            }
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[
                     barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
