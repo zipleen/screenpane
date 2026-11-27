@@ -209,3 +209,9 @@ Question (user): can the Frame's microphone reach the Mac, for video calls?
   Performance, unmute the microphone, speak for a few seconds; `log stream --info --debug` on both Macs, as for
   the two-display capture. Compare with the capture above: `message flags`, audio offer length,
   `vcMediaStreamDirection`, "audio direction set to".
+- Update (user, same day): in a normal High Performance session, Screen Sharing.app shows no microphone item,
+  and the Mac gets no new input device in Sound settings. The app's other strings point to FaceTime: "App was
+  launched by FaceTime", `isAFaceTimeWindow`, `faceTimeCallWindow`, and `audioCallIDDict` in the log. So "audio
+  chat" is most likely for screen sharing started from a FaceTime or Messages call (where the call carries the
+  voice), not for a plain High Performance session (unverified). No capture with the microphone on is possible
+  from a normal session. For now: no microphone in ScreenPane; for calls, use a headset paired with the Mac.
