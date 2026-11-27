@@ -40,46 +40,105 @@ impl VkContext {
     }
 }
 
-/// Geometry of the tiled canvas: `columns` columns of tiles side by side (one per Mac display), each column a
-/// stack of horizontal tiles. Tile `t` is in column `t / tiles_per_column()`, row `t % tiles_per_column()`.
+/// One column of the canvas: one Mac display, a stack of horizontal tiles of the same size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Column {
+    /// Width of the column and of its tiles, in pixels.
+    pub width: u32,
+    /// Coded height of one tile (Apple: 544 at 2160, 432 at 1696, with padded rows).
+    pub tile_height: u32,
+    pub tiles: u32,
+    /// Visible height (Apple: 2160 at 4K). At most `tiles * tile_height`.
+    pub height: u32,
+}
+
+/// Columns the canvas can have (Mac displays).
+pub const MAX_COLUMNS: usize = 2;
+
+/// Geometry of the tiled canvas: columns side by side (one per Mac display), each a stack of tiles. The two
+/// displays can have different sizes (the user picks each one's mode on the Mac): the canvas is as wide as both
+/// and as high as the higher one; a lower column leaves rows at its bottom unused. Tiles are numbered column by
+/// column: display 1's first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasLayout {
-    /// Width of one column and of every tile, in pixels.
-    pub width: u32,
-    /// Coded height of one tile (Apple: 544 at 4K, with padded rows).
-    pub tile_height: u32,
-    /// Tiles in all columns.
-    pub tiles: u32,
-    /// Visible canvas height (Apple: 2160 at 4K). At most `tiles_per_column() * tile_height`.
-    pub height: u32,
-    /// Columns (Mac displays side by side), at least 1.
-    pub columns: u32,
+    cols: [Column; MAX_COLUMNS],
+    n: usize,
 }
 
 impl CanvasLayout {
+    /// `columns` columns of the same size (`tiles` in all columns together).
+    pub fn uniform(width: u32, tile_height: u32, tiles: u32, height: u32, columns: u32) -> Self {
+        let n = (columns.max(1) as usize).min(MAX_COLUMNS);
+        let c = Column { width, tile_height, tiles: tiles / n as u32, height };
+        Self::new(&vec![c; n]).unwrap_or(Self { cols: [c; MAX_COLUMNS], n })
+    }
+
+    /// The canvas from its columns, left to right. None if there are none, too many, or one is empty.
+    pub fn new(columns: &[Column]) -> Option<Self> {
+        if columns.is_empty() || columns.len() > MAX_COLUMNS
+            || columns.iter().any(|c| c.width == 0 || c.tile_height == 0 || c.tiles == 0 || c.height == 0
+                || c.height > c.tiles * c.tile_height)
+        {
+            return None;
+        }
+        let mut cols = [Column::default(); MAX_COLUMNS];
+        cols[..columns.len()].copy_from_slice(columns);
+        Some(Self { cols, n: columns.len() })
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        &self.cols[..self.n]
+    }
+    /// Tiles in all columns.
+    pub fn tiles(&self) -> u32 {
+        self.columns().iter().map(|c| c.tiles).sum()
+    }
     /// Width of the whole canvas (all columns), in pixels.
     pub fn canvas_width(&self) -> u32 {
-        self.width * self.columns.max(1)
+        self.columns().iter().map(|c| c.width).sum()
     }
-    pub fn tiles_per_column(&self) -> u32 {
-        self.tiles.div_ceil(self.columns.max(1))
+    /// Height of the canvas: the highest column.
+    pub fn height(&self) -> u32 {
+        self.columns().iter().map(|c| c.height).max().unwrap_or(0)
+    }
+    /// Where column `i` is in the canvas: x, y, width, visible height.
+    pub fn column_rect(&self, i: usize) -> Option<(u32, u32, u32, u32)> {
+        let c = self.columns().get(i)?;
+        let x = self.columns()[..i].iter().map(|c| c.width).sum();
+        Some((x, 0, c.width, c.height))
     }
     fn plane_height(&self) -> u32 {
-        self.tiles_per_column() * self.tile_height
+        self.columns().iter().map(|c| c.tiles * c.tile_height).max().unwrap_or(0)
+    }
+    /// Bytes of one tile's plane in the staging buffer (the biggest tile's: every tile gets the same room).
+    fn slot_bytes(&self) -> usize {
+        self.columns().iter().map(|c| c.width as usize * c.tile_height as usize).max().unwrap_or(0)
     }
     /// Bytes of one plane in the staging buffer: every tile, one after the other.
     fn plane_bytes(&self) -> usize {
-        self.tiles as usize * self.tile_height as usize * self.width as usize
+        self.tiles() as usize * self.slot_bytes()
     }
-    /// Where tile `t` goes in the plane images.
-    fn tile_origin(&self, t: u32) -> (u32, u32) {
-        let per = self.tiles_per_column().max(1);
-        ((t / per) * self.width, (t % per) * self.tile_height)
+    /// Column of tile `t`, its row in the column, and the column's x.
+    fn locate(&self, t: u32) -> Option<(&Column, u32, u32)> {
+        let (mut first, mut x) = (0, 0);
+        for c in self.columns() {
+            if t < first + c.tiles {
+                return Some((c, t - first, x));
+            }
+            first += c.tiles;
+            x += c.width;
+        }
+        None
+    }
+    /// Where tile `t` goes in the plane images, and its coded size.
+    fn tile_place(&self, t: u32) -> Option<(u32, u32, u32, u32)> {
+        self.locate(t).map(|(c, row, x)| (x, row * c.tile_height, c.width, c.tile_height))
     }
     /// The visible part of tile `t` in the canvas: origin and size. None if the tile is all padding.
     fn tile_rect(&self, t: u32) -> Option<(u32, u32, u32, u32)> {
-        let (x, y) = self.tile_origin(t);
-        (y < self.height).then(|| (x, y, self.width, self.tile_height.min(self.height - y)))
+        let (c, row, x) = self.locate(t)?;
+        let y = row * c.tile_height;
+        (y < c.height).then(|| (x, y, c.width, c.tile_height.min(c.height - y)))
     }
 }
 
@@ -147,9 +206,7 @@ unsafe impl Send for Converter {}
 
 impl Converter {
     pub fn new(vk: &VkContext, layout: CanvasLayout) -> Result<Self> {
-        if layout.height > layout.plane_height() || layout.width == 0 || layout.tiles == 0 || layout.columns == 0
-            || !layout.tiles.is_multiple_of(layout.columns)
-        {
+        if CanvasLayout::new(layout.columns()) != Some(layout) {
             bail!("bad canvas layout {layout:?}");
         }
         let d = &vk.device;
@@ -157,7 +214,7 @@ impl Converter {
             let plane = |format| make_image(vk, layout.canvas_width(), layout.plane_height(), format,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
             let planes = [plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?, plane(vk::Format::R8_UNORM)?];
-            let rgba = make_image(vk, layout.canvas_width(), layout.height, vk::Format::R8G8B8A8_UNORM,
+            let rgba = make_image(vk, layout.canvas_width(), layout.height(), vk::Format::R8G8B8A8_UNORM,
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
 
             let size = (3 * layout.plane_bytes()) as u64;
@@ -234,7 +291,7 @@ impl Converter {
 
             Ok(Self {
                 vk: vk.clone(), layout, planes, rgba, staging, staging_memory, staging_ptr, sampler, set_layout, pool,
-                set, pipeline_layout, pipeline, cmd_pool, cmd, fence, dirty: vec![true; layout.tiles as usize],
+                set, pipeline_layout, pipeline, cmd_pool, cmd, fence, dirty: vec![true; layout.tiles() as usize],
                 fresh: true, targets: Vec::new(), last_bgr: None, partial: true, queries, tick_ns: limits.timestamp_period, query_pending: false, last_gpu_ms: None,
             })
         }
@@ -267,15 +324,15 @@ impl Converter {
     /// Copies one tile's three planes into the staging buffer. Call `wait_idle` first.
     pub fn put_tile(&mut self, tile: u32, planes: [PlaneData<'_>; 3]) -> Result<()> {
         let l = self.layout;
-        if tile >= l.tiles {
-            bail!("tile {tile} out of range ({} tiles)", l.tiles);
-        }
+        let Some((_, _, tw, th)) = l.tile_place(tile) else {
+            bail!("tile {tile} out of range ({} tiles)", l.tiles());
+        };
         for (p, plane) in planes.iter().enumerate() {
-            if plane.width != l.width || plane.height != l.tile_height {
-                bail!("tile {tile} plane {p} is {}x{}, expected {}x{}", plane.width, plane.height, l.width, l.tile_height);
+            if plane.width != tw || plane.height != th {
+                bail!("tile {tile} plane {p} is {}x{}, expected {tw}x{th}", plane.width, plane.height);
             }
-            let w = l.width as usize;
-            let base = p * l.plane_bytes() + tile as usize * l.tile_height as usize * w;
+            let w = tw as usize;
+            let base = p * l.plane_bytes() + tile as usize * l.slot_bytes();
             for row in 0..plane.height as usize {
                 let src = &plane.data[row * plane.stride..row * plane.stride + w];
                 unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.staging_ptr.add(base + row * w), w) };
@@ -296,7 +353,7 @@ impl Converter {
     pub fn submit(&mut self, target: vk::Image, bgr: bool) -> Result<()> {
         let l = self.layout;
         let all = self.fresh || !self.partial || self.last_bgr != Some(bgr);
-        let convert: Vec<u32> = (0..l.tiles).filter(|&t| all || self.dirty[t as usize]).collect();
+        let convert: Vec<u32> = (0..l.tiles()).filter(|&t| all || self.dirty[t as usize]).collect();
         self.last_bgr = Some(bgr);
         for tg in &mut self.targets {
             for &t in &convert {
@@ -309,12 +366,12 @@ impl Converter {
                 if self.targets.len() >= 8 {
                     self.targets.clear(); // old swapchain images
                 }
-                self.targets.push(Target { image: target, stale: vec![true; l.tiles as usize], written: false });
+                self.targets.push(Target { image: target, stale: vec![true; l.tiles() as usize], written: false });
                 self.targets.len() - 1
             }
         };
         let tg = &mut self.targets[ti];
-        let copy: Vec<u32> = (0..l.tiles).filter(|&t| !self.partial || !tg.written || tg.stale[t as usize]).collect();
+        let copy: Vec<u32> = (0..l.tiles()).filter(|&t| !self.partial || !tg.written || tg.stale[t as usize]).collect();
         let target_old = if tg.written && self.partial { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }
             else { vk::ImageLayout::UNDEFINED };
         tg.stale.iter_mut().for_each(|s| *s = false);
@@ -346,14 +403,15 @@ impl Converter {
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(), &[], &[], &to_dst);
             for (p, plane) in self.planes.iter().enumerate() {
-                let regions: Vec<vk::BufferImageCopy> = (0..l.tiles).filter(|&t| self.dirty[t as usize] || self.fresh)
-                    .map(|t| vk::BufferImageCopy {
-                        buffer_offset: (p * l.plane_bytes() + (t * l.tile_height * l.width) as usize) as u64,
+                let regions: Vec<vk::BufferImageCopy> = (0..l.tiles()).filter(|&t| self.dirty[t as usize] || self.fresh)
+                    .filter_map(|t| l.tile_place(t).map(|place| (t, place)))
+                    .map(|(t, (x, y, w, h))| vk::BufferImageCopy {
+                        buffer_offset: (p * l.plane_bytes() + t as usize * l.slot_bytes()) as u64,
                         buffer_row_length: 0,
                         buffer_image_height: 0,
                         image_subresource: layers,
-                        image_offset: vk::Offset3D { x: l.tile_origin(t).0 as i32, y: l.tile_origin(t).1 as i32, z: 0 },
-                        image_extent: vk::Extent3D { width: l.width, height: l.tile_height, depth: 1 },
+                        image_offset: vk::Offset3D { x: x as i32, y: y as i32, z: 0 },
+                        image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
                     }).collect();
                 if !regions.is_empty() {
                     d.cmd_copy_buffer_to_image(self.cmd, self.staging, plane.image,
@@ -372,11 +430,8 @@ impl Converter {
             // 2. Convert the changed tiles (all of them: one dispatch for the canvas).
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[self.set], &[]);
-            let rects: Vec<(u32, u32, u32, u32)> = if convert.len() == l.tiles as usize {
-                vec![(0, 0, l.canvas_width(), l.height)]
-            } else {
-                convert.iter().filter_map(|&t| l.tile_rect(t)).collect()
-            };
+            // One rectangle for a whole column whose tiles all changed, else one per tile.
+            let rects = rects_of(&l, &convert);
             for (x, y, w, h) in rects {
                 let params: [u32; 5] = [x, y, x + w, y + h, bgr as u32];
                 let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -392,11 +447,7 @@ impl Converter {
                     barrier(target, target_old, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
                 ]);
-            let regions: Vec<vk::ImageCopy> = if copy.len() == l.tiles as usize {
-                vec![(0, 0, l.canvas_width(), l.height)]
-            } else {
-                copy.iter().filter_map(|&t| l.tile_rect(t)).collect()
-            }.into_iter().map(|(x, y, w, h)| {
+            let regions: Vec<vk::ImageCopy> = rects_of(&l, &copy).into_iter().map(|(x, y, w, h)| {
                 let at = vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
                 vk::ImageCopy { src_subresource: layers, src_offset: at, dst_subresource: layers, dst_offset: at,
                     extent: vk::Extent3D { width: w, height: h, depth: 1 } }
@@ -423,6 +474,22 @@ impl Converter {
     }
 }
 
+/// The canvas rectangles of `tiles` (sorted): a whole column as one rectangle when all its tiles are there.
+fn rects_of(l: &CanvasLayout, tiles: &[u32]) -> Vec<(u32, u32, u32, u32)> {
+    let mut out = Vec::new();
+    let mut first = 0;
+    for (i, c) in l.columns().iter().enumerate() {
+        let mine: Vec<u32> = tiles.iter().copied().filter(|&t| t >= first && t < first + c.tiles).collect();
+        if mine.len() == c.tiles as usize {
+            out.extend(l.column_rect(i));
+        } else {
+            out.extend(mine.iter().filter_map(|&t| l.tile_rect(t)));
+        }
+        first += c.tiles;
+    }
+    out
+}
+
 impl Converter {
     /// Debug: copies the last converted RGBA image back to the CPU (`width * height * 4` bytes, row by row).
     /// Waits for the GPU. Call after at least one `submit`.
@@ -432,7 +499,7 @@ impl Converter {
         }
         let d = &self.vk.device;
         let l = self.layout;
-        let size = l.canvas_width() as u64 * l.height as u64 * 4;
+        let size = l.canvas_width() as u64 * l.height() as u64 * 4;
         unsafe {
             self.wait_idle()?;
             let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size)
@@ -453,7 +520,7 @@ impl Converter {
                     image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0, base_array_layer: 0, layer_count: 1 },
                     image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: l.canvas_width(), height: l.height, depth: 1 },
+                    image_extent: vk::Extent3D { width: l.canvas_width(), height: l.height(), depth: 1 },
                 }]);
             d.end_command_buffer(self.cmd)?;
             d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cmd])], self.fence)?;

@@ -78,3 +78,18 @@ Source: `run-20261127-120725.log`, `stats-11592*.jsonl`.
   are.
 - Changing the Mac's mode from 1920x1080 at 2x to 3840x2160 at 1x (same pixels) stopped the video: pippin
   re-offered the media session only when the pixels changed. Fixed in pippin 7e2befe (points count too).
+
+## Displays of different sizes (2026-11-27)
+- The user set display 1 to another mode on the Mac (2624x1696 pixels) while display 2 stayed 3840x2160. The
+  app stopped: it took one tile size for both columns (`tile 5 plane 0 is 3840x544, expected 2624x432`), and
+  the next start failed to make a 5248x2160 swapchain while the old one was alive (SteamVR: "the runtime
+  supports no more of the requested resource"). The Mac keeps the mode, so every login failed.
+- Now: pippin `Session::display_canvas(i)` (c06cf23) gives each display's size and tile count from the Mac's
+  answers; the canvas has one column per display, each its own size (`screenpane-render` `Column`), as wide as
+  both and as high as the higher one; each panel shows its own column and keeps that display's aspect
+  (`Layout::surface_regions`). The old swapchain is freed before a new one is made. A picture of an unexpected
+  size is skipped with a warning, not fatal.
+- Assumed: display 2 is right of display 1, both top-aligned in the Mac's coordinates (pointer). Unverified;
+  pippin now logs where the Mac puts each display (`display 0x..: at x,y size wxh`, debug).
+- Freezes of about 3 s, about once a minute: a loss, a keyframe request the Mac did not answer, and the next
+  request only from the 3 s stall check. pippin (this branch) now asks again every 500 ms while it waits.

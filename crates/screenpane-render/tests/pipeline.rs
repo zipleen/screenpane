@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use pippin_core::video::decoder::{Decoder, DecoderKind, DecoderOptions, Layout, Picture};
 use screenpane_render::cpu::tile_to_rgba;
 use screenpane_render::headless::Headless;
-use screenpane_render::{CanvasLayout, Converter, PlaneData};
+use screenpane_render::{CanvasLayout, Column, Converter, PlaneData};
 
 const TILES: usize = 4;
 const FRAMES: usize = 8;
@@ -116,7 +116,7 @@ fn gpu_conversion_matches_cpu_reference() {
         Err(e) => panic!("no Vulkan device: {e:#}"),
     };
     eprintln!("Vulkan device: {}", gpu.device_name);
-    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT, columns: 1 };
+    let layout = CanvasLayout::uniform(WIDTH, TILE_HEIGHT, TILES as u32, HEIGHT, 1);
     let target = gpu.target(WIDTH, HEIGHT).expect("target image");
     let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
     let tiles: Vec<Vec<Picture>> = (0..TILES).map(decode_tile).collect();
@@ -167,8 +167,7 @@ fn gpu_two_columns_side_by_side() {
         }
         Err(e) => panic!("no Vulkan device: {e:#}"),
     };
-    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: 2 * TILES as u32, height: HEIGHT,
-        columns: 2 };
+    let layout = CanvasLayout::uniform(WIDTH, TILE_HEIGHT, 2 * TILES as u32, HEIGHT, 2);
     assert_eq!(layout.canvas_width(), 2 * WIDTH);
     let target = gpu.target(2 * WIDTH, HEIGHT).expect("target image");
     let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
@@ -216,7 +215,7 @@ fn gpu_partial_updates_reach_every_target() {
         }
         Err(e) => panic!("no Vulkan device: {e:#}"),
     };
-    let layout = CanvasLayout { width: WIDTH, tile_height: TILE_HEIGHT, tiles: TILES as u32, height: HEIGHT, columns: 1 };
+    let layout = CanvasLayout::uniform(WIDTH, TILE_HEIGHT, TILES as u32, HEIGHT, 1);
     let a = gpu.target(WIDTH, HEIGHT).expect("target image");
     let b = gpu.target(WIDTH, HEIGHT).expect("target image");
     let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
@@ -255,6 +254,67 @@ fn gpu_partial_updates_reach_every_target() {
             panic!("target {name}: differs from the CPU reference at ({x}, {y}), tile {}", y / TILE_HEIGHT);
         }
     }
+}
+
+/// Two Mac displays of different sizes (the user picked another mode for one of them): columns of different
+/// widths, tile heights and visible heights. Synthetic planes (every tile its own pattern); each column's visible
+/// part must match the CPU reference, at the right place in the canvas.
+#[test]
+fn gpu_columns_of_different_sizes() {
+    let gpu = match Headless::new() {
+        Ok(g) => g,
+        Err(e) if std::env::var("SCREENPANE_REQUIRE_GPU").as_deref() != Ok("1") => {
+            eprintln!("SKIPPED: no Vulkan device ({e:#}); set SCREENPANE_REQUIRE_GPU=1 to fail instead");
+            return;
+        }
+        Err(e) => panic!("no Vulkan device: {e:#}"),
+    };
+    let cols = [Column { width: 96, tile_height: 48, tiles: 2, height: 90 },
+        Column { width: 160, tile_height: 64, tiles: 2, height: 128 }];
+    let layout = CanvasLayout::new(&cols).expect("layout");
+    assert_eq!((layout.canvas_width(), layout.height(), layout.tiles()), (256, 128, 4));
+    assert_eq!(layout.column_rect(1), Some((96, 0, 160, 128)));
+    let target = gpu.target(256, 128).expect("target image");
+    let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
+    // Tile k: Y a gradient, Cb and Cr a colour of its own.
+    let tile = |k: usize, w: u32, h: u32| -> [Vec<u8>; 3] {
+        let y: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / w) as u8 ^ (k as u8 * 40)).collect();
+        [y, vec![(60 + 50 * k) as u8; (w * h) as usize], vec![(200 - 40 * k) as u8; (w * h) as usize]]
+    };
+    let mut data = Vec::new();
+    for c in &cols {
+        for _ in 0..c.tiles {
+            data.push((tile(data.len(), c.width, c.tile_height), c.width, c.tile_height));
+        }
+    }
+
+    conv.wait_idle().unwrap();
+    for (t, d) in data.iter().enumerate() {
+        conv.put_tile(t as u32, as_planes(d)).unwrap();
+    }
+    assert!(conv.put_tile(0, as_planes(&data[2])).is_err(), "a tile of the other column's size is refused");
+    conv.submit(target.image(), false).unwrap();
+    let got = conv.read_rgba().unwrap();
+    let mut t = 0;
+    for (i, c) in cols.iter().enumerate() {
+        let (x0, _, _, _) = layout.column_rect(i).unwrap();
+        for row in 0..c.tiles {
+            let want = tile_to_rgba(&as_planes(&data[t]));
+            for y in 0..c.tile_height.min(c.height.saturating_sub(row * c.tile_height)) {
+                let cy = row * c.tile_height + y;
+                let g = &got[((cy * 256 + x0) * 4) as usize..][..(c.width * 4) as usize];
+                let w = &want[(y * c.width * 4) as usize..][..(c.width * 4) as usize];
+                if let Some(px) = g.iter().zip(w).position(|(&a, &b)| a.abs_diff(b) > GPU_TOLERANCE) {
+                    panic!("column {i} tile {row}: differs at ({}, {cy})", x0 + px as u32 / 4);
+                }
+            }
+            t += 1;
+        }
+    }
+}
+
+fn as_planes((p, w, h): &([Vec<u8>; 3], u32, u32)) -> [PlaneData<'_>; 3] {
+    [0, 1, 2].map(|i| PlaneData { data: &p[i], stride: *w as usize, width: *w, height: *h })
 }
 
 /// Replays a local recording of a real Apple stream: `tests/recordings/<name>.hevc` (pippin's `PIPPIN_DUMP_HEVC`

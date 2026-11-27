@@ -423,6 +423,9 @@ impl Xr {
         if self.quad.as_ref().is_some_and(|q| q.width == width && q.height == height) {
             return Ok(());
         }
+        // Free the old swapchain first: SteamVR refuses a new big one while the old is alive ("the runtime
+        // supports no more of the requested resource", seen with two 4K-wide swapchains, 2026-11-27).
+        self.quad = None;
         // R8G8B8A8_SRGB, then B8G8R8A8_SRGB: the converter writes sRGB-encoded bytes.
         let (format, bgr) = [(vk::Format::R8G8B8A8_SRGB, false), (vk::Format::B8G8R8A8_SRGB, true)]
             .into_iter()
@@ -658,6 +661,8 @@ impl Xr {
             Some(q) => input.panels.iter().map(|p| {
                 let x0 = (p.u_range.0 * q.width as f32).round() as i32;
                 let x1 = (p.u_range.1 * q.width as f32).round() as i32;
+                let y0 = (p.v_range.0 * q.height as f32).round() as i32;
+                let y1 = (p.v_range.1 * q.height as f32).round() as i32;
                 xr::CompositionLayerQuad::new()
                     .space(&self.space)
                     .eye_visibility(xr::EyeVisibility::BOTH)
@@ -665,8 +670,8 @@ impl Xr {
                         .swapchain(&q.swapchain)
                         .image_array_index(0)
                         .image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: x0, y: 0 },
-                            extent: xr::Extent2Di { width: x1 - x0, height: q.height as i32 },
+                            offset: xr::Offset2Di { x: x0, y: y0 },
+                            extent: xr::Extent2Di { width: x1 - x0, height: y1 - y0 },
                         }))
                     .pose(xr::Posef {
                         orientation: yaw_quat(p.yaw),

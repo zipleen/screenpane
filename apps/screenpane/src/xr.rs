@@ -16,7 +16,7 @@ use pippin_core::reconnect::{OnEnd, Reconnector};
 use pippin_core::session::{self, CursorShape, Event, Session};
 use pippin_core::video::decoder::{Layout, Picture};
 use screenpane_decode::{ClipOptions, ClipPlayer, DecodeTimes, FRAME_FAST_CPUS, TileStore, pin_current_thread};
-use screenpane_render::{CanvasLayout, Converter, PlaneData};
+use screenpane_render::{Column, CanvasLayout, Converter, PlaneData};
 use screenpane_hid::{Hid, HidEvent, HidOptions, KeyboardLayout};
 use pippin_core::proto::messages::DisplayRequest;
 use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConfig, PointerEvent, Screen, Surface,
@@ -177,7 +177,7 @@ fn menu_panel(a: &Arrangement) -> Screen {
     let d = (a.distance_m - 0.3).clamp(0.45, 0.8);
     let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, a.yaw);
     Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, width_m: MENU_WIDTH_M,
-        height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0) }
+        height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0), v_range: (0.0, 1.0) }
 }
 
 /// Size of the stats panel image (pixels) and its width (metres).
@@ -460,14 +460,11 @@ impl Live {
     /// Takes the new pictures of every display into `store`. Display 2's tiles come after display 1's: the
     /// canvas is both displays side by side, one column of tiles each.
     fn take_frames(s: &Session, store: &TileStore) {
-        let mut per_display = 0;
+        // Display 2's tiles start after display 1's (Apple: 4 tiles per display in every answer seen).
+        let per_display = s.display_canvas(0).map_or(4, |c| c.2 as usize).max(1);
         for d in 0..2 {
             let Some(frames) = s.display_frames(d) else { break };
             for (t, p) in frames.take() {
-                // Tiles per display: from the canvas height and the tile height (Apple: 4 tiles of 544 at 2160).
-                if per_display == 0 {
-                    per_display = store.canvas().map_or(4, |(_, h)| h.div_ceil(p.height.max(1)) as usize).max(1);
-                }
                 store.put(t + d * per_display, p);
             }
         }
@@ -928,17 +925,32 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 bail!("picture layout {:?}: only planar 4:4:4 is supported", first.layout);
             }
             let (width, tile_height) = (first.width, first.height);
-            // Two Mac displays: the canvas is both side by side, one column of tiles per display.
-            let columns = match store.canvas() {
-                Some((w, _)) if w >= 2 * width => 2,
-                _ => 1,
-            };
-            let (height, tiles) = match (store.canvas(), expected_tiles) {
-                (Some((_, h)), _) => (h, h.div_ceil(tile_height) * columns),
-                (None, Some(n)) => (n * tile_height, n),
-                (None, None) => (tile_height * 4, 4),
-            };
-            let layout = CanvasLayout { width, tile_height, tiles, height, columns };
+            // Two Mac displays: one column of tiles each, each its own size (the Mac's answers). Else one column,
+            // from the first picture and the canvas size.
+            let displays: Vec<(u32, u32, u32)> = source.session()
+                .filter(|s| s.display_frames(1).is_some())
+                .map(|s| (0..2).map_while(|i| s.display_canvas(i)).collect()).unwrap_or_default();
+            let two = (displays.len() == 2 && displays.iter().all(|d| d.2 > 0)).then(|| {
+                let mut first_tile = 0;
+                let cols: Vec<Column> = displays.iter().map(|&(w, h, tiles)| {
+                    // The coded tile height: from a picture of this display, else Apple's (rows padded to 16).
+                    let th = pending[first_tile.min(pending.len())..(first_tile + tiles as usize).min(pending.len())]
+                        .iter().flatten().next().map_or(h.div_ceil(tiles).div_ceil(16) * 16, |p| p.height);
+                    first_tile += tiles as usize;
+                    Column { width: w, tile_height: th, tiles, height: h.min(th * tiles) }
+                }).collect();
+                CanvasLayout::new(&cols)
+            }).flatten();
+            let layout = two.unwrap_or_else(|| {
+                let (height, tiles) = match (store.canvas(), expected_tiles) {
+                    (Some((_, h)), _) => (h, h.div_ceil(tile_height)),
+                    (None, Some(n)) => (n * tile_height, n),
+                    (None, None) => (tile_height * 4, 4),
+                };
+                CanvasLayout::uniform(width, tile_height, tiles, height, 1)
+            });
+            let height = layout.height();
+            let tiles = layout.tiles();
             if converter.as_ref().is_none_or(|c| c.layout() != layout) {
                 info!("canvas layout {layout:?}");
                 drop(converter.take()); // free the old Vulkan objects first
@@ -952,8 +964,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
 
         // The screens for this frame.
-        let screen: Option<Surface> = converter.as_ref().map(|c| arrangement.surface((c.layout().canvas_width(),
-            c.layout().height)));
+        // Two displays: each panel shows its own column (they can differ in size).
+        let screen: Option<Surface> = converter.as_ref().map(|c| {
+            let l = c.layout();
+            let regions: Vec<_> = (0..l.columns().len()).filter_map(|i| l.column_rect(i)).collect();
+            arrangement.surface_regions((l.canvas_width(), l.height()), &regions)
+        });
         // Keyboard and mouse: keys go to the Mac (or to the Connect page); the mouse moves the same pointer as the
         // controller.
         let mut typed: Vec<TextKey> = Vec::new();
@@ -1367,7 +1383,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                                 let p = pic.plane(i);
                                 PlaneData { data: p.data, stride: p.stride as usize, width: p.width, height: p.height }
                             });
-                            conv.put_tile(tile as u32, planes)?;
+                            // A picture of another size (the Mac changed a display's mode): skipped; the layout
+                            // follows the new pictures on the next frame.
+                            if let Err(e) = conv.put_tile(tile as u32, planes) {
+                                tracing::warn!("{e:#}");
+                            }
                         }
                     }
                     conv.submit(image, bgr)?;
@@ -1534,8 +1554,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if let Some((v, r)) = stats_view.as_mut() {
                 let canvas = converter.as_ref().map(|c| c.layout());
                 let mut summary = vec![match canvas {
-                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.canvas_width(), l.height,
-                        l.tiles, asked.1, asked.0.0, asked.0.1),
+                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.canvas_width(), l.height(),
+                        l.tiles(), asked.1, asked.0.0, asked.0.1),
                     None => "No picture yet".to_owned(),
                 }];
                 if let Some(m) = mac_state(source.session().and_then(Session::session_flags)) {
@@ -1623,7 +1643,7 @@ fn display2_path(path: &std::path::Path) -> PathBuf {
 fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    write!(f, "P6\n{} {}\n255\n", l.canvas_width(), l.height)?;
+    write!(f, "P6\n{} {}\n255\n", l.canvas_width(), l.height())?;
     for px in rgba.as_chunks::<4>().0 {
         f.write_all(&px[..3])?;
     }

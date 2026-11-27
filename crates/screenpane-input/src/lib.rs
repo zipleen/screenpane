@@ -62,7 +62,10 @@ pub struct Screen {
     pub yaw: f32,
     pub width_m: f32,
     pub height_m: f32,
+    /// The part of the canvas this panel shows (0..1 across, 0..1 down). Two displays of different sizes leave
+    /// part of the canvas below the lower one unused.
     pub u_range: (f32, f32),
+    pub v_range: (f32, f32),
 }
 
 impl Screen {
@@ -108,14 +111,15 @@ pub struct Surface {
 impl Surface {
     /// The whole canvas on one panel facing +Z, centred at `center`.
     pub fn single(center: Vec3, width_m: f32, height_m: f32, canvas: (u32, u32)) -> Self {
-        Self { panels: vec![Screen { center, yaw: 0.0, width_m, height_m, u_range: (0.0, 1.0) }], canvas }
+        Self { panels: vec![Screen { center, yaw: 0.0, width_m, height_m, u_range: (0.0, 1.0), v_range: (0.0, 1.0) }],
+            canvas }
     }
 
     /// Where the ray hits: point in space, panel index and canvas (u, v).
     pub fn hit_point(&self, ray: &Ray) -> Option<(Vec3, usize, (f32, f32))> {
         self.panels.iter().enumerate().find_map(|(i, p)| {
             let (pt, (u, v)) = p.hit_local(ray)?;
-            Some((pt, i, (p.u_range.0 + u * (p.u_range.1 - p.u_range.0), v)))
+            Some((pt, i, (p.u_range.0 + u * (p.u_range.1 - p.u_range.0), p.v_range.0 + v * (p.v_range.1 - p.v_range.0))))
         })
     }
 
@@ -133,9 +137,10 @@ impl Surface {
     /// The panel and point in space for canvas (u, v): where to draw the cursor.
     pub fn locate(&self, (u, v): (f32, f32), lift_m: f32) -> Option<(usize, Vec3)> {
         let (i, p) = self.panels.iter().enumerate()
-            .find(|(_, p)| u >= p.u_range.0 && u <= p.u_range.1)?;
+            .find(|(_, p)| u >= p.u_range.0 && u <= p.u_range.1 && v >= p.v_range.0 && v <= p.v_range.1)?;
         let lu = (u - p.u_range.0) / (p.u_range.1 - p.u_range.0).max(1e-6);
-        Some((i, p.point((lu, v), lift_m)))
+        let lv = (v - p.v_range.0) / (p.v_range.1 - p.v_range.0).max(1e-6);
+        Some((i, p.point((lu, lv), lift_m)))
     }
 
     /// Canvas pixel for (u, v).
@@ -196,9 +201,26 @@ impl Layout {
             let yaw = self.yaw + step * ((n - 1) as f32 / 2.0 - i as f32);
             let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -self.distance_m }, yaw);
             Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, width_m: w, height_m: h,
-                u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32) }
+                u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32), v_range: (0.0, 1.0) }
         }).collect();
         Surface { panels, canvas }
+    }
+
+    /// The screens when each panel shows its own region of the canvas (x, y, width, height in pixels; one per
+    /// panel, left to right): two Mac displays of different sizes. Each panel keeps its region's aspect: all are
+    /// as wide as in `surface`, a region with less height gives a lower panel. Other counts: `surface`.
+    pub fn surface_regions(&self, canvas: (u32, u32), regions: &[(u32, u32, u32, u32)]) -> Surface {
+        let mut s = self.surface(canvas);
+        if regions.len() != s.panels.len() || regions.iter().any(|r| r.2 == 0 || r.3 == 0) {
+            return s;
+        }
+        let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+        for (p, &(x, y, w, h)) in s.panels.iter_mut().zip(regions) {
+            p.height_m = p.width_m * h as f32 / w as f32;
+            p.u_range = (x as f32 / cw, (x + w) as f32 / cw);
+            p.v_range = (y as f32 / ch, (y + h) as f32 / ch);
+        }
+        s
     }
 }
 
@@ -946,6 +968,24 @@ mod tests {
         // Each panel keeps the canvas aspect for its half: 1.8 m wide, 1.8 * 2160 / 3840 high.
         assert!((s.panels[0].height_m - 1.8 * 2160.0 / 3840.0).abs() < 1e-4);
         assert_eq!(s.locate((0.75, 0.5), 0.0).map(|(i, _)| i), Some(1));
+    }
+
+    #[test]
+    fn two_panels_of_different_sizes() {
+        // Display 1 2624x1696, display 2 3840x2160, side by side: canvas 6464x2160.
+        let s = layout(2).surface_regions((6464, 2160), &[(0, 0, 2624, 1696), (2624, 0, 3840, 2160)]);
+        let (a, b) = (s.panels[0], s.panels[1]);
+        assert!((a.u_range.1 - 2624.0 / 6464.0).abs() < 1e-6 && (a.v_range.1 - 1696.0 / 2160.0).abs() < 1e-6);
+        assert!((a.height_m - a.width_m * 1696.0 / 2624.0).abs() < 1e-5, "keeps display 1's aspect");
+        assert!((b.height_m - b.width_m * 2160.0 / 3840.0).abs() < 1e-5);
+        // The middle of each panel is the middle of its display.
+        let (u0, v0) = s.hit(&ray_yaw(deg(a.yaw))).unwrap();
+        assert!((u0 * 6464.0 - 1312.0).abs() < 2.0 && (v0 * 2160.0 - 848.0).abs() < 2.0, "{u0} {v0}");
+        // Below display 1 is no screen.
+        assert_eq!(s.locate((0.2, 0.9), 0.0), None);
+        assert_eq!(s.locate((0.2, 0.5), 0.0).map(|(i, _)| i), Some(0));
+        // Wrong count: the even split.
+        assert_eq!(layout(2).surface_regions((6464, 2160), &[(0, 0, 10, 10)]), layout(2).surface((6464, 2160)));
     }
 
     fn grip(r: Ray, squeeze: f32) -> Hand {
