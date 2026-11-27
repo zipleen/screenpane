@@ -248,3 +248,17 @@ to this Mac (macOS 27.0.1 VM) with `log stream` on the Mac.
 - Open: what the Mac does with received audio (render sink 2: its speakers, or an input device that appears
   when audio flows?). Next step: send real audio (AAC-ELD, mono, with libfdk-aac) in mode 4 and watch the
   Mac's audio devices and logs.
+- Tone test (same day, from the Frame; experiment code in pippin's working tree, not committed: `PIPPIN_MIC_TONE`,
+  an AAC-ELD encoder with libfdk-aac, `mic_tone` in `media.rs`). The Mac's media daemon (`avconferenced`, logs
+  read with `log show`) negotiated payload 101, AAC-ELD 48 kHz mono, 480 samples per packet, no SBR (from the
+  Frame; from the container, without libfdk-aac, it was payload 104). First try with payload 104: all packets
+  refused ("VTP received message with mismatched payload"). With payload 101: no refusals, and its audio relay
+  counted 8444 blocks relayed (all packets, decoded).
+- But nothing on the Mac takes the sound: the relay's client side stays silent (power -120 dB), "Relay IO is
+  not started" / "relay IO is nil" at the end, "VCAudioRelayIO ... Callback function not registered". The
+  receive side is a `VCAudioHALPluginRemoteDeviceInfo` (render sink 2): the program that owns the stream
+  must attach a HAL audio device to the relay (as Continuity does). `ScreensharingAgent` does not, so no
+  input device appears (CoreAudio device list unchanged).
+- Conclusion: Apple's Screen Sharing gets the microphone sound to the Mac but drops it there. A microphone for
+  call apps needs a program on the Mac with a virtual audio device (plan B, the user's idea: a small helper
+  app with a HAL plugin, fed by ScreenPane over the network).
