@@ -215,3 +215,9 @@ Question (user): can the Frame's microphone reach the Mac, for video calls?
   chat" is most likely for screen sharing started from a FaceTime or Messages call (where the call carries the
   voice), not for a plain High Performance session (unverified). No capture with the microphone on is possible
   from a normal session. For now: no microphone in ScreenPane; for calls, use a headset paired with the Mac.
+- Capture with one display (`viewer-mic.txt`, `server-mic.txt`, user, 2026-11-27 15:30): still no
+  `enable microphone 1` and no two-way audio (viewer direction 2, Mac 1). The 'microphone' menu image in the
+  viewer log is the Edit menu's "Start Dictation…". The offer flags are 0x5 with one display and 0x7 with two
+  (0x2: the second video stream); the answer flags were 0x1 (0x0 before; meaning unknown). The Mac's
+  `kTCCServiceMicrophone` requests happen in every session, also without a microphone. Conclusion stays: no
+  microphone path in a High Performance session.
