@@ -34,6 +34,11 @@ struct Cli {
     /// -v debug, -vv trace.
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
+    /// Log filter (tracing EnvFilter syntax), for example
+    /// `info,pippin_core::session::media=debug,screenpane::xr=debug`: the per-second decode and frame logs of each
+    /// display. Also `log = ...` in the settings file (for the launcher), or RUST_LOG.
+    #[arg(long, global = true)]
+    log: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -215,11 +220,22 @@ fn main() -> Result<()> {
         1 => "debug",
         _ => "trace",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
-        .init();
+    // The filter: --log, else the settings file's `log` (xr), else RUST_LOG, else -v.
+    let init_log = |saved: Option<&str>| {
+        let filter = match cli.log.as_deref().or(saved) {
+            Some(f) => tracing_subscriber::EnvFilter::try_new(f).unwrap_or_else(|e| {
+                eprintln!("bad log filter {f:?}: {e}; using {level}");
+                level.into()
+            }),
+            None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()),
+        };
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    };
     match cli.cmd {
-        Cmd::Stats(a) => stats::main(a),
+        Cmd::Stats(a) => {
+            init_log(None);
+            stats::main(a)
+        }
         Cmd::Xr(mut a) => {
             let sub = matches.subcommand_matches("xr").expect("xr arguments");
             let typed = |id: &str| sub.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
@@ -231,6 +247,7 @@ fn main() -> Result<()> {
                     (p, s)
                 })
             };
+            init_log(saved.as_ref().and_then(|(_, s)| s.get_str("log")).filter(|f| !f.is_empty()));
             if let Some((p, s)) = &saved {
                 info!("settings: {}", p.display());
                 xr::apply_settings(&mut a, &typed, s);

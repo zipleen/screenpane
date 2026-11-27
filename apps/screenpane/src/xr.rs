@@ -76,8 +76,8 @@ pub struct XrArgs {
     /// Screen distance in metres.
     #[arg(long, default_value_t = 1.5)]
     pub distance_m: f32,
-    /// Width of each screen in metres with two screens (`--layout dual`): about a 32-inch monitor (0.71 m).
-    #[arg(long, default_value_t = 0.72)]
+    /// Width of each screen in metres with two screens (`--layout dual`).
+    #[arg(long, default_value_t = 1.25)]
     pub dual_width_m: f32,
     /// Screen distance in metres with two screens.
     #[arg(long, default_value_t = 1.0)]
@@ -139,6 +139,11 @@ pub struct XrArgs {
     /// Debug: convert and submit even when the runtime shows nothing (headset not worn).
     #[arg(long)]
     pub always_draw: bool,
+    /// Debug: write every access unit the decoders get (Annex B, with an index next to it) to this file, and
+    /// display 2's to `<name>-display2.<ext>`, for replaying a glitch offline. Private screen content: keep it on
+    /// the Frame or in `tests/`, never in git.
+    #[arg(long)]
+    pub dump_hevc: Option<PathBuf>,
     /// Debug: after `--snapshot-after` seconds, save the converted picture as a PPM image here.
     #[arg(long)]
     pub snapshot: Option<PathBuf>,
@@ -174,14 +179,22 @@ fn menu_panel(a: &Arrangement) -> Screen {
 const STATS_PX: (u32, u32) = (1200, 1300);
 const STATS_WIDTH_M: f32 = 0.8;
 
-/// The stats panel: left of the screens, a little closer, facing the user.
-fn stats_panel(a: &Arrangement) -> Screen {
+/// Where the stats panel starts: left of the leftmost screen with a gap, a little closer, facing the user. Then
+/// it moves on its own (grip, like a screen).
+fn stats_layout(a: &Arrangement) -> Arrangement {
+    let n = a.panels.max(1) as f32;
+    let w = a.width_m / n;
+    // The screens are on an arc: the outer edge of the leftmost one, as an angle from the arc's middle.
+    let step = 2.0 * ((w + a.gap_m) / 2.0 / a.distance_m).atan();
+    let edge = step * (n - 1.0) / 2.0 + (w / 2.0 / a.distance_m).atan();
     let d = a.distance_m.min(1.4);
-    let half = (a.width_m / 2.0 / a.distance_m).atan();
-    let yaw = a.yaw + half + 0.06 + (STATS_WIDTH_M / 2.0 / d).atan();
-    let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, yaw);
-    Screen { center: Vec3 { x: c.x, y: a.height_m, z: c.z }, yaw, width_m: STATS_WIDTH_M,
-        height_m: STATS_WIDTH_M * STATS_PX.1 as f32 / STATS_PX.0 as f32, u_range: (0.0, 1.0) }
+    let yaw = a.yaw + edge + 0.12 + (STATS_WIDTH_M / 2.0 / d).atan();
+    Arrangement { yaw, height_m: a.height_m, distance_m: d, width_m: STATS_WIDTH_M, panels: 1, gap_m: 0.0 }
+}
+
+/// The stats panel where its layout puts it.
+fn stats_panel(l: &Arrangement) -> Screen {
+    l.surface(STATS_PX).panels[0]
 }
 
 /// Which cursor to draw.
@@ -624,6 +637,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
+    if let Some(p) = &args.dump_hevc {
+        // SAFETY: set before any session thread starts; pippin reads it when a decoder starts.
+        unsafe { std::env::set_var("PIPPIN_DUMP_HEVC", p) };
+    }
     let store = Arc::new(TileStore::default());
     let times = Arc::new(DecodeTimes::default());
     let mut ended = false;
@@ -734,6 +751,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut keys_sent = 0u32;
 
     let mut mover = Mover::default();
+    // The stats panel's place (None: next to the screens, worked out when it is shown) and its own mover.
+    let mut stats_place: Option<Arrangement> = None;
+    let mut stats_mover = Mover::default();
     let mut background = args.background;
     let mut resolution = args.resolution;
     let mut curtain_on = args.session.curtain == crate::Curtain::On;
@@ -753,6 +773,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut last_dt = 0.0f32;
     let mut last_head = None;
     let mut cursor_shape = CursorKind::Dot;
+    let mut last_hidden_why: Option<&str> = None;
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
     let mut asked = (first_pixels, panels);
     let mut resized_at: Option<Instant> = None;
@@ -965,16 +986,33 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
             _ => None,
         };
+        // Why the Mac's pointer is not drawn (logged when it changes, to explain a pointer that is gone).
+        let mut hidden_why: Option<&str> = None;
         let cursor = menu_cursor.or_else(|| screen.as_ref().and_then(|s| {
-            let pos = last_pos?;
+            let Some(pos) = last_pos else {
+                hidden_why = Some("no pointer position yet");
+                return None;
+            };
             let aimed = last_hands.iter().any(|h| h.ray.is_some_and(|r| s.hit(&r).is_some()));
             let moused = mouse_used.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-            if !(aimed || moused) || mover.grabbing().is_some() || cursor_shape == CursorKind::Hidden {
+            hidden_why = if !(aimed || moused) {
+                Some("no controller on the screens and no mouse use for 5 s")
+            } else if mover.grabbing().is_some() {
+                Some("a screen is held")
+            } else if cursor_shape == CursorKind::Hidden {
+                Some("the Mac hid its pointer (0x0 shape; macOS does this while typing)")
+            } else {
+                None
+            };
+            if hidden_why.is_some() {
                 return None;
             }
             let uv = (pos.0 as f32 / s.canvas.0 as f32, pos.1 as f32 / s.canvas.1 as f32);
             // 5 mm in front of the screen, so it is never hidden by it.
-            let (i, at) = s.locate(uv, 0.005)?;
+            let Some((i, at)) = s.locate(uv, 0.005) else {
+                hidden_why = Some("pointer position not on a screen");
+                return None;
+            };
             let panel = &s.panels[i];
             // The Mac's shape at the canvas scale (shape pixels taken as canvas pixels: unverified).
             let m_per_px = panel.width_m / ((panel.u_range.1 - panel.u_range.0) * s.canvas.0 as f32);
@@ -984,6 +1022,13 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             };
             Some(CursorDraw { at, yaw: panel.yaw, shape })
         }));
+        if hidden_why != last_hidden_why {
+            match hidden_why {
+                Some(why) => info!("pointer not drawn: {why} (at {last_pos:?}, shape {cursor_shape:?})"),
+                None => info!("pointer drawn (at {last_pos:?}, shape {cursor_shape:?})"),
+            }
+            last_hidden_why = hidden_why;
+        }
         // The menu: draw it while open, then act on what was chosen.
         let mut actions = Vec::new();
         if menu_open {
@@ -1258,7 +1303,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         let frame_input = FrameInput {
             menu: menu_open.then(|| menu_panel(&arrangement)),
-            stats: (stats_on && stats_view.is_some()).then(|| stats_panel(&arrangement)),
+            stats: (stats_on && stats_view.is_some()).then(|| stats_panel(stats_place.get_or_insert_with(||
+                stats_layout(&arrangement)))),
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
             cursor,
             cursor_m: if menu_cursor.is_some() { 0.008 } else { 0.006 * cursor_scale * arrangement.distance_m / 1.5 },
@@ -1328,7 +1374,18 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 (menu_ptr_at, menu_ptr_buttons) = (None, 0);
             }
         }
-        if let Some(s) = &screen {
+        // The stats panel moves with the grip like a screen; it comes first, as it is in front of the screens.
+        let stats_shown = stats_on && stats_view.is_some();
+        if let Some(place) = stats_place.as_mut().filter(|_| stats_shown && mover.grabbing().is_none()) {
+            let surface = place.surface(STATS_PX);
+            // A stick click on it puts it back next to the screens.
+            let reset = stats_mover.grabbing().is_some_and(|h| info.hands[h].stick_click);
+            stats_mover.update(place, &surface, &info.hands, None, info.dt);
+            if reset {
+                *place = stats_layout(&arrangement);
+            }
+        }
+        if let Some(s) = screen.as_ref().filter(|_| stats_mover.grabbing().is_none()) {
             last_hands = info.hands;
             let before = arrangement;
             if mover.update(&mut arrangement, s, &info.hands, info.head.as_ref(), info.dt)
@@ -1350,7 +1407,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
         }
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
-        if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none() && on_menu.is_none()) {
+        if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none() && stats_mover.grabbing().is_none()
+            && on_menu.is_none())
+        {
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
             let mut hand = info.hands[active];
             if scroll_reverse {

@@ -25,8 +25,9 @@ screens". The user made two displays work in another project (shellhop, `../shel
   Changing one/two screens starts a new session. Display 2's tiles go into a second column of the canvas
   (`CanvasLayout::columns`): the canvas is 7680x2160, the same as the Mac's framebuffer, so pointer positions need
   no change. Each panel shows one display.
-- Size: two screens have their own width and distance (`--dual-width-m` 0.72, about a 32-inch monitor, and
-  `--dual-distance-m` 1.0; saved as `dual_width_m`, `dual_distance_m`). One screen keeps its own.
+- Size: two screens have their own width and distance (`--dual-width-m`, `--dual-distance-m`; saved as
+  `dual_width_m`, `dual_distance_m`). One screen keeps its own. Defaults 1.25 m and 1.0 m (user, 2026-11-27:
+  "1.25m looks ok and 1m distance"; 0.72 m, a 32-inch monitor, was too small).
 
 ## Consequences
 - Twice the decode work: two HEVC decoders, 8 tile pictures per frame time. Not measured on the Frame yet.
@@ -35,3 +36,11 @@ screens". The user made two displays work in another project (shellhop, `../shel
 - Two screens need High Performance (UDP to 5900-5902).
 - Not tested yet with a Mac: whether the Mac accepts the second offer, and whether RTCP on port 5902 is right for
   stream 2 (pippin sends stream 1's RTCP to 5900).
+
+## First live test (2026-11-27, Mac mini, macOS 27)
+- Two displays work: two video answers (3840x2160 in 4 tiles each), canvas 7680x2160, one display per panel.
+- The Mac sends about 20-23 pictures/s per tile (30 fps max: Apple's server says "encoder support 60FPS 0" with
+  two displays, shellhop doc). Tile 0 (the top) gets fewer (about 15/s): sent less, not lost.
+- The user sees "3 good frames, then 1 from before". Seen in the log: `Could not find ref with POC n` from the
+  decoder (16 times in 6 minutes), 419 NACKs with no retransmission arriving (`nacked_arrived` 0), keyframes
+  after gaps. Cause not known yet: diagnostics added (`docs/testing.md`, "Debugging the picture").

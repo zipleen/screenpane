@@ -120,7 +120,21 @@ print SKIPPED there).
 
 ## Live options (2026-11-24)
 - `--layout single|dual`: one screen, or two Mac displays of 3840x2160 on two screens (ADR 0009). Two screens have
-  their own size: `--dual-width-m` (0.72) and `--dual-distance-m` (1.0).
+  their own size: `--dual-width-m` (1.25, the user's choice 2026-11-27) and `--dual-distance-m` (1.0).
+- The stats panel starts left of the screens and moves like a screen (grip; stick click puts it back).
+
+## Debugging the picture (2026-11-27)
+- `--log FILTER` (or `log = FILTER` in `~/.config/screenpane/settings.conf`, for the launcher), tracing EnvFilter
+  syntax. `info,pippin_core::session::media=debug` adds, per display and per second, what each tile did:
+  `in` access units, `out` pictures, `irap` keyframes, `lost` (incomplete), `skip` (dropped while waiting for a
+  keyframe), `fail` (decoder rejected), `dmg` (damaged pictures, shown), `back` (a picture older than the last
+  one shown). The same line is at info by itself when any of those is not 0. Single events (lost packets,
+  keyframe after N ms, damaged or out-of-order picture) are warnings.
+- `--dump-hevc FILE`: every access unit each decoder gets, with an index (`FILE`, `<name>-display2.<ext>`), to
+  replay a glitch offline (`replays_local_recordings` in `crates/screenpane-render/tests/pipeline.rs`). Private
+  screen content: never in git.
+- Display 2's metrics: `stats-<pid>-display2.jsonl` next to display 1's.
+- The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
 - `--stats-panel` (or menu Mac tab): graphs of the last minute next to the screens.
