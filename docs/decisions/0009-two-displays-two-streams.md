@@ -67,3 +67,14 @@ Source: `run-20261127-115237.log` on the Frame (3 minutes, per-tile debug lines)
 - Wi-Fi (user's access point page and `iw dev wlan0 link`, 2026-11-27): the Frame is on 5 GHz, channel 36
   (5180 MHz, 80 MHz wide), signal -48 to -55 dBm, receive rate 720 Mbit/s to 1.2 Gbit/s, not on 6 GHz.
   `rx drop misc` was 845 since connected. The stats panel now shows the link and drops (`docs/testing.md`).
+
+## Third live test (2026-11-27, 12:07, changed tiles only)
+Source: `run-20261127-120725.log`, `stats-11592*.jsonl`.
+- GPU time per update 4-5 ms (was 11-14); the XR loop holds 90 frames/s almost all the time.
+- The user still sees jank. In the stream: display 1 about 30 pictures/s, display 2 about 20; RTP jitter about
+  25 ms per tile at 30 pictures/s (one picture is 33 ms), so pictures arrive unevenly and are shown for 2 or 4
+  XR frames instead of 3. Losses: 35 in 2 minutes, keyframe after median 38 ms, worst 1.2 s. No resend arrived
+  (`nacked_arrived` 0) while pippin counted hundreds of undecryptable video packets: pippin now logs what they
+  are.
+- Changing the Mac's mode from 1920x1080 at 2x to 3840x2160 at 1x (same pixels) stopped the video: pippin
+  re-offered the media session only when the pixels changed. Fixed in pippin 7e2befe (points count too).

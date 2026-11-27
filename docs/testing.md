@@ -138,8 +138,13 @@ print SKIPPED there).
   receive rate, and packets dropped on the Frame (by the Wi-Fi driver, "rx drop misc"; by a full UDP socket
   buffer, `RcvbufErrors`). The summary says the Wi-Fi band, channel frequency, signal and rate (`iw`). With debug
   logs on, the log has a `Wi-Fi ...` line every 30 s.
-- `--full-canvas-copy`: convert and copy the whole canvas for every update (before 2026-11-27), not only the
-  changed tiles. To compare GPU time (stats panel, "gpu ms" in the log), or if screens flicker with old pictures.
+- Menu, Debug tab (user, 2026-11-27: options in the menu, not on the command line): "Log: Detailed" sets the
+  filter to `info,pippin_core::session::media=debug` at once (a reload layer) and saves it as `log`; "Normal"
+  goes back to `info`. "Picture copy: Whole canvas" converts and copies the whole canvas for every update
+  (before 2026-11-27), not only the changed tiles; saved as `full_canvas_copy` (also `--full-canvas-copy`). To
+  compare GPU time ("gpu ms" in the log), or if screens flicker with old pictures.
+- Undecryptable video packets: with the detailed log, the first 32 are logged with their RTP header (are they
+  resends of NACKed packets in another form?).
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).

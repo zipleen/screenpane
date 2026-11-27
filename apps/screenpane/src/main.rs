@@ -28,6 +28,21 @@ use pippin_core::session::{self, AfterLoss, Event, Fps, OperatingPoint, Session}
 use pippin_core::video::decoder::DecoderKind;
 use tracing::{info, warn};
 
+/// The menu's "Log: Detailed" filter: per-tile picture lines and the Wi-Fi link (`docs/testing.md`).
+pub const DEBUG_LOG_FILTER: &str = "info,pippin_core::session::media=debug";
+
+/// Changes the log filter of the running app (set up by `main`).
+type LogReload = Box<dyn Fn(tracing_subscriber::EnvFilter) -> bool + Send + Sync>;
+static LOG_RELOAD: std::sync::OnceLock<LogReload> = std::sync::OnceLock::new();
+
+/// Changes the log filter while the app runs (the menu's Debug tab). False if the filter is bad.
+pub fn set_log_filter(filter: &str) -> bool {
+    match (tracing_subscriber::EnvFilter::try_new(filter), LOG_RELOAD.get()) {
+        (Ok(f), Some(reload)) => reload(f),
+        _ => false,
+    }
+}
+
 #[derive(Parser)]
 #[command(version, about = "Mac screen sharing (Apple High Performance mode) on the Steam Frame")]
 struct Cli {
@@ -229,7 +244,12 @@ fn main() -> Result<()> {
             }),
             None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()),
         };
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        // The filter can change at run time (the menu's Debug tab): a reload layer.
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
+        tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer()).init();
+        let _ = LOG_RELOAD.set(Box::new(move |f| handle.reload(f).is_ok()));
     };
     match cli.cmd {
         Cmd::Stats(a) => {

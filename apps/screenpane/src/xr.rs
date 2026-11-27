@@ -564,6 +564,9 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("stats_panel") && let Some(v) = s.get::<bool>("stats_panel") {
         a.stats_panel = v;
     }
+    if !typed("full_canvas_copy") && let Some(v) = s.get::<bool>("full_canvas_copy") {
+        a.full_canvas_copy = v;
+    }
     if !typed("virtual_display_attributes") && let Some(v) = s.get::<u32>("virtual_display_attributes") {
         a.virtual_display_attributes = v;
     }
@@ -692,6 +695,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut history = History::default();
     let mut cpu = Cpu::default();
     let mut stats_on = args.stats_panel;
+    // The menu's Debug tab chose detailed (true) or normal (false) logs: saved as `log`.
+    let mut log_choice: Option<bool> = None;
     let mut stats_view: Option<(StatsView, MenuRenderer)> = None;
     let mut stats_dirty = false;
 
@@ -1076,6 +1081,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     height_m: arrangement.height_m,
                     cursor_scale,
                     stats_panel: stats_on,
+                    debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
+                    full_canvas_copy: args.full_canvas_copy,
                     mac_state: mac_state(source.session().and_then(Session::session_flags)),
                     scroll_speed: scroll_factor,
                     scroll_reverse,
@@ -1181,6 +1188,22 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::StatsPanel(on) => {
                     stats_on = on;
                     stats_dirty = true;
+                }
+                Action::DebugLog(on) => {
+                    let filter = if on { crate::DEBUG_LOG_FILTER } else { "info" };
+                    if crate::set_log_filter(filter) {
+                        info!("log filter: {filter}");
+                        log_choice = Some(on);
+                    } else {
+                        warn!("could not change the log filter to {filter}");
+                    }
+                }
+                Action::FullCanvasCopy(on) => {
+                    info!("picture copy: {}", if on { "whole canvas" } else { "changed tiles" });
+                    args.full_canvas_copy = on;
+                    if let Some(c) = converter.as_mut() {
+                        c.partial = !on;
+                    }
                 }
                 Action::ScrollSpeed(f) => {
                     scroll_factor = f;
@@ -1545,6 +1568,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
         s.set("reverse_scroll", scroll_reverse);
         s.set("stats_panel", stats_on);
+        s.set("full_canvas_copy", args.full_canvas_copy);
+        // The log filter only when chosen in the menu (a filter typed with --log or written by hand stays).
+        if let Some(on) = log_choice {
+            s.set("log", if on { crate::DEBUG_LOG_FILTER } else { "" });
+        }
         s.set("virtual_display_attributes", args.virtual_display_attributes);
         s.set_servers(&servers);
         s.set("layout", value_name(if arrangement.panels == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
