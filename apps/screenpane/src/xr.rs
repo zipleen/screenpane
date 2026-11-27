@@ -26,6 +26,7 @@ use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::stats::StatsView;
 use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, TextKey};
 
+use crate::mic::Mic;
 use crate::netstats::{Cpu, History, Rates, Sample, StatsFile, WifiWatch, parse_line, udp_rcvbuf_errors};
 use crate::settings::{MAX_SERVERS, Server, Settings};
 use crate::vault::{MIN_PIN, Vault};
@@ -788,6 +789,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut last_head = None;
     let mut cursor_shape = CursorKind::Dot;
     let mut last_hidden_why: Option<&str> = None;
+    // The microphone to the Mac (ADR 0010): its pairing is saved next to the passwords.
+    let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
+    let mut mic = Mic::new(mic_saved, vault_path.clone());
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
     let mut asked = (first_pixels, panels);
     let mut resized_at: Option<Instant> = None;
@@ -970,19 +974,26 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             let regions: Vec<_> = (0..l.columns().len()).filter_map(|i| l.column_rect(i)).collect();
             arrangement.surface_regions((l.canvas_width(), l.height()), &regions)
         });
-        // Keyboard and mouse: keys go to the Mac (or to the Connect page); the mouse moves the same pointer as the
-        // controller.
+        // The Mac the microphone goes to: the one we are connected to.
+        let mic_host: Option<String> =
+            (matches!(source, Source::Live(_)) && form.is_none()).then(|| args.host.clone()).flatten();
+        mic.update(mic_host.as_deref());
+        // The menu's Mic tab is open on a text field: typed keys go there.
+        let mic_typing =
+            menu_open && menu.as_ref().is_some_and(|(m, _)| m.mic_tab()) && mic.typing(mic_host.as_deref());
+        // Keyboard and mouse: keys go to the Mac (or to a text field of the menu); the mouse moves the same pointer
+        // as the controller.
         let mut typed: Vec<TextKey> = Vec::new();
         if let Some(hid) = &hid {
             for ev in hid.events().try_iter() {
                 let mut pointer_ev: Vec<PointerEvent> = Vec::new();
                 match (ev, screen.as_ref()) {
-                    (HidEvent::Key { down: true, keysym }, _) if form.is_some() => {
+                    (HidEvent::Key { down: true, keysym }, _) if form.is_some() || mic_typing => {
                         if let Some(k) = screenpane_ui::text_key(keysym) {
                             typed.push(k);
                         }
                     }
-                    (HidEvent::Key { .. }, _) if form.is_some() => {}
+                    (HidEvent::Key { .. }, _) if form.is_some() || mic_typing => {}
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
                         if let Some(session) = source.session() {
@@ -1105,6 +1116,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
                     layout: layout_index(&args.keyboard_layout, &args.keyboard_variant),
                     connect: form.as_ref().map(|f| f.state(&servers, &vault_list)),
+                    mic: mic.state(mic_host.as_deref()),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -1129,6 +1141,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         form.focus = f;
                     }
                 }
+                Action::Key(k) if form.is_none() => mic.key(k, mic_host.as_deref()),
                 Action::Key(k) => {
                     let mut connect = false;
                     if let Some(form) = form.as_mut().filter(|f| !f.busy) {
@@ -1173,6 +1186,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::ForgetServer(i) => {
                     if i < servers.len() {
                         let gone = servers.remove(i);
+                        if !servers.iter().any(|s| s.host == gone.host) {
+                            mic.forget(&gone.host);
+                        }
                         if let Some(path) = vault_path.as_deref() {
                             if let Err(e) = Vault::load(path).forget(&gone.host, &gone.user) {
                                 warn!("forgetting the password: {e:#}");
@@ -1274,6 +1290,25 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         arrangement.height_m = h.position.y;
                     }
                 }
+                Action::Mic(on) => mic.switch(on),
+                Action::MicPair => {
+                    if let Some(h) = &mic_host {
+                        mic.pair(h);
+                    }
+                }
+                Action::MicCancel => mic.cancel(),
+                Action::MicConfirm => mic.confirm(),
+                Action::MicUnlock => {
+                    if let Some(h) = &mic_host {
+                        mic.unlock_typed(h);
+                    }
+                }
+                Action::MicForget => {
+                    if let Some(h) = &mic_host {
+                        mic.forget(h);
+                    }
+                }
+                Action::MicFocus(f) => mic.focus(f),
                 Action::Close => menu_open = form.is_some(),
                 Action::Quit => STOP.store(true, Ordering::Relaxed),
             }
@@ -1297,6 +1332,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     (None, _) => f.error = Some("Saved passwords need the settings file.".into()),
                     (Some(path), false) => {
                         let pin = Zeroizing::new(std::mem::take(&mut f.pin));
+                        mic.unlock_with(&key.0, &pin);
                         let (tx, rx) = crossbeam_channel::bounded(1);
                         std::thread::spawn(move || {
                             let _ = tx.send(Vault::load(&path).open(&key.0, &key.1, &pin));
@@ -1313,6 +1349,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 } else {
                     pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
                         Zeroizing::new(f.password.clone())));
+                    mic.unlock_with(&key.0, &f.pin);
                     connect_now(&mut form, &mut source, &args, want, arrangement.panels);
                     if matches!(source, Source::Live(_)) {
                         asked = (want, arrangement.panels);
@@ -1588,6 +1625,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
         s.set("reverse_scroll", scroll_reverse);
         s.set("stats_panel", stats_on);
+        s.set("mic", mic.enabled);
         s.set("full_canvas_copy", args.full_canvas_copy);
         // The log filter only when chosen in the menu (a filter typed with --log or written by hand stays).
         if let Some(on) = log_choice {

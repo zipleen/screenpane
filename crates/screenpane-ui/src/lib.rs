@@ -3,7 +3,7 @@
 //! (where the controller ray hits the menu panel, and the trigger), this crate gives back the actions and egui's
 //! output, which `screenpane-render` draws into the menu's swapchain image.
 //!
-//! Two pages: the settings (tabs Display, Mac, Input, Debug) while connected, and the Connect page (tabs Mac,
+//! Two pages: the settings (tabs Display, Mac, Mic, Input, Debug) while connected, and the Connect page (tabs Mac,
 //! Saved, Options) before.
 
 pub mod stats;
@@ -42,6 +42,46 @@ pub struct MenuState {
     pub layout: Option<usize>,
     /// Some: show the Connect page (host, account, password, on-screen keyboard) instead of the settings.
     pub connect: Option<ConnectState>,
+    /// The microphone to the Mac (the Mic tab).
+    pub mic: MicState,
+}
+
+/// A text field of the Mic tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicField {
+    /// The pairing code that the Mac shows.
+    Code,
+    /// The PIN that saves the pairing, or opens a saved one.
+    Pin,
+}
+
+/// What the Mic tab offers below the switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MicPanel {
+    #[default]
+    NoMac,
+    /// Not paired with this Mac.
+    Unpaired,
+    /// Asked: waiting for Allow on the Mac.
+    Waiting,
+    /// The Mac shows a code to type here.
+    Code { code: String, pin_len: usize, focus: MicField },
+    /// Something slow is happening.
+    Working(String),
+    /// A saved pairing waits for its PIN.
+    Locked { pin_len: usize },
+    Paired,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MicState {
+    /// The switch.
+    pub enabled: bool,
+    /// One line: off, live, why not.
+    pub status: String,
+    pub panel: MicPanel,
+    /// Why the last pairing or PIN failed.
+    pub error: Option<String>,
 }
 
 /// A text field of the Connect page.
@@ -163,6 +203,15 @@ pub enum Action {
     UseServer(usize),
     ForgetServer(usize),
     Option(Opt, bool),
+    /// Mic tab: the switch, pair with this Mac, stop pairing, send the typed code, open the saved pairing with the
+    /// typed PIN, forget the pairing, choose a field.
+    Mic(bool),
+    MicPair,
+    MicCancel,
+    MicConfirm,
+    MicUnlock,
+    MicForget,
+    MicFocus(MicField),
 }
 
 /// Limits of the sliders (the same as the grip controls in `screenpane-input`).
@@ -179,6 +228,7 @@ enum SettingsTab {
     #[default]
     Display,
     Mac,
+    Mic,
     Input,
     Debug,
 }
@@ -258,6 +308,11 @@ impl Menu {
         self.size_px
     }
 
+    /// The settings page shows the Mic tab (typed keys may go to its fields).
+    pub fn mic_tab(&self) -> bool {
+        self.ui.tab == SettingsTab::Mic
+    }
+
     fn size_points(&self) -> Vec2 {
         Vec2::new(self.size_px.0 as f32, self.size_px.1 as f32) / self.pixels_per_point
     }
@@ -328,7 +383,8 @@ fn button(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, selecte
 fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut T, names: &[(T, &str)]) {
     ui.horizontal(|ui| {
         for &(t, name) in names {
-            if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([150.0, 40.0])) {
+            let width = if names.len() > 4 { 135.0 } else { 150.0 };
+            if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([width, 40.0])) {
                 *current = t;
             }
         }
@@ -389,7 +445,7 @@ fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &m
         ui.label(&s.status);
     });
     tabs(ui, rects, &mut st.tab, &[(SettingsTab::Display, "Display"), (SettingsTab::Mac, "Mac"),
-        (SettingsTab::Input, "Input"), (SettingsTab::Debug, "Debug")]);
+        (SettingsTab::Mic, "Mic"), (SettingsTab::Input, "Input"), (SettingsTab::Debug, "Debug")]);
     match st.tab {
         SettingsTab::Display => {
             if let Some(v) = choice(ui, rects, "Background", ["Room", "Black"], s.passthrough) {
@@ -463,6 +519,7 @@ fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &m
                 actions.push(Action::Disconnect);
             }
         }
+        SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
         SettingsTab::Debug => {
             ui.label("The stats panel is in the Mac tab.");
             if let Some(v) = choice(ui, rects, "Log", ["Detailed", "Normal"], s.debug_log) {
@@ -537,47 +594,8 @@ fn draw_connect(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiS
                 });
             }
             ui.add_space(4.0);
-            let rows: [&str; 4] = if st.symbols {
-                ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
-            } else {
-                ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
-            };
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for row in rows {
-                ui.horizontal(|ui| {
-                    for ch in row.chars() {
-                        let ch = if st.shift { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
-                        if button(ui, rects, &format!("key {ch}"), &ch.to_string(), false, Some([64.0, 40.0])) {
-                            actions.push(Action::Key(TextKey::Char(ch)));
-                            st.shift = false;
-                        }
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                if button(ui, rects, "Shift", "Shift", st.shift, Some([90.0, 40.0])) {
-                    st.shift = !st.shift;
-                }
-                let sym = if st.symbols { "abc" } else { "#+=" };
-                if button(ui, rects, sym, sym, false, Some([80.0, 40.0])) {
-                    st.symbols = !st.symbols;
-                }
-                if button(ui, rects, "space", "space", false, Some([190.0, 40.0])) {
-                    actions.push(Action::Key(TextKey::Char(' ')));
-                }
-                if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([80.0, 40.0])) {
-                    actions.push(Action::Key(TextKey::Backspace));
-                }
-                if button(ui, rects, "Next", "Next", false, Some([90.0, 40.0])) {
-                    actions.push(Action::Key(TextKey::Tab));
-                }
-                ui.add_enabled_ui(!c.busy, |ui| {
-                    if button(ui, rects, "Connect", if c.busy { "Connecting" } else { "Connect" }, false,
-                        Some([150.0, 40.0])) {
-                        actions.push(Action::Connect);
-                    }
-                });
-            });
+            let connect = if c.busy { "Connecting" } else { "Connect" };
+            keyboard(ui, st, actions, rects, ("Connect", connect, !c.busy, Action::Connect));
         }
         ConnectTab::Saved => {
             if c.servers.is_empty() {
@@ -621,6 +639,135 @@ fn draw_connect(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiS
     }
 }
 
+/// The on-screen keyboard, with a last button (name for tests, label, enabled, what it does).
+fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects,
+    last: (&str, &str, bool, Action)) {
+    let rows: [&str; 4] = if st.symbols {
+        ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
+    } else {
+        ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    };
+    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+    for row in rows {
+        ui.horizontal(|ui| {
+            for ch in row.chars() {
+                let ch = if st.shift { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
+                if button(ui, rects, &format!("key {ch}"), &ch.to_string(), false, Some([64.0, 40.0])) {
+                    actions.push(Action::Key(TextKey::Char(ch)));
+                    st.shift = false;
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        if button(ui, rects, "Shift", "Shift", st.shift, Some([90.0, 40.0])) {
+            st.shift = !st.shift;
+        }
+        let sym = if st.symbols { "abc" } else { "#+=" };
+        if button(ui, rects, sym, sym, false, Some([80.0, 40.0])) {
+            st.symbols = !st.symbols;
+        }
+        if button(ui, rects, "space", "space", false, Some([190.0, 40.0])) {
+            actions.push(Action::Key(TextKey::Char(' ')));
+        }
+        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([80.0, 40.0])) {
+            actions.push(Action::Key(TextKey::Backspace));
+        }
+        if button(ui, rects, "Next", "Next", false, Some([90.0, 40.0])) {
+            actions.push(Action::Key(TextKey::Tab));
+        }
+        let (name, label, enabled, action) = last;
+        ui.add_enabled_ui(enabled, |ui| {
+            if button(ui, rects, name, label, false, Some([150.0, 40.0])) {
+                actions.push(action);
+            }
+        });
+    });
+}
+
+/// A text field of the Mic tab: a button that shows the text and takes the focus, and maybe a button after it.
+#[allow(clippy::too_many_arguments)]
+fn mic_field(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, field: MicField, label: &str,
+    text: &str, focused: bool, after: Option<(&str, Action)>) {
+    ui.horizontal(|ui| {
+        ui.add_sized([120.0, 34.0], egui::Label::new(label));
+        let shown = if focused { format!("{text}|") } else { text.to_owned() };
+        if button(ui, rects, label, &shown, focused, Some([420.0, 36.0])) {
+            actions.push(Action::MicFocus(field));
+        }
+        if let Some((name, action)) = after
+            && button(ui, rects, name, name, false, Some([190.0, 36.0]))
+        {
+            actions.push(action);
+        }
+    });
+}
+
+fn draw_mic(ui: &mut egui::Ui, m: &MicState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    let note = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(text).small());
+    if let Some(v) = choice(ui, rects, "Microphone to the Mac", ["On", "Off"], m.enabled) {
+        actions.push(Action::Mic(v));
+    }
+    // With the keyboard shown there is no room for the status line, and the panel says what to do.
+    if !matches!(m.panel, MicPanel::Code { .. } | MicPanel::Locked { .. }) {
+        ui.label(&m.status);
+    }
+    if let Some(e) = &m.error {
+        ui.colored_label(egui::Color32::from_rgb(255, 120, 100), e);
+    }
+    let cancel = |ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>| {
+        if button(ui, rects, "Cancel pairing", "Cancel pairing", false, None) {
+            actions.push(Action::MicCancel);
+        }
+    };
+    match &m.panel {
+        MicPanel::NoMac => {}
+        MicPanel::Unpaired => {
+            if button(ui, rects, "Pair", "Pair with this Mac", false, None) {
+                actions.push(Action::MicPair);
+            }
+            note(ui, "Needs the Remote Mic app, running on the Mac. Pairing is done once.");
+        }
+        MicPanel::Waiting => {
+            ui.label("Click Allow on the Mac, in the Remote Mic window.");
+            cancel(ui, rects, actions);
+        }
+        MicPanel::Working(what) => {
+            ui.label(what);
+            cancel(ui, rects, actions);
+        }
+        MicPanel::Code { code, pin_len, focus } => {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            note(ui, "Type the code the Mac shows. A PIN saves the pairing; without one it is forgotten when \
+                ScreenPane closes. Use 6 or more characters.");
+            mic_field(ui, rects, actions, MicField::Code, "Code", code, *focus == MicField::Code,
+                Some(("Cancel pairing", Action::MicCancel)));
+            let dots = "\u{2022}".repeat(*pin_len);
+            mic_field(ui, rects, actions, MicField::Pin, "PIN", &dots, *focus == MicField::Pin, None);
+            keyboard(ui, st, actions, rects, ("Confirm", "Confirm", true, Action::MicConfirm));
+        }
+        MicPanel::Locked { pin_len } => {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let dots = "\u{2022}".repeat(*pin_len);
+            ui.label("Type the PIN to use the saved pairing.");
+            mic_field(ui, rects, actions, MicField::Pin, "PIN", &dots, true,
+                Some(("Forget pairing", Action::MicForget)));
+            keyboard(ui, st, actions, rects, ("Unlock", "Unlock", true, Action::MicUnlock));
+        }
+        MicPanel::Paired => {
+            note(ui, "The microphone is recorded only while this is On, you are connected, and the Mac answers.");
+            ui.horizontal(|ui| {
+                if button(ui, rects, "Pair again", "Pair again", false, None) {
+                    actions.push(Action::MicPair);
+                }
+                if button(ui, rects, "Forget pairing", "Forget pairing", false, None) {
+                    actions.push(Action::MicForget);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,7 +782,7 @@ mod tests {
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
             mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(),
-            layout: Some(0), connect: None }
+            layout: Some(0), connect: None, mic: MicState::default() }
     }
 
     fn connect_state() -> MenuState {
@@ -714,6 +861,40 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Detailed"), vec![Action::DebugLog(true)]);
         assert_eq!(click(&mut m, &s, "Whole canvas"), vec![Action::FullCanvasCopy(true)]);
         assert_eq!(click(&mut m, &s, "Changed tiles"), vec![], "already in use");
+    }
+
+    #[test]
+    fn mic_tab_pairs_types_and_unlocks() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let with = |panel: MicPanel, enabled: bool| MenuState {
+            mic: MicState { enabled, status: "Off.".into(), panel, error: Some("wrong PIN".into()) }, ..state() };
+        let unpaired = with(MicPanel::Unpaired, false);
+        run(&mut m, &unpaired, None, false);
+        assert!(!m.mic_tab());
+        click(&mut m, &unpaired, "tab Mic");
+        assert!(m.mic_tab());
+        fits(&m);
+        assert_eq!(click(&mut m, &unpaired, "On"), vec![Action::Mic(true)]);
+        assert_eq!(click(&mut m, &unpaired, "Pair"), vec![Action::MicPair]);
+        let waiting = with(MicPanel::Waiting, true);
+        run(&mut m, &waiting, None, false);
+        assert_eq!(click(&mut m, &waiting, "Cancel pairing"), vec![Action::MicCancel]);
+        let code = with(MicPanel::Code { code: "abcd".into(), pin_len: 2, focus: MicField::Code }, true);
+        run(&mut m, &code, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &code, "key q"), vec![Action::Key(TextKey::Char('q'))]);
+        assert_eq!(click(&mut m, &code, "PIN"), vec![Action::MicFocus(MicField::Pin)]);
+        assert_eq!(click(&mut m, &code, "Confirm"), vec![Action::MicConfirm]);
+        assert_eq!(click(&mut m, &code, "Cancel pairing"), vec![Action::MicCancel]);
+        let locked = with(MicPanel::Locked { pin_len: 0 }, true);
+        run(&mut m, &locked, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &locked, "Unlock"), vec![Action::MicUnlock]);
+        assert_eq!(click(&mut m, &locked, "Forget pairing"), vec![Action::MicForget]);
+        let paired = with(MicPanel::Paired, true);
+        run(&mut m, &paired, None, false);
+        assert_eq!(click(&mut m, &paired, "Off"), vec![Action::Mic(false)]);
+        assert_eq!(click(&mut m, &paired, "Pair again"), vec![Action::MicPair]);
     }
 
     #[test]

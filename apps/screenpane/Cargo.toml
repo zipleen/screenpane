@@ -12,6 +12,7 @@ pippin-core = { path = "../../crates/pippin-core" }
 screenpane-decode = { path = "../../crates/screenpane-decode" }
 screenpane-hid = { path = "../../crates/screenpane-hid" }
 screenpane-input = { path = "../../crates/screenpane-input" }
+screenpane-mic = { path = "../../crates/screenpane-mic" }
 screenpane-render = { path = "../../crates/screenpane-render" }
 screenpane-ui = { path = "../../crates/screenpane-ui" }
 screenpane-xr = { path = "../../crates/screenpane-xr" }
