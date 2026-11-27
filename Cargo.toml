@@ -5,6 +5,7 @@ members = [
     "crates/screenpane-decode",
     "crates/screenpane-hid",
     "crates/screenpane-input",
+    "crates/screenpane-mic",
     "crates/screenpane-render",
     "crates/screenpane-ui",
     "crates/screenpane-xr",
@@ -17,3 +18,16 @@ edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/zipleen/screenpane"
+
+# Pairing derives a key with 600000 PBKDF2 rounds: far too slow without optimization, also in debug builds.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+# Saved passwords and pairings use Argon2id: minutes in the tests without optimization.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

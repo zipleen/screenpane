@@ -1,0 +1,24 @@
+[package]
+name = "screenpane-mic"
+version = "0.1.0"
+description = "Sends the Frame's microphone to the Remote Mic helper on the Mac (mac/mic-helper/PROTOCOL.md)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+crossbeam-channel = "0.5.17"
+parking_lot = "0.12.5"
+tracing = "0.1.44"
+# Cryptography of the protocol: RustCrypto and dalek (MIT OR Apache-2.0; x25519-dalek BSD-3-Clause).
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+hkdf = "0.12"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = "1"
