@@ -222,3 +222,12 @@ print SKIPPED there).
   `sudo systemctl mask --runtime adbd.service adbd-pre.service && sudo systemctl reset-failed &&
   sudo systemctl restart usb-gadget-init usb-ncm-gadget@usb0 usb-gadget`.
 - The Mac on the cable is the host, not a VM on it (a VM does not see the host's USB).
+- For good (kept across reboots): `tools/frame-usb-network.sh` masks adbd in /etc and restarts the USB network;
+  `tools/frame-usb-network.sh undo` goes back to the SteamOS default. Then plugging the cable is enough: the Mac
+  takes 10.86.200.234 by DHCP with no setup on the Mac.
+- ScreenPane: while `usb0` is up with 10.86.200.233/29, the Connect page shows "Use the Mac on the cable
+  (10.86.200.234)" (it fills the Mac, and the account and options of a Mac saved with that address). When the
+  session's Mac is reached by a wired link (`ip route get`), the stats panel marks the Wi-Fi charts "not used",
+  and the log says `the Mac (...) is reached by a wired link`.
+- First test over the cable (host Mac, one display, 2026-11-28, `run-20261128-110657.log`): no lost packet in
+  6 minutes; 60 pictures/s per tile; decode avg 2.1-2.2 ms, worst 6 ms; XR at 90 frames/s every second.

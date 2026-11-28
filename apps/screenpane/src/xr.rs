@@ -247,11 +247,13 @@ impl ConnectForm {
         }
     }
 
-    fn state(&self, servers: &[Server], saved: &[(String, String)]) -> ConnectState {
+    fn state(&self, servers: &[Server], saved: &[(String, String)], usb_mac: Option<std::net::Ipv4Addr>)
+        -> ConnectState {
         let key = (self.host.trim().to_owned(), self.user.trim().to_owned());
         ConnectState { host: self.host.clone(), user: self.user.clone(), password_len: self.password.chars().count(),
             pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus, error: self.error.clone(), busy: self.busy,
-            servers: servers.iter().map(|s| (s.host.clone(), s.user.clone())).collect(), options: self.options }
+            servers: servers.iter().map(|s| (s.host.clone(), s.user.clone())).collect(), options: self.options,
+            usb_mac: usb_mac.map(|a| a.to_string()) }
     }
 
     /// A Connect page for the Mac and options in `args`, with an optional reason (why we are back here).
@@ -703,6 +705,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut drop_rates = Rates::default();
     let mut wifi_logged: Option<Instant> = None;
     let mut history = History::default();
+    // The computer on the USB cable (checked every 2 s while the Connect page is open), and whether the Mac of
+    // the session is reached by Wi-Fi (checked every 10 s): (Mac, when, by Wi-Fi).
+    let mut usb: (Option<std::net::Ipv4Addr>, Option<Instant>) = (None, None);
+    let mut route: Option<(std::net::Ipv4Addr, Instant, bool)> = None;
     let mut cpu = Cpu::default();
     let mut stats_on = args.stats_panel;
     // The menu's Debug tab chose detailed (true) or normal (false) logs: saved as `log`.
@@ -1087,6 +1093,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
             last_hidden_why = hidden_why;
         }
+        // The Connect page offers the computer on the USB cable while that link is up.
+        if form.is_some() && usb.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            let now = crate::netstats::usb_mac();
+            if now != usb.0 {
+                info!("USB cable network: {}", now.map_or("down".to_owned(), |a| format!("computer at {a}")));
+            }
+            usb = (now, Some(Instant::now()));
+        }
         // The menu: draw it while open, then act on what was chosen.
         let mut actions = Vec::new();
         if menu_open {
@@ -1128,7 +1142,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     scroll_reverse,
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
                     layout: layout_index(&args.keyboard_layout, &args.keyboard_variant),
-                    connect: form.as_ref().map(|f| f.state(&servers, &vault_list)),
+                    connect: form.as_ref().map(|f| f.state(&servers, &vault_list, usb.0)),
                     mic: mic.state(mic_host.as_deref()),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
@@ -1173,6 +1187,21 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::Connect => connect_requested = true,
+                Action::UseUsbMac => {
+                    if let (Some(f), Some(ip)) = (form.as_mut(), usb.0) {
+                        let host = ip.to_string();
+                        info!("using the Mac on the USB cable: {host}");
+                        // A Mac saved with this address brings its account and options.
+                        if let Some(sv) = servers.iter().find(|s| s.host == host) {
+                            f.user = sv.user.clone();
+                            f.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
+                                dynamic_resolution: sv.dynamic_resolution, audio: sv.audio,
+                                save_password: f.options.save_password };
+                        }
+                        f.host = host;
+                        f.focus = if f.user.trim().is_empty() { Field::User } else { Field::Password };
+                    }
+                }
                 Action::Option(o, v) => {
                     if let Some(f) = form.as_mut() {
                         let opts = &mut f.options;
@@ -1575,6 +1604,18 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if wifi.is_none() && (stats_on || tracing::enabled!(tracing::Level::DEBUG)) {
                 wifi = Some(WifiWatch::start());
             }
+            // Is the stream on Wi-Fi at all? With the Mac on the USB cable, Wi-Fi numbers are not the stream's.
+            if let Source::Live(l) = &source {
+                let host = l.cfg.host;
+                if route.is_none_or(|(h, at, _)| h != host || at.elapsed() >= Duration::from_secs(10)) {
+                    let by_wifi = crate::netstats::reached_by_wifi(host).unwrap_or(true);
+                    if route.is_none_or(|(h, _, w)| h != host || w != by_wifi) {
+                        info!("the Mac ({host}) is reached by {}", if by_wifi { "Wi-Fi" } else { "a wired link" });
+                    }
+                    route = Some((host, Instant::now(), by_wifi));
+                }
+            }
+            history.wired = route.is_some_and(|r| !r.2);
             let link = wifi.as_ref().and_then(WifiWatch::latest);
             if let Some(w) = &link {
                 (sample.wifi_dbm, sample.wifi_rx_mbit) = (w.signal_dbm, w.rx_mbit);

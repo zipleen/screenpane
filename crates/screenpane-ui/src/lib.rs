@@ -137,6 +137,8 @@ pub struct ConnectState {
     /// Saved Macs (host, account), newest first.
     pub servers: Vec<(String, String)>,
     pub options: ConnectOptions,
+    /// The address of a computer on the Frame's USB cable network, when that link is up.
+    pub usb_mac: Option<String>,
 }
 
 /// A key typed into a text field: from the on-screen keyboard, or a Bluetooth keyboard (`text_key`).
@@ -202,6 +204,8 @@ pub enum Action {
     Focus(Field),
     Key(TextKey),
     Connect,
+    /// Use the computer on the USB cable as the Mac.
+    UseUsbMac,
     /// Connect page: fill in saved Mac `i`, or forget it.
     UseServer(usize),
     ForgetServer(usize),
@@ -592,6 +596,15 @@ fn draw_connect(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiS
                 fields.push((Field::Pin, "PIN", pin_dots.as_str()));
             }
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            if let Some(ip) = c.usb_mac.as_deref().filter(|ip| *ip != c.host.trim()) {
+                ui.horizontal(|ui| {
+                    ui.add_sized([120.0, 34.0], egui::Label::new("USB cable"));
+                    if button(ui, rects, "Use USB", &format!("Use the Mac on the cable ({ip})"), false,
+                        Some([600.0, 36.0])) {
+                        actions.push(Action::UseUsbMac);
+                    }
+                });
+            }
             for (field, label, text) in fields {
                 ui.horizontal(|ui| {
                     ui.add_sized([120.0, 34.0], egui::Label::new(label));
@@ -799,7 +812,7 @@ mod tests {
             focus: Field::Password, error: Some("wrong password".into()), busy: false,
             servers: vec![("mac.local".into(), "me".into()), ("mini.local".into(), "you".into())],
             options: ConnectOptions { separate: false, curtain: true, dual: false, dynamic_resolution: false,
-                audio: true, save_password: true } }), ..state() }
+                audio: true, save_password: true }, usb_mac: None }), ..state() }
     }
 
     fn run(m: &mut Menu, s: &MenuState, at: Option<(f32, f32)>, pressed: bool) -> Vec<Action> {
@@ -947,6 +960,19 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Account"), vec![Action::Focus(Field::User)]);
         assert_eq!(click(&mut m, &s, "PIN"), vec![Action::Focus(Field::Pin)], "save password on: a PIN field");
         assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect]);
+    }
+
+    #[test]
+    fn connect_page_offers_the_mac_on_the_usb_cable() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let mut s = connect_state();
+        if let Some(c) = s.connect.as_mut() {
+            c.usb_mac = Some("10.86.200.234".into());
+        }
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Use USB"), vec![Action::UseUsbMac]);
+        assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect], "the rest still fits");
     }
 
     #[test]

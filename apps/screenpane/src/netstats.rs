@@ -155,6 +155,45 @@ impl Cpu {
     }
 }
 
+/// Runs `ip` with these arguments; its output, if it worked.
+fn ip(args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("ip").args(args).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// SteamOS's USB network (devkit mode, `usb-ncm-dnsmasq@usb0`): the Frame is .233 of a /29 on `usb0`, and the
+/// computer on the cable gets .234 (docs/testing.md, "Mac on a USB cable").
+pub const USB_INTERFACE: &str = "usb0";
+
+/// The address of the computer on the USB cable, when the Frame's USB network is up.
+pub fn usb_mac() -> Option<std::net::Ipv4Addr> {
+    let state = std::fs::read_to_string(format!("/sys/class/net/{USB_INTERFACE}/operstate")).ok()?;
+    if state.trim() != "up" {
+        return None;
+    }
+    usb_peer(&ip(&["-4", "-o", "addr", "show", "dev", USB_INTERFACE])?)
+}
+
+/// From `ip -4 -o addr` output: the peer's address when ours is x.x.x.233/29.
+pub fn usb_peer(text: &str) -> Option<std::net::Ipv4Addr> {
+    let cidr = text.split_whitespace().skip_while(|w| *w != "inet").nth(1)?;
+    let (addr, bits) = cidr.split_once('/')?;
+    let a: std::net::Ipv4Addr = addr.parse().ok()?;
+    let [x, y, z, 233] = a.octets() else { return None };
+    (bits == "29").then_some(std::net::Ipv4Addr::new(x, y, z, 234))
+}
+
+/// Whether packets to `host` leave by a wireless interface (`ip route get`); None if unknown.
+pub fn reached_by_wifi(host: std::net::Ipv4Addr) -> Option<bool> {
+    let dev = route_dev(&ip(&["route", "get", &host.to_string()])?)?;
+    Some(Path::new("/sys/class/net").join(dev).join("wireless").exists())
+}
+
+/// The `dev` of an `ip route get` line.
+pub fn route_dev(text: &str) -> Option<String> {
+    text.split_whitespace().skip_while(|w| *w != "dev").nth(1).map(str::to_owned)
+}
+
 /// Reads the lines pippin appends to its stats file.
 pub struct StatsFile {
     path: PathBuf,
@@ -330,6 +369,8 @@ impl Rates {
 #[derive(Default)]
 pub struct History {
     pub samples: VecDeque<Sample>,
+    /// The stream reaches the Mac over a wired link (the USB cable): the Wi-Fi charts say so.
+    pub wired: bool,
 }
 
 impl History {
@@ -364,10 +405,12 @@ impl History {
                 ("resends asked", self.series(|s| sum(s.nacks_ps, s.nacks2_ps))),
                 ("resends arrived", self.series(|s| sum(s.resent_ps, s.resent2_ps)))],
                 min_top: 2.0, warn_above: None },
-            Chart { title: "Wi-Fi link (receive)", unit: "Mbit/s", lines: vec![("rate", self.series(|s| s.wifi_rx_mbit))],
+            Chart { title: if self.wired { "Wi-Fi link (not used: Mac on the cable)" } else { "Wi-Fi link (receive)" },
+                unit: "Mbit/s", lines: vec![("rate", self.series(|s| s.wifi_rx_mbit))],
                 min_top: 100.0, warn_above: None },
             Chart { title: "Dropped on the Frame", unit: "packets/s", lines: vec![
-                ("Wi-Fi driver", self.series(|s| s.wifi_drops_ps)), ("UDP buffer full", self.series(|s| s.udp_drops_ps))],
+                (if self.wired { "Wi-Fi driver (not the stream)" } else { "Wi-Fi driver" },
+                    self.series(|s| s.wifi_drops_ps)), ("UDP buffer full", self.series(|s| s.udp_drops_ps))],
                 min_top: 1.0, warn_above: Some(0.5) },
             Chart { title: "Round trip / frozen", unit: "ms", lines: vec![("RTT", self.series(|s| s.rtt_ms)),
                 ("frozen", self.series(|s| s.frozen_ms))], min_top: 20.0, warn_above: None },
@@ -379,6 +422,19 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usb_network() {
+        use std::net::Ipv4Addr;
+        let line = "30: usb0    inet 10.86.200.233/29 brd 10.86.200.239 scope global usb0\\       valid_lft forever";
+        assert_eq!(super::usb_peer(line), Some(Ipv4Addr::new(10, 86, 200, 234)));
+        assert_eq!(super::usb_peer("30: usb0    inet 10.86.200.235/29 brd x"), None, "not the Frame's address");
+        assert_eq!(super::usb_peer("30: usb0    inet 10.0.0.233/24 brd x"), None, "not SteamOS's /29");
+        assert_eq!(super::usb_peer(""), None);
+        let route = "10.86.200.234 dev usb0 src 10.86.200.233 uid 1000 \n    cache";
+        assert_eq!(super::route_dev(route).as_deref(), Some("usb0"));
+        assert_eq!(super::route_dev("192.168.2.185 via 192.168.2.1 dev wlan0 src 192.168.2.99"), Some("wlan0".into()));
+    }
+
     use super::*;
 
     const LINE: &str = r#"{"t":1.5,"dt":2.0,"canvas":[3840,2160],"video_bytes_ps":2500000.0,
