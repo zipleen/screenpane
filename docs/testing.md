@@ -209,3 +209,16 @@ print SKIPPED there).
   private screen content: they stay in `tests/` (not in git).
 - `cargo test` runs pippin's unit tests only if we add them to the shim; not done yet.
 - Test tools and raw results stay in `tests/` (local, not in git). Findings go to `docs/`.
+
+## Mac on a USB cable (2026-11-28)
+- In devkit mode SteamOS makes the Frame's USB-C port a USB network card (NCM, `usb-ncm-gadget@usb0`) with its
+  own DHCP server (`usb-ncm-dnsmasq@usb0`, `/usr/share/deckard/usb-ncm-dnsmasq.sh`): the Frame is
+  10.86.200.233/29, the computer on the cable gets 10.86.200.234. The link is USB 2.0 (`current_speed`
+  high-speed). The Mac (host "zMini") took the address with no setup; ping 0.6 ms, 200 of 200 big pings, port
+  5900 open.
+- Bug (SteamOS, not ours): `adbd` on the same gadget aborts when the host does not speak ADB, and
+  `usb-gadget.service` is `PartOf=adbd.service`, so each crash removes the network card; after a few restarts
+  systemd gives up (`start-limit-hit`). Work-around until the next reboot:
+  `sudo systemctl mask --runtime adbd.service adbd-pre.service && sudo systemctl reset-failed &&
+  sudo systemctl restart usb-gadget-init usb-ncm-gadget@usb0 usb-gadget`.
+- The Mac on the cable is the host, not a VM on it (a VM does not see the host's USB).
