@@ -93,3 +93,15 @@ Source: `run-20261127-120725.log`, `stats-11592*.jsonl`.
   pippin now logs where the Mac puts each display (`display 0x..: at x,y size wxh`, debug).
 - Freezes of about 3 s, about once a minute: a loss, a keyframe request the Mac did not answer, and the next
   request only from the 3 s stall check. pippin (this branch) now asks again every 500 ms while it waits.
+
+## Fourth live test (2026-11-28, one display)
+Source: `run-20261128-021043.log` (detailed log), `top` and `/proc/stat` on the Frame during the stream.
+- CPU: the whole Frame about 39%, the busiest core about 50%, all cores at full clock. ScreenPane about 200% of
+  one core, mostly the 4 decoder threads (20-40% each). The stats panel showed ScreenPane in "% of one core", so
+  it was always above the 90% line. Now it is a share of the whole Frame, like the "Frame" line.
+- Decode: avg 2.2-2.6 ms, worst 5.5-8.3 ms per picture; busy 25-50%.
+- The undecryptable video packets are not resends: all are 78 bytes, first byte 0x81 and "pt 72" (second byte
+  0xC8 = 200), so they are RTCP sender reports on the video port, about one per second, each with another
+  SSRC. They do not cause the losses. Why resends do not arrive is still open.
+- Losses: 92 in about 5 minutes; keyframe after median 30 ms, worst 1.4 s. pippin asked again for a keyframe
+  20 times (`still waiting for a keyframe`); no 3 s freeze.
