@@ -112,7 +112,9 @@ impl Settings {
             let host = self.get_str(&format!("server.{n}.host"))?.to_owned();
             let user = self.get_str(&format!("server.{n}.user")).unwrap_or_default().to_owned();
             let name = self.get_str(&format!("server.{n}.name")).unwrap_or_default().to_owned();
-            let side_angle_deg = self.get::<f32>(&format!("server.{n}.side_angle_deg")).filter(|v| v.is_finite());
+            // "arc" (or missing) is None; get::<f32> would warn on "arc".
+            let side_angle_deg = self.get_str(&format!("server.{n}.side_angle_deg"))
+                .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
             Some(Server { name, host, user, separate: flag(n, "separate", false), curtain: flag(n, "curtain", true),
                 dual: flag(n, "dual", false), dynamic_resolution: flag(n, "dynamic_resolution", false),
                 audio: flag(n, "audio", true), mic: flag(n, "mic", false), side_angle_deg })
