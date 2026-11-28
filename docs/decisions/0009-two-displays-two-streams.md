@@ -105,3 +105,19 @@ Source: `run-20261128-021043.log` (detailed log), `top` and `/proc/stat` on the 
   SSRC. They do not cause the losses. Why resends do not arrive is still open.
 - Losses: 92 in about 5 minutes; keyframe after median 30 ms, worst 1.4 s. pippin asked again for a keyframe
   20 times (`still waiting for a keyframe`); no 3 s freeze.
+
+## Where video packets are lost (2026-11-28)
+Source: two `tcpdump` captures at the same time (headers only, 64 bytes; in `tests/loss/`, not in git), compared
+by RTP SSRC and sequence number with `tests/loss/compare.py`; `run-20261128-021043.log`.
+- The Mac (192.168.2.185) is a macOS virtual machine (`hw.model` VirtualMac2,1). Its virtual network card goes
+  through the host Mac, which is on Wi-Fi (user), then the access point, then Wi-Fi to the Frame.
+- In 83 s the Mac sent 67160 video packets; 420 (0.63%) did not reach the Frame's `wlan0`. Losses come in
+  bursts: 20 bursts, the largest about 380 packets in less than 1 s.
+- Not the Frame's Wi-Fi driver: "rx drop misc" rose by 6 in the 30 s around the largest burst. Not the Frame's
+  UDP buffer (`RcvbufErrors` 0). So the packets were lost before the Frame: on the host Mac's Wi-Fi, the
+  access point, or the air to the Frame. Which one is still open.
+- The Mac sent no packet again (no repeated sequence number, no extra SSRC), while pippin sent 249 NACKs for
+  the largest burst. pippin's README also says Apple's protocol does not retransmit video. Resends cannot
+  hide losses; only fewer losses, or concealment (pippin `AfterLoss::Conceal`), can.
+- The Frame is on 5 GHz (5180 MHz, channel 36), but its Wi-Fi supports 6 GHz (`iw phy`: band 4, 5955 MHz and
+  up; regulatory domain PT). Its receive rate changed between MCS 4 and 9, 1 and 2 streams, every 30 s.
