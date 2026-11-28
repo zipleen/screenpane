@@ -649,17 +649,19 @@ fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mu
                 }
                 None => help(ui, "Curtain is only for a shared screen."),
             }
-            ui.add_space(8.0);
-            if button(ui, rects, "Disconnect", "Disconnect", false, Some([200.0, 40.0])) {
-                actions.push(Action::Disconnect);
-            }
-            help(ui, "Back to your Macs. The profile keeps the screen settings you chose.");
         }
         SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
         SettingsTab::App => draw_app(ui, s, st, actions, rects),
     }
     bottom_bar(ui, rects, actions, |ui, rects, actions| {
-        if button(ui, rects, "Close menu", "Close menu", false, None) {
+        if button(ui, rects, "Disconnect", "Disconnect", false, Some([150.0, 40.0])) {
+            actions.push(Action::Disconnect);
+        }
+        let stats = if s.stats_panel { "Hide stats" } else { "Show stats" };
+        if button(ui, rects, "Stats", stats, s.stats_panel, Some([150.0, 40.0])) {
+            actions.push(Action::StatsPanel(!s.stats_panel));
+        }
+        if button(ui, rects, "Close menu", "Close menu", false, Some([150.0, 40.0])) {
             actions.push(Action::Close);
         }
     });
@@ -790,7 +792,7 @@ fn draw_before_session(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &
         Page::Edit => draw_edit(ui, s, c, st, actions, rects),
         Page::App => {
             ui.horizontal(|ui| {
-                if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+                if button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
                     st.page = Page::Macs;
                 }
                 ui.heading(RichText::new("App settings").strong());
@@ -886,7 +888,7 @@ fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mu
 /// The login page of a profile: the password (or the PIN of a saved one), then Connect.
 fn draw_login(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
     ui.horizontal(|ui| {
-        if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+        if button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
             st.page = Page::Macs;
         }
         let name = if c.name.is_empty() { c.host.as_str() } else { c.name.as_str() };
@@ -944,7 +946,7 @@ fn draw_login(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &m
 fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>,
     rects: &mut Rects) {
     ui.horizontal(|ui| {
-        if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+        if button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
             st.page = Page::Macs;
         }
         ui.heading(RichText::new(if c.profile.is_some() { "Edit Mac" } else { "New Mac" }).strong());
@@ -966,7 +968,7 @@ fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiStat
                 Field::Host => Field::User,
                 _ => Field::Name,
             };
-            if keyboard(ui, st, actions, rects, Some(next), ("Options", "Options \u{2192}", true)) {
+            if keyboard(ui, st, actions, rects, Some(next), ("Options", "Options >", true)) {
                 st.edit_tab = EditTab::Options;
             }
         }
@@ -1065,7 +1067,7 @@ fn keypad(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rects:
         if r.clicked() {
             actions.push(Action::Key(TextKey::Char('0')));
         }
-        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some(key)) {
+        if button(ui, rects, "\u{232b}", "Delete", false, Some(key)) {
             actions.push(Action::Key(TextKey::Backspace));
         }
     });
@@ -1100,7 +1102,7 @@ fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rect
         });
     }
     ui.horizontal(|ui| {
-        if button(ui, rects, "Shift", "\u{21e7} Shift", st.shift, Some([100.0, 44.0])) {
+        if button(ui, rects, "Shift", "Shift", st.shift, Some([100.0, 44.0])) {
             st.shift = !st.shift;
         }
         let sym = if st.symbols { "abc" } else { "#+=" };
@@ -1113,7 +1115,7 @@ fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rect
         if button(ui, rects, "space", "space", false, Some([150.0, 44.0])) {
             actions.push(Action::Key(TextKey::Char(' ')));
         }
-        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([70.0, 44.0])) {
+        if button(ui, rects, "\u{232b}", "Delete", false, Some([70.0, 44.0])) {
             actions.push(Action::Key(TextKey::Backspace));
         }
         if let Some(f) = next

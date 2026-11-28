@@ -62,10 +62,11 @@ A white dot on the menu shows where your controller points. It gets bigger while
   degrees for each press (0 is flat, 90 is a right angle). You can also grab a screen with the grip button and
   move it. The profile keeps Screens, Resolution and Side angle.
 - Mac: Mac's own display. Curtain hides the picture on the Mac's own display. It works when you connect;
-  changing it during a session may do nothing until you reconnect. Stats panel: charts about the stream (see
-  below). Disconnect goes back to your Macs.
+  changing it during a session may do nothing until you reconnect.
 - Mic: switch the microphone, pair with the Remote Mic app on the Mac, unlock or forget the pairing.
-- App: View (background, pointer size), Input (scrolling, keyboard layout) and Debug.
+- App: View (background, pointer size, stats panel), Input (scrolling, keyboard layout) and Debug.
+- The bar at the bottom is always there: Disconnect (back to your Macs), Show/Hide stats (charts about the
+  stream, see below), Close menu and Quit ScreenPane.
 
 **Debug**
 - Log: Detailed writes what each tile did every second, and the Wi-Fi link, to `~/.local/state/screenpane/`.
