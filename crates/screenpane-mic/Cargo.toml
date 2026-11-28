@@ -1,7 +1,7 @@
 [package]
 name = "screenpane-mic"
 version = "0.1.0"
-description = "Sends the Frame's microphone to the Remote Mic helper on the Mac (mac/mic-helper/PROTOCOL.md)"
+description = "Sends the Frame's microphone to the Remote Mic helper on the Mac (PROTOCOL.md)"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

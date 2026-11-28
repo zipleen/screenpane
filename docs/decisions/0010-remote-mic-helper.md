@@ -1,6 +1,7 @@
 # 0010 The Frame's microphone on the Mac: our own small helper
 
-Status: built 2026-11-27, to accept after the user's tests (Google Meet, echo, the headset).
+Status: built 2026-11-27; changed 2026-11-28 (the driver, after the echo). To accept after the user's tests (the
+driver installed, Google Meet).
 
 User decisions (2026-11-27):
 - "build a small Mac helper with a virtual microphone ... alongside Screen Sharing", reusable by Bismon;
@@ -8,7 +9,10 @@ User decisions (2026-11-27):
 - "don't reinvent the wheel unless this is very easy to do".
 - "who wants to connect must be accepted, then some sort of key is exchanged and the client saves that"; "we want
   the mic to only appear if a client connects and then disappears once the client goes away".
-- The helper will move to its own GitHub repository (the user creates it) and be notarized with the user's account.
+- The helper lives in its own repository, <https://github.com/zipleen/network-microphone> (moved there by the user,
+  2026-11-28), notarized with the user's account (the user's test on another Mac worked).
+- 2026-11-28, after hearing their own voice: "bundle the app with the driver, then when it runs ask the user to
+  install the driver (and have a button to uninstall as well explaining where it is and what it is for)".
 
 ## Context
 - Apple's Screen Sharing takes microphone sound but drops it on the Mac (`docs/m3-research.md`, "Microphone:
@@ -33,39 +37,44 @@ write (about 1200 lines of Swift, 450 of C). We copied no code.
 ## Decision
 
 ### Parts
-- `mac/mic-helper/`: **Remote Mic**, a menu bar app (Swift, no dependencies), its protocol (`PROTOCOL.md`), an
-  optional HAL driver (C), tests. Nothing in it knows ScreenPane.
+- **Remote Mic** (the helper's repository): a menu bar app (Swift, no dependencies), its protocol (`PROTOCOL.md`),
+  its HAL driver (C), tests. Nothing in it knows ScreenPane. (Built in `mac/mic-helper/` here until 2026-11-28.)
 - `crates/screenpane-mic`: the client in Rust. `apps/screenpane/src/mic.rs` and the menu's Mic tab use it.
 - `vendor/pippin` is not touched: this is not Apple's protocol.
 
-### The virtual microphone: no driver by default
-The helper plays the received audio from its own process, muted, taps only that process (Core Audio process tap,
-macOS 14.2+), and publishes a public aggregate device "Remote Microphone" whose input is the tap. No administrator
-rights, no driver, no restart of Core Audio. Measured on macOS 27.0.1 (the VM), 2026-11-27:
-- Another process sees the device and records the sound at the level sent (a 440 Hz tone, 0.1414 rms for an
-  amplitude of 0.2).
-- A tap of **all** system audio, made by another process, **hears the muted sound** (0.1414 rms). If Apple's Screen
-  Sharing takes the Mac's sound that way, the user hears their own voice back on the Frame (not tested yet).
-- After a forced kill (`kill -9`) the device and the tap stay; the helper removes them at its next start (tested by
-  hand with the same calls).
-- A recorder whose microphone permission read "denied" still got the sound (run from a developer tool; reason
-  unverified). Whether macOS asks the app for "System Audio Recording" permission at the first use is unverified.
-- Not tested yet: that Chrome and Safari (Google Meet) list the device and hear it.
+### The virtual microphone: a driver, installed by the app
+**Why.** The first version made the microphone without a driver (below). With Screen Sharing carrying the Mac's
+sound, the user heard their own voice on the Frame. Measured during that session (2026-11-28): a capture of all the
+Mac's sound carried the microphone signal (correlation 1.00, same level). Apple's capture runs in `avconferenced`
+through a device that other processes cannot see (probably a process tap: unverified).
 
-**The driver** (`mac/mic-helper/driver`) is the second way, used when it is installed: an AudioServerPlugIn with the
-visible input "Remote Microphone" and a hidden output the helper plays into (one clock, one ring buffer). It needs
-administrator rights and a restart of Core Audio, and nothing else on the Mac hears the sound. Only its test
-harness has run (it is not installed on any Mac yet).
+**The driver** (an AudioServerPlugIn) shows the input "Remote Microphone" and a hidden control device. The app hands
+it each 10 ms of audio as a custom property (`'rmfd'`, CFData of float samples); the driver puts it in the
+microphone's buffer about 25 ms ahead. **Nothing is played on the Mac**, so no capture of the Mac's sound can carry
+it. The first version of the driver took the audio from a hidden output device: a capture of all processes' sound
+could still have heard that, so it was replaced before anyone installed it.
 
-Why not shared memory between helper and driver: audio plug-ins run sandboxed inside Core Audio's process; a normal
-output stream needs no extra access.
+The app carries the driver, offers to install it at the first start, and has install, update and uninstall in its
+menu (macOS asks for an administrator password; Core Audio restarts). Tested: the driver in its test harness, which
+loads it without installing. **Not tested yet: installed on a Mac.**
+
+Why not shared memory between helper and driver: audio plug-ins run sandboxed inside Core Audio's process; a custom
+property needs no extra access.
+
+**Without the driver** (kept for Macs where nobody can install one): the helper plays the audio from its own process,
+muted, captures only itself (Core Audio process tap, macOS 14.2+) and publishes a public aggregate device. Measured
+on macOS 27.0.1:
+- Another process records the sound at the level sent (440 Hz, 0.1414 rms for an amplitude of 0.2).
+- A capture of **all** system audio **hears it** (the echo above).
+- After a forced kill the device and the tap stay; the helper removes them at its next start.
+- A recorder whose microphone permission read "denied" still got the sound (reason unverified).
 
 ### The microphone appears only while a device is connected
-The helper makes the device when a session's first audio arrives and removes it at BYE or after 10 s of silence. The
-driver shows its microphone only while the hidden output runs. A call app may switch to another microphone when it
-disappears.
+The helper makes the microphone when a session's first audio arrives and removes it at BYE or after 10 s of silence.
+The driver shows it only while pieces of audio arrive (it goes after 2 s without one, if the app ended). A call app
+may switch to another microphone when it disappears.
 
-### Protocol (`mac/mic-helper/PROTOCOL.md`)
+### Protocol (`PROTOCOL.md` of the helper)
 - UDP port 47900, 10 ms frames of 48 kHz mono 16-bit PCM (about 800 kbit/s), no codec delay, easy to implement.
 - A jitter buffer in the helper (target 40 ms, grows after an underrun), lost frames replaced by a quieter copy of
   the last one, playback speed within 0.5% to follow the sender's clock.
@@ -93,13 +102,13 @@ is recorded only while the switch is on, the Mac is connected, and the helper an
 - Test client to test helper on the Mac: pairing (a wrong code refused), the virtual microphone appears only while
   connected, 440 Hz recorded without a single glitch.
 - Frame to the Mac over Wi-Fi, test tone: 30 s without lost frames or gaps; details in `docs/testing.md`.
-- Open: a voice from the Frame's microphone, Google Meet, the echo question, the app's windows, notarization.
+- 2026-11-28, headset: the voice arrived; echo without the driver.
+- Open: the driver installed (no echo?), Google Meet.
 
 ## Consequences
 - The Mac needs the helper running (it can start at login). macOS 14.2 or later.
 - About 800 kbit/s upstream on the Wi-Fi next to the video.
 - Delay (unmeasured end to end): capture 10 ms + network + about 40 ms buffer + the Mac's audio buffers.
-- The helper's license is AGPL-3.0-or-later like the rest of the repository. Another app that **copies** its code
-  takes on that license; an app that only speaks the protocol does not. The user, as the owner, can choose a
-  permissive license for the new repository.
+- The helper's license is AGPL-3.0-or-later (its file headers). Another app that **copies** its code takes on that
+  license; an app that only speaks the protocol does not. The user, as the owner, can choose another license.
 - New Rust dependencies (MIT or Apache-2.0; x25519-dalek BSD-3-Clause): x25519-dalek, hkdf, hmac, pbkdf2, sha2.

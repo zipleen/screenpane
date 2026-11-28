@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The protocol's messages and cryptography (`mac/mic-helper/PROTOCOL.md`), client side. No networking here.
+//! The protocol's messages and cryptography (`../PROTOCOL.md`), client side. No networking here.
 //! Nothing here is logged; keys and codes are wiped after use.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -368,7 +368,7 @@ impl Pairing {
 mod tests {
     use super::*;
 
-    const DOC: &str = include_str!("../../../mac/mic-helper/PROTOCOL.md");
+    const DOC: &str = include_str!("../PROTOCOL.md");
 
     /// The value of `name = hex` in PROTOCOL.md.
     fn vector(name: &str) -> Vec<u8> {

@@ -125,8 +125,9 @@ print SKIPPED there).
 - The stats panel starts left of the screens and moves like a screen (grip; stick click puts it back).
 
 ## Microphone to the Mac (2026-11-27, ADR 0010)
-- Mac: build and test the helper with `mac/mic-helper/build.sh test` (needs no installed driver). Install and use:
-  `mac/mic-helper/README.md`.
+- Mac: the helper has its own repository, <https://github.com/zipleen/network-microphone> (next to this one,
+  `../network-microphone`). Build and test: `./build.sh test` there. Install and use: its `README.md`.
+- `crates/screenpane-mic/PROTOCOL.md` is a copy of the helper's file; copy it again when the protocol changes.
 - Frame: the menu's **Mic** tab: switch, pair (Allow on the Mac, then type its code; a PIN saves the pairing), unlock,
   forget. The log lines start with `mic:`. The switch is saved as `mic`.
 - Unit tests: `screenpane-mic` (protocol vectors of `PROTOCOL.md`, also on the Mac with
@@ -140,9 +141,12 @@ print SKIPPED there).
   16 s runs, 28 to 44 ms waiting in the helper's buffer and at most 34 ms between packets. One earlier run had 17
   short underruns in its first 5 s (cause unknown).
 - The microphone itself gave only zeros with the headset not worn (SteamOS noise suppression, or the headset's own
-  muting: unverified). **To check with the headset on.**
-- To check with the user: Google Meet on the Mac lists "Remote Microphone" and hears the voice; whether the voice
-  comes back on the Frame through the Mac's sound (then use the driver); the delay by ear.
+  muting: unverified).
+- User, headset on, 2026-11-28: connected, and **heard their own voice on the Frame** (the helper without its
+  driver). Measured on the Mac during that session (`record-mic echo`): all of the Mac's sound carried the
+  microphone (correlation 1.00, the same level), and the voice arrived.
+- To check: the helper's driver version 2 ends the echo; Google Meet lists "Remote Microphone" and hears the voice;
+  the delay by ear.
 
 ## Debugging the picture (2026-11-27)
 - `--log FILTER` (or `log = FILTER` in `~/.config/screenpane/settings.conf`, for the launcher), tracing EnvFilter
