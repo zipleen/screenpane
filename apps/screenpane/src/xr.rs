@@ -145,6 +145,9 @@ pub struct XrArgs {
     /// images; unverified for SteamVR until tested).
     #[arg(long)]
     pub full_canvas_copy: bool,
+    /// After a lost packet, keep decoding the damaged pictures (pippin `AfterLoss::Conceal`). Menu only.
+    #[arg(skip)]
+    pub smear_after_loss: bool,
     /// Debug: write every access unit the decoders get (Annex B, with an index next to it) to this file, and
     /// display 2's to `<name>-display2.<ext>`, for replaying a glitch offline. Private screen content: keep it on
     /// the Frame or in `tests/`, never in git.
@@ -565,6 +568,9 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("full_canvas_copy") && let Some(v) = s.get::<bool>("full_canvas_copy") {
         a.full_canvas_copy = v;
     }
+    if let Some(v) = s.get::<bool>("smear_after_loss") {
+        a.smear_after_loss = v;
+    }
     if !typed("virtual_display_attributes") && let Some(v) = s.get::<u32>("virtual_display_attributes") {
         a.virtual_display_attributes = v;
     }
@@ -615,6 +621,7 @@ fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArg
     let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), pixels);
     match crate::session_config_with(&mac, std::mem::take(&mut f.password), args.stats_json.clone()) {
         Ok((cfg, request)) => {
+            cfg.op.lock().after_loss = after_loss(args.smear_after_loss);
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
@@ -623,6 +630,11 @@ fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArg
         }
         Err(e) => f.error = Some(format!("{e:#}")),
     }
+}
+
+/// What pippin does with the pictures after a lost packet.
+fn after_loss(smear: bool) -> pippin_core::session::AfterLoss {
+    if smear { pippin_core::session::AfterLoss::Conceal } else { pippin_core::session::AfterLoss::Idr }
 }
 
 /// The name clap uses for a value (`dual`, `passthrough`, ...).
@@ -1110,6 +1122,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     stats_panel: stats_on,
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
                     full_canvas_copy: args.full_canvas_copy,
+                    smear_after_loss: args.smear_after_loss,
                     mac_state: mac_state(source.session().and_then(Session::session_flags)),
                     scroll_speed: scroll_factor,
                     scroll_reverse,
@@ -1235,6 +1248,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     args.full_canvas_copy = on;
                     if let Some(c) = converter.as_mut() {
                         c.partial = !on;
+                    }
+                }
+                Action::SmearAfterLoss(on) => {
+                    info!("after a loss: {}", if on { "smear" } else { "freeze" });
+                    args.smear_after_loss = on;
+                    // The operating point is shared by both displays' sessions and read at each loss.
+                    if let Source::Live(l) = &source {
+                        l.cfg.op.lock().after_loss = after_loss(on);
                     }
                 }
                 Action::ScrollSpeed(f) => {
@@ -1627,6 +1648,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("stats_panel", stats_on);
         s.set("mic", mic.enabled);
         s.set("full_canvas_copy", args.full_canvas_copy);
+        s.set("smear_after_loss", args.smear_after_loss);
         // The log filter only when chosen in the menu (a filter typed with --log or written by hand stays).
         if let Some(on) = log_choice {
             s.set("log", if on { crate::DEBUG_LOG_FILTER } else { "" });

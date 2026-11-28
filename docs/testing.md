@@ -167,9 +167,12 @@ print SKIPPED there).
   filter to `info,pippin_core::session::media=debug` at once (a reload layer) and saves it as `log`; "Normal"
   goes back to `info`. "Picture copy: Whole canvas" converts and copies the whole canvas for every update
   (before 2026-11-27), not only the changed tiles; saved as `full_canvas_copy` (also `--full-canvas-copy`). To
-  compare GPU time ("gpu ms" in the log), or if screens flicker with old pictures.
-- Undecryptable video packets: with the detailed log, the first 32 are logged with their RTP header (are they
-  resends of NACKed packets in another form?).
+  compare GPU time ("gpu ms" in the log), or if screens flicker with old pictures. "After a loss: Smear" sets
+  pippin's `after_loss` to `conceal` at once (both displays): a tile with a lost packet keeps decoding, damaged,
+  until the keyframe, instead of freezing ("Freeze", `idr`, the default). Saved as `smear_after_loss`. The Mac
+  does not resend lost video (ADR 0009, "Where video packets are lost").
+- Undecryptable video packets: with the detailed log, the first 32 are logged with their RTP header. They are
+  RTCP sender reports on the video port, not resends (ADR 0009, fourth live test).
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).

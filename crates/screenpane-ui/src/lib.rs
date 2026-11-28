@@ -32,6 +32,8 @@ pub struct MenuState {
     pub debug_log: bool,
     /// The converter converts and copies the whole canvas for every update (else only changed tiles).
     pub full_canvas_copy: bool,
+    /// After a lost packet: keep showing the damaged picture (smear) instead of freezing the tile.
+    pub smear_after_loss: bool,
     /// What the Mac reports about its own display (curtain state), if known.
     pub mac_state: Option<String>,
     /// Scrolling (stick and mouse wheel): speed factor (1 = default) and reversed direction.
@@ -186,6 +188,7 @@ pub enum Action {
     StatsPanel(bool),
     DebugLog(bool),
     FullCanvasCopy(bool),
+    SmearAfterLoss(bool),
     ScrollSpeed(f32),
     ScrollReverse(bool),
     Recentre,
@@ -532,6 +535,11 @@ fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &m
             }
             ui.label(egui::RichText::new("Whole canvas: the old way, more GPU time. Try it if parts of a screen \
                 flicker with old pictures.").small());
+            if let Some(v) = choice(ui, rects, "After a loss", ["Smear", "Freeze"], s.smear_after_loss) {
+                actions.push(Action::SmearAfterLoss(v));
+            }
+            ui.label(egui::RichText::new("Freeze: a strip stops until the Mac sends a full picture. Smear: it keeps \
+                moving, with damaged parts until then. Applies at once.").small());
         }
         SettingsTab::Input => {
             if let Some(v) = choice(ui, rects, "Scrolling", ["Normal", "Reversed"], !s.scroll_reverse) {
@@ -779,7 +787,7 @@ mod tests {
     fn state() -> MenuState {
         MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
             dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, cursor_scale: 2.0,
-            scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
+            scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false,
             mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(),
             layout: Some(0), connect: None, mic: MicState::default() }
@@ -861,6 +869,8 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Detailed"), vec![Action::DebugLog(true)]);
         assert_eq!(click(&mut m, &s, "Whole canvas"), vec![Action::FullCanvasCopy(true)]);
         assert_eq!(click(&mut m, &s, "Changed tiles"), vec![], "already in use");
+        assert_eq!(click(&mut m, &s, "Smear"), vec![Action::SmearAfterLoss(true)]);
+        assert_eq!(click(&mut m, &s, "Freeze"), vec![], "already in use");
     }
 
     #[test]
