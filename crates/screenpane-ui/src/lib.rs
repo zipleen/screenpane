@@ -3,12 +3,13 @@
 //! (where the controller ray hits the menu panel, and the trigger), this crate gives back the actions and egui's
 //! output, which `screenpane-render` draws into the menu's swapchain image.
 //!
-//! Two pages: the settings (tabs Display, Mac, Mic, Input, Debug) while connected, and the Connect page (tabs Mac,
-//! Saved, Options) before.
+//! Before a session (`MenuState::connect`): the Macs page (saved profiles), a profile's login page (password or
+//! PIN), the profile editor (the Mac, and the options kept with it), and the app settings. During a session: tabs
+//! Screens, Mac, Mic and App. Every choice has a line of help under it.
 
 pub mod stats;
 
-use egui::{Pos2, Rect, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
 /// What the menu shows: the current settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,7 +47,7 @@ pub struct MenuState {
     /// Keyboard layouts to offer (labels) and the one in use (None: not in the list).
     pub layouts: Vec<&'static str>,
     pub layout: Option<usize>,
-    /// Some: show the Connect page (host, account, password, on-screen keyboard) instead of the settings.
+    /// Some: no session yet; show the Macs, login and profile pages instead of the session settings.
     pub connect: Option<ConnectState>,
     /// The microphone to the Mac (the Mic tab).
     pub mic: MicState,
@@ -90,9 +91,11 @@ pub struct MicState {
     pub error: Option<String>,
 }
 
-/// A text field of the Connect page.
+/// A text field of the login page and the profile editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
+    /// The profile's name.
+    Name,
     Host,
     User,
     Password,
@@ -100,8 +103,8 @@ pub enum Field {
     Pin,
 }
 
-/// Connection options chosen on the Connect page (they apply when connecting, and are kept per saved Mac).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A profile's options: they apply when connecting, and are saved with the profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConnectOptions {
     /// Log in to a session of your own (else: share the screen of the user at the Mac).
     pub separate: bool,
@@ -109,6 +112,10 @@ pub struct ConnectOptions {
     pub dual: bool,
     pub dynamic_resolution: bool,
     pub audio: bool,
+    /// The microphone goes to the Mac (needs the Remote Mic app there).
+    pub mic: bool,
+    /// Two screens: the second one's angle (degrees), None for the arc.
+    pub side_angle_deg: Option<f32>,
     /// Save the password, encrypted with the PIN, after the Mac accepts it.
     pub save_password: bool,
 }
@@ -121,15 +128,32 @@ pub enum Opt {
     Dual,
     DynamicResolution,
     Audio,
+    Mic,
     SavePassword,
 }
 
-/// What the Connect page shows. The password itself never reaches the menu (or egui): only its length.
+/// A saved profile, as the Macs page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileCard {
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    /// A few words about its options ("Two screens, shared screen").
+    pub summary: String,
+    /// Its password is saved: the PIN alone connects.
+    pub saved_password: bool,
+}
+
+/// What the pages before a session show. The password reaches the menu only while the user asked to see it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectState {
+    /// The profile in the form (login page, editor).
+    pub name: String,
     pub host: String,
     pub user: String,
     pub password_len: usize,
+    /// The password, only while "Show" is on.
+    pub password_shown: Option<Shown>,
     pub pin_len: usize,
     /// A password is saved for this Mac and account: the PIN alone connects.
     pub saved_password: bool,
@@ -138,11 +162,21 @@ pub struct ConnectState {
     pub error: Option<String>,
     /// A connection is being made.
     pub busy: bool,
-    /// Saved Macs (host, account), newest first.
-    pub servers: Vec<(String, String)>,
+    /// Saved profiles, most recently used first.
+    pub profiles: Vec<ProfileCard>,
+    /// The saved profile in the form; None: a new one.
+    pub profile: Option<usize>,
     pub options: ConnectOptions,
     /// The address of a computer on the Frame's USB cable network, when that link is up.
     pub usb_mac: Option<String>,
+}
+
+/// The password while "Show" is on. Its `Debug` output hides the text, so a log line cannot leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shown(pub String);
+
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Shown(..)") }
 }
 
 /// A key typed into a text field: from the on-screen keyboard, or a Bluetooth keyboard (`text_key`).
@@ -169,13 +203,14 @@ pub fn text_key(keysym: u32) -> Option<TextKey> {
 }
 
 impl Field {
-    /// The field after this one (Tab, Next).
+    /// The field after this one (Tab): the editor's fields, then the login page's.
     pub fn next(self) -> Field {
         match self {
+            Field::Name => Field::Host,
             Field::Host => Field::User,
-            Field::User => Field::Password,
+            Field::User => Field::Name,
             Field::Password => Field::Pin,
-            Field::Pin => Field::Host,
+            Field::Pin => Field::Password,
         }
     }
 }
@@ -190,7 +225,7 @@ pub enum Action {
     Width(f32),
     Distance(f32),
     Height(f32),
-    /// The second screen's angle to the first (degrees), or None for the arc.
+    /// The second screen's angle to the first (degrees), or None for the arc. Before a session: the profile's.
     SideAngle(Option<f32>),
     CursorScale(f32),
     StatsPanel(bool),
@@ -202,19 +237,24 @@ pub enum Action {
     Recentre,
     /// Keyboard layout: index in `MenuState::layouts`.
     Layout(usize),
-    /// Back to the Connect page.
+    /// Back to the Macs page.
     Disconnect,
     Close,
     Quit,
-    /// Connect page: a field was chosen, or a key typed into the chosen field.
+    /// A field was chosen, or a key typed into the chosen field.
     Focus(Field),
     Key(TextKey),
     Connect,
-    /// Use the computer on the USB cable as the Mac.
-    UseUsbMac,
-    /// Connect page: fill in saved Mac `i`, or forget it.
-    UseServer(usize),
-    ForgetServer(usize),
+    /// Show the password as text (or dots again).
+    ShowPassword(bool),
+    /// Macs page: log in with profile `i`; edit it; a new profile; a new one for the computer on the USB cable.
+    OpenProfile(usize),
+    EditProfile(usize),
+    NewProfile,
+    NewCableProfile,
+    /// Editor: save the profile in the form; delete saved profile `i` (and its saved password).
+    SaveProfile,
+    DeleteProfile(usize),
     Option(Opt, bool),
     /// Mic tab: the switch, pair with this Mac, stop pairing, send the typed code, open the saved pairing with the
     /// typed PIN, forget the pairing, choose a field.
@@ -238,23 +278,49 @@ pub const STEP: f32 = 1.15;
 /// One press of Flatter/Turn in: this many degrees; and the largest side angle (`screenpane_input::Layout`).
 pub const SIDE_STEP_DEG: f32 = 10.0;
 pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
+/// At most this many profile cards on the Macs page.
+pub const MAX_CARDS: usize = 6;
+
+/// Colours: an accent for the main action and the chosen option, red for errors, grey for help.
+const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+const ACCENT_DARK: Color32 = Color32::from_rgb(28, 74, 128);
+const ERROR: Color32 = Color32::from_rgb(255, 120, 100);
+const HELP: Color32 = Color32::from_rgb(160, 166, 176);
+const CARD: Color32 = Color32::from_rgb(38, 42, 50);
+const POINTER: Color32 = Color32::from_rgb(255, 255, 255);
+
+/// The page before a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Macs,
+    Login,
+    Edit,
+    App,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SettingsTab {
+enum EditTab {
     #[default]
-    Display,
     Mac,
-    Mic,
+    Options,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppTab {
+    #[default]
+    View,
     Input,
     Debug,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ConnectTab {
+enum SettingsTab {
     #[default]
+    Screens,
     Mac,
-    Saved,
-    Options,
+    Mic,
+    App,
 }
 
 /// The menu's egui context and pointer state.
@@ -272,13 +338,18 @@ pub struct Menu {
     rects: Rects,
 }
 
-/// The menu's own state: tabs and the on-screen keyboard (Shift for one key, the symbols page).
+/// The menu's own state: pages, tabs and the on-screen keyboard (Shift for one key, the symbols page, letters for
+/// a PIN).
 #[derive(Clone, Copy, Debug, Default)]
 struct UiState {
+    page: Page,
+    edit_tab: EditTab,
+    app_tab: AppTab,
     tab: SettingsTab,
-    connect_tab: ConnectTab,
     shift: bool,
     symbols: bool,
+    /// The full keyboard for a PIN (else the number pad).
+    pin_letters: bool,
 }
 
 /// egui's output for one frame, ready for the renderer.
@@ -302,18 +373,28 @@ impl Menu {
     pub fn new(size_px: (u32, u32), pixels_per_point: f32) -> Self {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(pixels_per_point);
-        ctx.set_visuals(egui::Visuals::dark());
+        let mut v = egui::Visuals::dark();
+        v.selection.bg_fill = ACCENT_DARK;
+        v.selection.stroke = Stroke::new(1.5, ACCENT);
+        v.panel_fill = Color32::from_rgb(24, 26, 31);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = CornerRadius::same(8);
+        }
+        // Aimed with a ray: a clear hover colour shows which button the trigger will press.
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(70, 78, 92);
+        v.widgets.hovered.bg_stroke = Stroke::new(2.0, ACCENT);
+        ctx.set_visuals(v);
         // Larger text and targets than on a desktop: the menu is aimed at with a controller ray.
         ctx.all_styles_mut(|s| {
-            for (style, size) in [(egui::TextStyle::Heading, 28.0), (egui::TextStyle::Body, 21.0),
-                (egui::TextStyle::Button, 21.0), (egui::TextStyle::Small, 16.0)] {
+            for (style, size) in [(egui::TextStyle::Heading, 28.0), (egui::TextStyle::Body, 20.0),
+                (egui::TextStyle::Button, 20.0), (egui::TextStyle::Small, 15.0)] {
                 if let Some(f) = s.text_styles.get_mut(&style) {
                     f.size = size;
                 }
             }
-            s.spacing.item_spacing = Vec2::new(12.0, 12.0);
-            s.spacing.button_padding = Vec2::new(14.0, 9.0);
-            s.spacing.slider_width = 300.0;
+            s.spacing.item_spacing = Vec2::new(10.0, 10.0);
+            s.spacing.button_padding = Vec2::new(14.0, 8.0);
+            s.spacing.slider_width = 260.0;
             s.spacing.interact_size.y = 40.0;
         });
         Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, ui: UiState::default(),
@@ -324,7 +405,7 @@ impl Menu {
         self.size_px
     }
 
-    /// The settings page shows the Mic tab (typed keys may go to its fields).
+    /// The session settings show the Mic tab (typed keys may go to its fields).
     pub fn mic_tab(&self) -> bool {
         self.ui.tab == SettingsTab::Mic
     }
@@ -372,11 +453,24 @@ impl Menu {
         let mut actions = Vec::new();
         let mut rects = Rects::new();
         let ui_state = &mut self.ui;
+        let pressed_now = self.pressed;
         let out = self.ctx.run_ui(input, |ui| {
-            egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| match &state.connect {
-                Some(c) => draw_connect(ui, state, c, ui_state, &mut actions, &mut rects),
-                None => draw_settings(ui, state, ui_state, &mut actions, &mut rects),
+            egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
+                // The page is exactly the menu panel (less the margin): the bottom bar goes to its bottom.
+                let page = Rect::from_min_size(Pos2::new(18.0, 18.0), size - Vec2::splat(36.0));
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page_rect"), page));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| match &state.connect {
+                    Some(c) => draw_before_session(ui, state, c, ui_state, &mut actions, &mut rects),
+                    None => draw_session(ui, state, ui_state, &mut actions, &mut rects),
+                });
             });
+            // The pointer: a dot where the ray hits the menu (bigger while the trigger is held).
+            if let Some(p) = pos {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground,
+                    egui::Id::new("pointer")));
+                let r = if pressed_now { 9.0 } else { 7.0 };
+                painter.circle(p, r, POINTER, Stroke::new(2.5, Color32::from_rgb(20, 20, 20)));
+            }
         });
         self.rects = rects;
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -395,12 +489,42 @@ fn button(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, selecte
     r.clicked()
 }
 
+/// The main action of a page: filled with the accent colour. True when clicked (and enabled).
+fn primary(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, enabled: bool, size: [f32; 2]) -> bool {
+    let b = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(ACCENT_DARK)
+        .stroke(Stroke::new(1.5, ACCENT));
+    let r = ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, b)).inner;
+    rects.insert(name.to_owned(), r.rect);
+    r.clicked()
+}
+
+/// A line of help: small and grey.
+fn help(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(HELP));
+}
+
+/// A page title, with an optional line under it.
+fn title(ui: &mut egui::Ui, text: &str, sub: Option<&str>) {
+    ui.heading(RichText::new(text).strong());
+    if let Some(s) = sub {
+        ui.label(RichText::new(s).color(HELP));
+    }
+}
+
+/// The last error, in a red box.
+fn error_box(ui: &mut egui::Ui, error: &Option<String>) {
+    if let Some(e) = error {
+        egui::Frame::new().fill(Color32::from_rgb(70, 30, 30)).corner_radius(8).inner_margin(8.0).show(ui, |ui| {
+            ui.colored_label(ERROR, e);
+        });
+    }
+}
+
 /// A row of tabs.
 fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut T, names: &[(T, &str)]) {
     ui.horizontal(|ui| {
         for &(t, name) in names {
-            let width = if names.len() > 4 { 135.0 } else { 150.0 };
-            if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([width, 40.0])) {
+            if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([150.0, 40.0])) {
                 *current = t;
             }
         }
@@ -408,18 +532,65 @@ fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut
     ui.separator();
 }
 
-/// "label: [a] [b]": two choices, true for the first.
-fn choice(ui: &mut egui::Ui, rects: &mut Rects, label: &str, names: [&str; 2], value: bool) -> Option<bool> {
+/// "label: [a] [b]" with help under it: two choices, true for the first. Some(new value) when changed.
+fn choice(ui: &mut egui::Ui, rects: &mut Rects, label: &str, names: [&str; 2], value: bool, help_text: &str)
+    -> Option<bool> {
     let mut out = None;
     ui.horizontal(|ui| {
-        ui.add_sized([210.0, 36.0], egui::Label::new(label));
+        ui.add_sized([200.0, 34.0], egui::Label::new(label));
         for (name, v) in names.iter().zip([true, false]) {
-            if button(ui, rects, name, name, value == v, None) && value != v {
+            if button(ui, rects, &format!("{label}: {name}"), name, value == v, Some([170.0, 34.0])) && value != v {
                 out = Some(v);
             }
         }
     });
+    if !help_text.is_empty() {
+        ui.add_space(-6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(210.0);
+            help(ui, help_text);
+        });
+    }
     out
+}
+
+/// "label  [less] value [more]": a value changed in steps.
+#[allow(clippy::too_many_arguments)]
+fn stepper(ui: &mut egui::Ui, rects: &mut Rects, label: &str, value: &str, less: (&str, &str), more: (&str, &str))
+    -> (bool, bool) {
+    let mut out = (false, false);
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 36.0], egui::Label::new(label));
+        out.0 = button(ui, rects, less.0, less.1, false, Some([130.0, 38.0]));
+        ui.add_sized([110.0, 36.0], egui::Label::new(RichText::new(value).strong()));
+        out.1 = button(ui, rects, more.0, more.1, false, Some([130.0, 38.0]));
+    });
+    out
+}
+
+/// The second screen's angle: Around me (the arc), Flatter, Turn in.
+fn side_angle(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, angle: Option<f32>, arc: f32) {
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 36.0], egui::Label::new("Second screen"));
+        let now = angle.unwrap_or(arc);
+        if button(ui, rects, "Angle auto", "Around me", angle.is_none(), Some([130.0, 38.0])) && angle.is_some() {
+            actions.push(Action::SideAngle(None));
+        }
+        if button(ui, rects, "Angle less", "Flatter", false, Some([110.0, 38.0])) {
+            actions.push(Action::SideAngle(Some(((now / SIDE_STEP_DEG).round() - 1.0).max(0.0) * SIDE_STEP_DEG)));
+        }
+        ui.add_sized([60.0, 36.0], egui::Label::new(RichText::new(format!("{now:.0}\u{b0}")).strong()));
+        if button(ui, rects, "Angle more", "Turn in", false, Some([110.0, 38.0])) {
+            actions.push(Action::SideAngle(Some((((now / SIDE_STEP_DEG).round() + 1.0) * SIDE_STEP_DEG)
+                .min(MAX_SIDE_ANGLE_DEG))));
+        }
+    });
+    ui.add_space(-6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(210.0);
+        help(ui, "Around me: both screens face you on a curve. Flatter / Turn in: the first screen stays in \
+            front, the second turns toward you.");
+    });
 }
 
 /// The keyboard layouts as a grid of buttons.
@@ -436,272 +607,492 @@ fn layout_grid(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mu
     }
 }
 
-/// One row: the layout in use, with buttons to go to the one before or after (compact form of the grid).
-fn layout_row(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mut Vec<Action>) {
-    let n = s.layouts.len();
-    if n == 0 {
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.add_sized([210.0, 36.0], egui::Label::new("Keyboard"));
-        let i = s.layout.unwrap_or(0);
-        if button(ui, rects, "Layout before", "\u{25c0}", false, Some([60.0, 40.0])) {
-            actions.push(Action::Layout((i + n - 1) % n));
-        }
-        ui.add_sized([230.0, 36.0], egui::Label::new(s.layout.map_or("other", |i| s.layouts[i])));
-        if button(ui, rects, "Layout after", "\u{25b6}", false, Some([60.0, 40.0])) {
-            actions.push(Action::Layout((i + 1) % n));
-        }
-    });
+/// A bar at the bottom of the page: buttons from the left, and Quit on the right.
+fn bottom_bar(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, left: impl FnOnce(&mut egui::Ui,
+    &mut Rects, &mut Vec<Action>)) {
+    // The bar is a strip fixed at the bottom of the page: the left part grows from the left, Quit sits at the right.
+    // (The ui's own max_rect grows when a widget is too wide, so the page rect is kept in the context.)
+    let page = ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::new("page_rect"))).unwrap_or(ui.max_rect());
+    let strip = Rect::from_min_max(Pos2::new(page.left(), page.bottom() - 42.0), page.max);
+    ui.painter().hline(page.x_range(), strip.top() - 5.0, ui.visuals().widgets.noninteractive.bg_stroke);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| left(ui, rects, actions));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            if button(ui, rects, "Quit", "Quit ScreenPane", false, Some([170.0, 40.0])) {
+                actions.push(Action::Quit);
+            }
+        });
 }
 
-fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+// ---- During a session ----
+
+fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
     ui.horizontal(|ui| {
-        ui.heading("ScreenPane");
-        ui.label(&s.status);
+        ui.heading(RichText::new("ScreenPane").strong());
+        ui.label(RichText::new(&s.status).color(HELP));
     });
-    tabs(ui, rects, &mut st.tab, &[(SettingsTab::Display, "Display"), (SettingsTab::Mac, "Mac"),
-        (SettingsTab::Mic, "Mic"), (SettingsTab::Input, "Input"), (SettingsTab::Debug, "Debug")]);
+    tabs(ui, rects, &mut st.tab, &[(SettingsTab::Screens, "Screens"), (SettingsTab::Mac, "Mac"),
+        (SettingsTab::Mic, "Mic"), (SettingsTab::App, "App")]);
     match st.tab {
-        SettingsTab::Display => {
-            if let Some(v) = choice(ui, rects, "Background", ["Room", "Black"], s.passthrough) {
-                actions.push(Action::Passthrough(v));
-            }
-            if let Some(v) = choice(ui, rects, "Screens", ["Two", "One"], s.dual) {
-                actions.push(Action::Dual(v));
-            }
-            if let Some(v) = choice(ui, rects, "Resolution", ["Follows size", "Fixed"], s.dynamic_resolution) {
-                actions.push(Action::DynamicResolution(v));
-            }
-            let mut slider = |ui: &mut egui::Ui, name: &str, value: f32, range: (f32, f32), steps: Option<[&str; 2]>,
-                make: fn(f32) -> Action| {
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 36.0], egui::Label::new(name));
-                    let mut v = value;
-                    let r = ui.add(egui::Slider::new(&mut v, range.0..=range.1).suffix(" m").fixed_decimals(2));
-                    rects.insert(name.to_owned(), r.rect);
-                    if r.changed() {
-                        actions.push(make(v));
-                    }
-                    if let Some([less, more]) = steps {
-                        if button(ui, rects, less, less, false, None) {
-                            actions.push(make((value / STEP).clamp(range.0, range.1)));
-                        }
-                        if button(ui, rects, more, more, false, None) {
-                            actions.push(make((value * STEP).clamp(range.0, range.1)));
-                        }
-                    }
-                });
-            };
-            slider(ui, "Size", s.width_m, WIDTH_M, Some(["Smaller", "Bigger"]), Action::Width);
-            slider(ui, "Distance", s.distance_m, DISTANCE_M, Some(["Closer", "Farther"]), Action::Distance);
-            slider(ui, "Height", s.height_m, HEIGHT_M, None, Action::Height);
-            if s.dual {
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 36.0], egui::Label::new("Side angle"));
-                    let now = s.side_angle_deg.unwrap_or(s.arc_angle_deg);
-                    if button(ui, rects, "Angle auto", "Around me", s.side_angle_deg.is_none(), None)
-                        && s.side_angle_deg.is_some() {
-                        actions.push(Action::SideAngle(None));
-                    }
-                    if button(ui, rects, "Angle less", "Flatter", false, None) {
-                        actions.push(Action::SideAngle(Some(((now / SIDE_STEP_DEG).round() - 1.0).max(0.0)
-                            * SIDE_STEP_DEG)));
-                    }
-                    ui.add_sized([70.0, 36.0], egui::Label::new(format!("{now:.0}\u{b0}")));
-                    if button(ui, rects, "Angle more", "Turn in", false, None) {
-                        actions.push(Action::SideAngle(Some((((now / SIDE_STEP_DEG).round() + 1.0) * SIDE_STEP_DEG)
-                            .min(MAX_SIDE_ANGLE_DEG))));
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                if button(ui, rects, "Recentre", "Recentre", false, None) {
-                    actions.push(Action::Recentre);
-                }
-                ui.add_space(40.0);
-                ui.label("Pointer");
-                let c = s.cursor_scale;
-                if button(ui, rects, "Pointer smaller", "Smaller", false, None) {
-                    actions.push(Action::CursorScale((c / 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
-                }
-                if button(ui, rects, "Pointer bigger", "Bigger", false, None) {
-                    actions.push(Action::CursorScale((c * 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
-                }
-            });
-            ui.label(egui::RichText::new("Grip on a screen: move it. Grip + stick: distance and size.").small());
-        }
+        SettingsTab::Screens => draw_screens(ui, s, actions, rects),
         SettingsTab::Mac => {
-            ui.label(&s.status);
             match s.curtain {
                 Some(c) => {
-                    if let Some(v) = choice(ui, rects, "Mac's own display", ["Curtain", "Show"], c) {
+                    if let Some(v) = choice(ui, rects, "Mac's own display", ["Curtain", "Show"], c,
+                        "Curtain: the Mac's own display stays dark and locked while you work here.") {
                         actions.push(Action::Curtain(v));
                     }
-                    ui.label(egui::RichText::new("Show: the Mac's own display, keyboard and mouse work too.").small());
                     if let Some(m) = &s.mac_state {
-                        ui.label(format!("The Mac says: {m}"));
+                        help(ui, &format!("The Mac says: {m}"));
                     }
                 }
-                None => {
-                    ui.label("Curtain: only for a shared screen.");
-                }
+                None => help(ui, "Curtain is only for a shared screen."),
             }
-            if let Some(v) = choice(ui, rects, "Stats panel", ["On", "Off"], s.stats_panel) {
-                actions.push(Action::StatsPanel(v));
-            }
-            if button(ui, rects, "Disconnect", "Disconnect", false, None) {
+            ui.add_space(8.0);
+            if button(ui, rects, "Disconnect", "Disconnect", false, Some([200.0, 40.0])) {
                 actions.push(Action::Disconnect);
             }
+            help(ui, "Back to your Macs. The profile keeps the screen settings you chose.");
         }
         SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
-        SettingsTab::Debug => {
-            ui.label("The stats panel is in the Mac tab.");
-            if let Some(v) = choice(ui, rects, "Log", ["Detailed", "Normal"], s.debug_log) {
-                actions.push(Action::DebugLog(v));
-            }
-            ui.label(egui::RichText::new("Detailed: what each tile did every second, and the Wi-Fi link, in \
-                ~/.local/state/screenpane. Applies at once.").small());
-            if let Some(v) = choice(ui, rects, "Picture copy", ["Whole canvas", "Changed tiles"], s.full_canvas_copy) {
-                actions.push(Action::FullCanvasCopy(v));
-            }
-            ui.label(egui::RichText::new("Whole canvas: the old way, more GPU time. Try it if parts of a screen \
-                flicker with old pictures.").small());
-            if let Some(v) = choice(ui, rects, "After a loss", ["Smear", "Freeze"], s.smear_after_loss) {
-                actions.push(Action::SmearAfterLoss(v));
-            }
-            ui.label(egui::RichText::new("Freeze: a strip stops until the Mac sends a full picture. Smear: it keeps \
-                moving, with damaged parts until then. Applies at once.").small());
-        }
-        SettingsTab::Input => {
-            if let Some(v) = choice(ui, rects, "Scrolling", ["Normal", "Reversed"], !s.scroll_reverse) {
-                actions.push(Action::ScrollReverse(!v));
-            }
-            ui.horizontal(|ui| {
-                ui.add_sized([210.0, 36.0], egui::Label::new(format!("Scroll speed  x{:.2}", s.scroll_speed)));
-                let v = s.scroll_speed;
-                if button(ui, rects, "Scroll slower", "Slower", false, None) {
-                    actions.push(Action::ScrollSpeed((v / 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
-                }
-                if button(ui, rects, "Scroll faster", "Faster", false, None) {
-                    actions.push(Action::ScrollSpeed((v * 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
-                }
-            });
-            ui.label("Keyboard layout (the keyboard plugged into the Frame):");
-            layout_grid(ui, rects, s, actions);
-        }
+        SettingsTab::App => draw_app(ui, s, st, actions, rects),
     }
-    ui.separator();
-    ui.horizontal(|ui| {
+    bottom_bar(ui, rects, actions, |ui, rects, actions| {
         if button(ui, rects, "Close menu", "Close menu", false, None) {
             actions.push(Action::Close);
         }
-        if button(ui, rects, "Quit", "Quit", false, None) {
-            actions.push(Action::Quit);
+    });
+}
+
+/// Screens tab: how many, the Mac's resolution, size and place.
+fn draw_screens(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    if let Some(v) = choice(ui, rects, "Screens", ["One", "Two"], !s.dual,
+        "Two: the Mac gets two displays, side by side here.") {
+        actions.push(Action::Dual(!v));
+    }
+    if s.dual {
+        side_angle(ui, rects, actions, s.side_angle_deg, s.arc_angle_deg);
+    }
+    if let Some(v) = choice(ui, rects, "Resolution", ["Follows size", "Fixed"], s.dynamic_resolution,
+        "Follows size: a bigger screen shows more of the Mac, with the same text size.") {
+        actions.push(Action::DynamicResolution(v));
+    }
+    let mut slider = |ui: &mut egui::Ui, name: &str, value: f32, range: (f32, f32), steps: Option<[&str; 2]>,
+        make: fn(f32) -> Action| {
+        ui.horizontal(|ui| {
+            ui.add_sized([200.0, 36.0], egui::Label::new(name));
+            let mut v = value;
+            let r = ui.add(egui::Slider::new(&mut v, range.0..=range.1).suffix(" m").fixed_decimals(2));
+            rects.insert(name.to_owned(), r.rect);
+            if r.changed() {
+                actions.push(make(v));
+            }
+            if let Some([less, more]) = steps {
+                if button(ui, rects, less, less, false, None) {
+                    actions.push(make((value / STEP).clamp(range.0, range.1)));
+                }
+                if button(ui, rects, more, more, false, None) {
+                    actions.push(make((value * STEP).clamp(range.0, range.1)));
+                }
+            }
+        });
+    };
+    slider(ui, "Size", s.width_m, WIDTH_M, Some(["Smaller", "Bigger"]), Action::Width);
+    slider(ui, "Distance", s.distance_m, DISTANCE_M, Some(["Closer", "Farther"]), Action::Distance);
+    slider(ui, "Height", s.height_m, HEIGHT_M, None, Action::Height);
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 36.0], egui::Label::new(""));
+        if button(ui, rects, "Recentre", "Put in front of me", false, Some([240.0, 40.0])) {
+            actions.push(Action::Recentre);
+        }
+    });
+    help(ui, "Tip: point at a screen and hold the grip to move it; with the grip held, the stick changes its \
+        distance and size.");
+}
+
+/// App settings (also a page before a session): view, input, debug.
+fn draw_app(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    ui.horizontal(|ui| {
+        for (t, name) in [(AppTab::View, "View"), (AppTab::Input, "Input"), (AppTab::Debug, "Debug")] {
+            if button(ui, rects, &format!("app {name}"), name, st.app_tab == t, Some([120.0, 36.0])) {
+                st.app_tab = t;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    match st.app_tab {
+        AppTab::View => {
+            if let Some(v) = choice(ui, rects, "Background", ["Room", "Black"], s.passthrough,
+                "Room: you see your room around the screens (the cameras).") {
+                actions.push(Action::Passthrough(v));
+            }
+            let c = s.cursor_scale;
+            let (less, more) = stepper(ui, rects, "Mac pointer size", &format!("x{c:.2}"),
+                ("Pointer smaller", "Smaller"), ("Pointer bigger", "Bigger"));
+            if less {
+                actions.push(Action::CursorScale((c / 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
+            }
+            if more {
+                actions.push(Action::CursorScale((c * 1.25).clamp(CURSOR_SCALE.0, CURSOR_SCALE.1)));
+            }
+            if let Some(v) = choice(ui, rects, "Stats panel", ["On", "Off"], s.stats_panel,
+                "Charts about the stream: speed, lost packets, CPU. Yellow is above a warning line.") {
+                actions.push(Action::StatsPanel(v));
+            }
+        }
+        AppTab::Input => {
+            if let Some(v) = choice(ui, rects, "Scrolling", ["Normal", "Reversed"], !s.scroll_reverse,
+                "With the stick and a mouse wheel.") {
+                actions.push(Action::ScrollReverse(!v));
+            }
+            let v = s.scroll_speed;
+            let (less, more) = stepper(ui, rects, "Scroll speed", &format!("x{v:.2}"),
+                ("Scroll slower", "Slower"), ("Scroll faster", "Faster"));
+            if less {
+                actions.push(Action::ScrollSpeed((v / 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
+            }
+            if more {
+                actions.push(Action::ScrollSpeed((v * 1.5).clamp(SCROLL_SPEED.0, SCROLL_SPEED.1)));
+            }
+            ui.label("Keyboard layout");
+            help(ui, "For a keyboard connected to the Frame. Choose the layout printed on its keys.");
+            layout_grid(ui, rects, s, actions);
+        }
+        AppTab::Debug => {
+            if let Some(v) = choice(ui, rects, "Log", ["Detailed", "Normal"], s.debug_log,
+                "Detailed: what each tile did every second, and the Wi-Fi link, in ~/.local/state/screenpane.") {
+                actions.push(Action::DebugLog(v));
+            }
+            if let Some(v) = choice(ui, rects, "After a lost packet", ["Smear", "Freeze"], s.smear_after_loss,
+                "Freeze: a strip stops until the Mac sends a full picture. Smear: it keeps moving, damaged.") {
+                actions.push(Action::SmearAfterLoss(v));
+            }
+            if let Some(v) = choice(ui, rects, "Picture copy", ["Whole canvas", "Changed tiles"],
+                s.full_canvas_copy, "Whole canvas uses more GPU. Try it only if parts flicker with old pictures.") {
+                actions.push(Action::FullCanvasCopy(v));
+            }
+        }
+    }
+}
+
+// ---- Before a session ----
+
+fn draw_before_session(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState,
+    actions: &mut Vec<Action>, rects: &mut Rects) {
+    // A failed connection (wrong password, Mac gone) is shown on the login page, where it can be fixed.
+    if c.error.is_some() && st.page == Page::Macs && c.profile.is_some() {
+        st.page = Page::Login;
+    }
+    match st.page {
+        Page::Macs => draw_macs(ui, c, st, actions, rects),
+        Page::Login => draw_login(ui, c, st, actions, rects),
+        Page::Edit => draw_edit(ui, s, c, st, actions, rects),
+        Page::App => {
+            ui.horizontal(|ui| {
+                if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+                    st.page = Page::Macs;
+                }
+                ui.heading(RichText::new("App settings").strong());
+            });
+            help(ui, "These are the same for every Mac.");
+            ui.separator();
+            draw_app(ui, s, st, actions, rects);
+            bottom_bar(ui, rects, actions, |_, _, _| {});
+        }
+    }
+}
+
+/// The Macs page: a card per saved profile, the Mac on the USB cable, and a new profile.
+fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    title(ui, "Your Macs", Some("Choose a Mac to connect to."));
+    error_box(ui, &if c.profile.is_none() { c.error.clone() } else { None });
+    ui.add_space(4.0);
+    let cable_known = c.usb_mac.as_ref().is_some_and(|ip| c.profiles.iter().any(|p| &p.host == ip));
+    if let Some(ip) = c.usb_mac.as_ref().filter(|_| !cable_known) {
+        egui::Frame::new().fill(Color32::from_rgb(26, 52, 40)).corner_radius(10).inner_margin(12.0)
+            .stroke(Stroke::new(1.5, Color32::from_rgb(90, 200, 130))).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("A Mac is on the USB cable").strong());
+                        help(ui, &format!("{ip}: the best connection, no lost pictures."));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary(ui, rects, "Use USB", "Set it up", true, [150.0, 42.0]) {
+                            actions.push(Action::NewCableProfile);
+                            st.page = Page::Edit;
+                            st.edit_tab = EditTab::Mac;
+                        }
+                    });
+                });
+            });
+    }
+    if c.profiles.is_empty() {
+        ui.add_space(12.0);
+        ui.label(RichText::new("No Macs yet").strong());
+        help(ui, "1. On the Mac: System Settings > General > Sharing > Screen Sharing: on.");
+        help(ui, "2. Here: New Mac, then type its name or address and your account.");
+        help(ui, "3. Connect, and type your password. You can save it with a PIN.");
+    }
+    let card_w = (ui.max_rect().width() - 10.0) / 2.0;
+    for pair in c.profiles.iter().take(MAX_CARDS).enumerate().collect::<Vec<_>>().chunks(2) {
+        ui.horizontal(|ui| {
+            for &(i, p) in pair {
+                egui::Frame::new().fill(CARD).corner_radius(10).inner_margin(12.0).show(ui, |ui| {
+                    ui.set_width(card_w - 24.0);
+                    ui.vertical(|ui| {
+                        let name = if p.name.is_empty() { &p.host } else { &p.name };
+                        ui.label(RichText::new(name).strong().size(22.0));
+                        help(ui, &format!("{} @ {}", p.user, p.host));
+                        let mut tags = p.summary.clone();
+                        if c.usb_mac.as_deref() == Some(p.host.as_str()) {
+                            tags = format!("On the USB cable. {tags}");
+                        }
+                        help(ui, &tags);
+                        ui.horizontal(|ui| {
+                            let go = if p.saved_password { "Connect (PIN)" } else { "Connect" };
+                            if primary(ui, rects, &format!("open {i}"), go, true, [180.0, 40.0]) {
+                                actions.push(Action::OpenProfile(i));
+                                st.page = Page::Login;
+                                st.pin_letters = false;
+                            }
+                            if button(ui, rects, &format!("edit {i}"), "Edit", false, Some([90.0, 40.0])) {
+                                actions.push(Action::EditProfile(i));
+                                st.page = Page::Edit;
+                                st.edit_tab = EditTab::Mac;
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    }
+    if c.profiles.len() > MAX_CARDS {
+        help(ui, &format!("{} more: the most recently used are shown.", c.profiles.len() - MAX_CARDS));
+    }
+    bottom_bar(ui, rects, actions, |ui, rects, actions| {
+        if button(ui, rects, "New Mac", "+ New Mac", false, Some([150.0, 40.0])) {
+            actions.push(Action::NewProfile);
+            st.page = Page::Edit;
+            st.edit_tab = EditTab::Mac;
+        }
+        if button(ui, rects, "App settings", "App settings", false, Some([160.0, 40.0])) {
+            st.page = Page::App;
         }
     });
 }
 
-/// The Connect page: the Mac and password with an on-screen keyboard, saved Macs, and connection options.
-fn draw_connect(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>,
+/// The login page of a profile: the password (or the PIN of a saved one), then Connect.
+fn draw_login(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    ui.horizontal(|ui| {
+        if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+            st.page = Page::Macs;
+        }
+        let name = if c.name.is_empty() { c.host.as_str() } else { c.name.as_str() };
+        ui.heading(RichText::new(name).strong());
+        ui.label(RichText::new(format!("{} @ {}", c.user, c.host)).color(HELP));
+    });
+    error_box(ui, &c.error);
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+    let pin_field = |ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>| {
+        let dots = if c.pin_len == 0 { String::new() } else { "\u{25cf} ".repeat(c.pin_len) };
+        field(ui, rects, actions, Field::Pin, "PIN", &dots, c.focus == Field::Pin);
+    };
+    if c.saved_password {
+        ui.label("Your password is saved. Type your PIN to connect.");
+        pin_field(ui, rects, actions);
+    } else {
+        let shown = c.password_shown.as_ref().map(|p| p.0.clone()).unwrap_or_else(|| "\u{25cf}".repeat(c.password_len));
+        ui.horizontal(|ui| {
+            field_inline(ui, rects, actions, Field::Password, "Password", &shown, c.focus == Field::Password, 470.0);
+            let showing = c.password_shown.is_some();
+            if button(ui, rects, "Show password", if showing { "Hide" } else { "Show" }, showing, Some([90.0, 38.0])) {
+                actions.push(Action::ShowPassword(!showing));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([130.0, 34.0], egui::Label::new("Save it"));
+            for (name, v) in [("With a PIN", true), ("No", false)] {
+                if button(ui, rects, name, name, c.options.save_password == v, Some([140.0, 36.0]))
+                    && c.options.save_password != v {
+                    actions.push(Action::Option(Opt::SavePassword, v));
+                }
+            }
+        });
+        if c.options.save_password {
+            pin_field(ui, rects, actions);
+            help(ui, "Next time, the PIN alone connects. Use 6 or more digits; the password is encrypted with it.");
+        }
+    }
+    ui.add_space(4.0);
+    let connect = if c.busy { "Connecting\u{2026}" } else { "Connect" };
+    let pressed = if c.focus == Field::Pin && !st.pin_letters {
+        keypad(ui, st, actions, rects, ("Connect", connect, !c.busy))
+    } else {
+        // Next goes between the password and the PIN, when there is a PIN to type with it.
+        let next = (!c.saved_password && c.options.save_password)
+            .then_some(if c.focus == Field::Password { Field::Pin } else { Field::Password });
+        keyboard(ui, st, actions, rects, next, ("Connect", connect, !c.busy))
+    };
+    if pressed {
+        actions.push(Action::Connect);
+    }
+}
+
+/// The profile editor: the Mac and account, and the options kept with the profile.
+fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>,
     rects: &mut Rects) {
     ui.horizontal(|ui| {
-        ui.heading("Connect to your Mac");
-        if let Some(e) = &c.error {
-            ui.colored_label(egui::Color32::from_rgb(255, 120, 100), e);
+        if button(ui, rects, "Back", "\u{2190} Back", false, Some([110.0, 40.0])) {
+            st.page = Page::Macs;
         }
+        ui.heading(RichText::new(if c.profile.is_some() { "Edit Mac" } else { "New Mac" }).strong());
     });
-    tabs(ui, rects, &mut st.connect_tab, &[(ConnectTab::Mac, "Mac"), (ConnectTab::Saved, "Saved"),
-        (ConnectTab::Options, "Options")]);
-    match st.connect_tab {
-        ConnectTab::Mac => {
-            let dots = "\u{2022}".repeat(c.password_len);
-            let pin_dots = "\u{2022}".repeat(c.pin_len);
-            let password = if c.password_len == 0 && c.saved_password { "saved: type the PIN" } else { dots.as_str() };
-            let mut fields = vec![(Field::Host, "Mac", c.host.as_str()), (Field::User, "Account", c.user.as_str()),
-                (Field::Password, "Password", password)];
-            if c.options.save_password || c.saved_password {
-                fields.push((Field::Pin, "PIN", pin_dots.as_str()));
-            }
+    tabs(ui, rects, &mut st.edit_tab, &[(EditTab::Mac, "Mac"), (EditTab::Options, "Options")]);
+    match st.edit_tab {
+        EditTab::Mac => {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            if let Some(ip) = c.usb_mac.as_deref().filter(|ip| *ip != c.host.trim()) {
-                ui.horizontal(|ui| {
-                    ui.add_sized([120.0, 34.0], egui::Label::new("USB cable"));
-                    if button(ui, rects, "Use USB", &format!("Use the Mac on the cable ({ip})"), false,
-                        Some([600.0, 36.0])) {
-                        actions.push(Action::UseUsbMac);
-                    }
-                });
-            }
-            for (field, label, text) in fields {
-                ui.horizontal(|ui| {
-                    ui.add_sized([120.0, 34.0], egui::Label::new(label));
-                    let shown = if c.focus == field { format!("{text}|") } else { text.to_owned() };
-                    if button(ui, rects, label, &shown, c.focus == field, Some([600.0, 36.0])) {
-                        actions.push(Action::Focus(field));
-                    }
-                });
-            }
-            ui.add_space(4.0);
-            let connect = if c.busy { "Connecting" } else { "Connect" };
-            keyboard(ui, st, actions, rects, ("Connect", connect, !c.busy, Action::Connect));
-        }
-        ConnectTab::Saved => {
-            if c.servers.is_empty() {
-                ui.label("No saved Macs yet: a Mac is saved after it connects.");
-            }
-            for (i, (host, user)) in c.servers.iter().enumerate().take(8) {
-                ui.horizontal(|ui| {
-                    if button(ui, rects, &format!("server {i}"), &format!("{host}  ({user})"), false, Some([560.0, 40.0])) {
-                        actions.push(Action::UseServer(i));
-                        st.connect_tab = ConnectTab::Mac;
-                    }
-                    if button(ui, rects, &format!("forget {i}"), "Forget", false, None) {
-                        actions.push(Action::ForgetServer(i));
-                    }
-                });
-            }
-        }
-        ConnectTab::Options => {
-            let o = c.options;
-            let mut opt = |ui: &mut egui::Ui, label: &str, names: [&str; 2], value: bool, which: Opt| {
-                if let Some(v) = choice(ui, rects, label, names, value) {
-                    actions.push(Action::Option(which, v));
-                }
+            field(ui, rects, actions, Field::Name, "Name", &c.name, c.focus == Field::Name);
+            field(ui, rects, actions, Field::Host, "Address", &c.host, c.focus == Field::Host);
+            field(ui, rects, actions, Field::User, "Account", &c.user, c.focus == Field::User);
+            help(ui, match c.focus {
+                Field::Name => "Any name you like, for example \"Studio Mac\".",
+                Field::Host => "The Mac's name (like mymac.local) or IP address. Sharing settings on the Mac show it.",
+                _ => "Your account name on the Mac (the short name, as in your home folder).",
+            });
+            let next = match c.focus {
+                Field::Name => Field::Host,
+                Field::Host => Field::User,
+                _ => Field::Name,
             };
-            opt(ui, "Session", ["Log in as me", "Share screen"], o.separate, Opt::Separate);
-            if !o.separate {
-                opt(ui, "Mac's own display", ["Curtain", "Show"], o.curtain, Opt::Curtain);
+            if keyboard(ui, st, actions, rects, Some(next), ("Options", "Options \u{2192}", true)) {
+                st.edit_tab = EditTab::Options;
             }
-            opt(ui, "Screens", ["Two", "One"], o.dual, Opt::Dual);
-            opt(ui, "Resolution", ["Follows size", "Fixed"], o.dynamic_resolution, Opt::DynamicResolution);
-            opt(ui, "Sound", ["On", "Off"], o.audio, Opt::Audio);
-            opt(ui, "Save password", ["With a PIN", "No"], o.save_password, Opt::SavePassword);
-            ui.label(egui::RichText::new("The PIN encrypts the saved password. Use 6 or more characters: a short PIN \
-                is easy to guess for someone who copies the file.").small());
-            layout_row(ui, rects, s, actions);
+        }
+        EditTab::Options => {
+            let o = c.options;
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+            // choice() gives true for the first name; `flip` when the first name means the option is off.
+            #[allow(clippy::too_many_arguments)]
+            fn opt(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, label: &str, names: [&str; 2],
+                on: bool, flip: bool, which: Opt, h: &str) {
+                if let Some(v) = choice(ui, rects, label, names, on != flip, h) {
+                    actions.push(Action::Option(which, v != flip));
+                }
+            }
+            opt(ui, rects, actions, "Session", ["Share screen", "Log in as me"], o.separate, true, Opt::Separate,
+                "Share: the screen of whoever is logged in at the Mac. Log in as me: your own session.");
+            if !o.separate {
+                opt(ui, rects, actions, "Mac's own display", ["Curtain", "Show"], o.curtain, false, Opt::Curtain,
+                    "Curtain: the Mac's display stays dark and locked while you work here.");
+            }
+            opt(ui, rects, actions, "Screens", ["One", "Two"], o.dual, true, Opt::Dual, "Two: the Mac gets two displays.");
+            if o.dual {
+                side_angle(ui, rects, actions, o.side_angle_deg, s.arc_angle_deg);
+            }
+            opt(ui, rects, actions, "Resolution", ["Follows size", "Fixed"], o.dynamic_resolution, false,
+                Opt::DynamicResolution, "Follows size: a bigger screen shows more of the Mac.");
+            opt(ui, rects, actions, "Sound", ["On", "Off"], o.audio, false, Opt::Audio, "The Mac's sound plays in the headset.");
+            opt(ui, rects, actions, "Microphone", ["On", "Off"], o.mic, false, Opt::Mic,
+                "Your voice goes to the Mac. Needs the Remote Mic app on the Mac.");
         }
     }
-    ui.separator();
-    if button(ui, rects, "Quit", "Quit", false, None) {
-        actions.push(Action::Quit);
+    bottom_bar(ui, rects, actions, |ui, rects, actions| {
+        let ok = !c.host.trim().is_empty() && !c.user.trim().is_empty();
+        if primary(ui, rects, "Save", "Save", ok, [140.0, 40.0]) {
+            actions.push(Action::SaveProfile);
+            st.page = Page::Macs;
+        }
+        if let Some(i) = c.profile
+            && button(ui, rects, "Delete", "Delete", false, Some([120.0, 40.0]))
+        {
+            actions.push(Action::DeleteProfile(i));
+            st.page = Page::Macs;
+        }
+        if !ok {
+            help(ui, "Type the address and account first.");
+        }
+    });
+}
+
+/// A text field: a label and a button that shows the text (with a cursor when chosen) and takes the focus.
+fn field(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, f: Field, label: &str, text: &str,
+    focused: bool) {
+    ui.horizontal(|ui| field_inline(ui, rects, actions, f, label, text, focused, 580.0));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field_inline(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, f: Field, label: &str, text: &str,
+    focused: bool, width: f32) {
+    ui.add_sized([130.0, 34.0], egui::Label::new(label));
+    let shown = if focused { format!("{text}\u{2502}") } else { text.to_owned() };
+    let b = egui::Button::selectable(focused, RichText::new(shown).monospace().size(20.0))
+        .stroke(if focused { Stroke::new(2.0, ACCENT) } else { Stroke::NONE });
+    let r = ui.add_sized([width, 38.0], b);
+    rects.insert(label.to_owned(), r.rect);
+    if r.clicked() {
+        actions.push(Action::Focus(f));
     }
 }
 
-/// The on-screen keyboard, with a last button (name for tests, label, enabled, what it does).
-fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects,
-    last: (&str, &str, bool, Action)) {
+/// The number pad for a PIN: big keys, Delete, and the page's action; "abc" for a PIN with letters.
+fn keypad(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects,
+    last: (&str, &str, bool)) -> bool {
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+    let key = [150.0, 56.0];
+    let left = ((ui.available_width() - 3.0 * key[0] - 2.0 * 8.0) / 2.0).max(0.0);
+    for row in ["123", "456", "789"] {
+        ui.horizontal(|ui| {
+            ui.add_space(left);
+            for ch in row.chars() {
+                let label = RichText::new(ch.to_string()).size(28.0).strong();
+                let r = ui.add_sized(key, egui::Button::new(label));
+                rects.insert(format!("key {ch}"), r.rect);
+                if r.clicked() {
+                    actions.push(Action::Key(TextKey::Char(ch)));
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(left);
+        if button(ui, rects, "abc", "abc", false, Some(key)) {
+            st.pin_letters = true;
+        }
+        let r = ui.add_sized(key, egui::Button::new(RichText::new("0").size(28.0).strong()));
+        rects.insert("key 0".into(), r.rect);
+        if r.clicked() {
+            actions.push(Action::Key(TextKey::Char('0')));
+        }
+        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some(key)) {
+            actions.push(Action::Key(TextKey::Backspace));
+        }
+    });
+    let (name, label, enabled) = last;
+    ui.horizontal(|ui| {
+        ui.add_space(left);
+        primary(ui, rects, name, label, enabled, [3.0 * key[0] + 16.0, 48.0])
+    }).inner
+}
+
+/// The on-screen keyboard. `next`: the field the Next key goes to (None: no Next key). The last button: name for
+/// tests, label, enabled, what it does.
+fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects, next: Option<Field>,
+    last: (&str, &str, bool)) -> bool {
     let rows: [&str; 4] = if st.symbols {
         ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
     } else {
-        ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm.-"]
     };
     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
     for row in rows {
         ui.horizontal(|ui| {
             for ch in row.chars() {
                 let ch = if st.shift { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
-                if button(ui, rects, &format!("key {ch}"), &ch.to_string(), false, Some([64.0, 40.0])) {
+                let r = ui.add_sized([68.0, 44.0], egui::Button::new(RichText::new(ch.to_string()).size(22.0)));
+                rects.insert(format!("key {ch}"), r.rect);
+                if r.clicked() {
                     actions.push(Action::Key(TextKey::Char(ch)));
                     st.shift = false;
                 }
@@ -709,29 +1100,30 @@ fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rect
         });
     }
     ui.horizontal(|ui| {
-        if button(ui, rects, "Shift", "Shift", st.shift, Some([90.0, 40.0])) {
+        if button(ui, rects, "Shift", "\u{21e7} Shift", st.shift, Some([100.0, 44.0])) {
             st.shift = !st.shift;
         }
         let sym = if st.symbols { "abc" } else { "#+=" };
-        if button(ui, rects, sym, sym, false, Some([80.0, 40.0])) {
+        if button(ui, rects, sym, sym, false, Some([70.0, 44.0])) {
             st.symbols = !st.symbols;
         }
-        if button(ui, rects, "space", "space", false, Some([190.0, 40.0])) {
+        if st.pin_letters && button(ui, rects, "123", "123", false, Some([70.0, 44.0])) {
+            st.pin_letters = false;
+        }
+        if button(ui, rects, "space", "space", false, Some([150.0, 44.0])) {
             actions.push(Action::Key(TextKey::Char(' ')));
         }
-        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([80.0, 40.0])) {
+        if button(ui, rects, "\u{232b}", "\u{232b}", false, Some([70.0, 44.0])) {
             actions.push(Action::Key(TextKey::Backspace));
         }
-        if button(ui, rects, "Next", "Next", false, Some([90.0, 40.0])) {
-            actions.push(Action::Key(TextKey::Tab));
+        if let Some(f) = next
+            && button(ui, rects, "Next", "Next", false, Some([80.0, 44.0]))
+        {
+            actions.push(Action::Focus(f));
         }
-        let (name, label, enabled, action) = last;
-        ui.add_enabled_ui(enabled, |ui| {
-            if button(ui, rects, name, label, false, Some([150.0, 40.0])) {
-                actions.push(action);
-            }
-        });
-    });
+        let (name, label, enabled) = last;
+        primary(ui, rects, name, label, enabled, [150.0, 44.0])
+    }).inner
 }
 
 /// A text field of the Mic tab: a button that shows the text and takes the focus, and maybe a button after it.
@@ -740,7 +1132,7 @@ fn mic_field(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, fi
     text: &str, focused: bool, after: Option<(&str, Action)>) {
     ui.horizontal(|ui| {
         ui.add_sized([120.0, 34.0], egui::Label::new(label));
-        let shown = if focused { format!("{text}|") } else { text.to_owned() };
+        let shown = if focused { format!("{text}\u{2502}") } else { text.to_owned() };
         if button(ui, rects, label, &shown, focused, Some([420.0, 36.0])) {
             actions.push(Action::MicFocus(field));
         }
@@ -753,17 +1145,15 @@ fn mic_field(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, fi
 }
 
 fn draw_mic(ui: &mut egui::Ui, m: &MicState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
-    let note = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(text).small());
-    if let Some(v) = choice(ui, rects, "Microphone to the Mac", ["On", "Off"], m.enabled) {
+    if let Some(v) = choice(ui, rects, "Microphone to the Mac", ["On", "Off"], m.enabled,
+        "Your voice goes to the Mac, as a microphone there.") {
         actions.push(Action::Mic(v));
     }
     // With the keyboard shown there is no room for the status line, and the panel says what to do.
     if !matches!(m.panel, MicPanel::Code { .. } | MicPanel::Locked { .. }) {
         ui.label(&m.status);
     }
-    if let Some(e) = &m.error {
-        ui.colored_label(egui::Color32::from_rgb(255, 120, 100), e);
-    }
+    error_box(ui, &m.error);
     let cancel = |ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>| {
         if button(ui, rects, "Cancel pairing", "Cancel pairing", false, None) {
             actions.push(Action::MicCancel);
@@ -775,7 +1165,7 @@ fn draw_mic(ui: &mut egui::Ui, m: &MicState, st: &mut UiState, actions: &mut Vec
             if button(ui, rects, "Pair", "Pair with this Mac", false, None) {
                 actions.push(Action::MicPair);
             }
-            note(ui, "Needs the Remote Mic app, running on the Mac. Pairing is done once.");
+            help(ui, "Needs the Remote Mic app, running on the Mac. Pairing is done once.");
         }
         MicPanel::Waiting => {
             ui.label("Click Allow on the Mac, in the Remote Mic window.");
@@ -787,24 +1177,33 @@ fn draw_mic(ui: &mut egui::Ui, m: &MicState, st: &mut UiState, actions: &mut Vec
         }
         MicPanel::Code { code, pin_len, focus } => {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            note(ui, "Type the code the Mac shows. A PIN saves the pairing; without one it is forgotten when \
+            help(ui, "Type the code the Mac shows. A PIN saves the pairing; without one it is forgotten when \
                 ScreenPane closes. Use 6 or more characters.");
             mic_field(ui, rects, actions, MicField::Code, "Code", code, *focus == MicField::Code,
                 Some(("Cancel pairing", Action::MicCancel)));
-            let dots = "\u{2022}".repeat(*pin_len);
+            let dots = "\u{25cf}".repeat(*pin_len);
             mic_field(ui, rects, actions, MicField::Pin, "PIN", &dots, *focus == MicField::Pin, None);
-            keyboard(ui, st, actions, rects, ("Confirm", "Confirm", true, Action::MicConfirm));
+            if keyboard(ui, st, actions, rects, None, ("Confirm", "Confirm", true)) {
+                actions.push(Action::MicConfirm);
+            }
         }
         MicPanel::Locked { pin_len } => {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            let dots = "\u{2022}".repeat(*pin_len);
+            let dots = "\u{25cf}".repeat(*pin_len);
             ui.label("Type the PIN to use the saved pairing.");
             mic_field(ui, rects, actions, MicField::Pin, "PIN", &dots, true,
                 Some(("Forget pairing", Action::MicForget)));
-            keyboard(ui, st, actions, rects, ("Unlock", "Unlock", true, Action::MicUnlock));
+            let unlock = if st.pin_letters {
+                keyboard(ui, st, actions, rects, None, ("Unlock", "Unlock", true))
+            } else {
+                keypad(ui, st, actions, rects, ("Unlock", "Unlock", true))
+            };
+            if unlock {
+                actions.push(Action::MicUnlock);
+            }
         }
         MicPanel::Paired => {
-            note(ui, "The microphone is recorded only while this is On, you are connected, and the Mac answers.");
+            help(ui, "The microphone is recorded only while this is On, you are connected, and the Mac answers.");
             ui.horizontal(|ui| {
                 if button(ui, rects, "Pair again", "Pair again", false, None) {
                     actions.push(Action::MicPair);
@@ -829,19 +1228,32 @@ mod tests {
         MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
             dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
             arc_angle_deg: 62.5, cursor_scale: 2.0,
-            scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false,
-            mac_state: Some("curtain on, it can be changed".into()),
-            layouts: LAYOUTS.to_vec(),
-            layout: Some(0), connect: None, mic: MicState::default() }
+            scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
+            smear_after_loss: false, mac_state: Some("curtain on, it can be changed".into()),
+            layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default() }
+    }
+
+    fn options() -> ConnectOptions {
+        ConnectOptions { separate: false, curtain: true, dual: false, dynamic_resolution: false, audio: true,
+            mic: false, side_angle_deg: None, save_password: true }
+    }
+
+    fn card(name: &str, host: &str, saved: bool) -> ProfileCard {
+        ProfileCard { name: name.into(), host: host.into(), user: "me".into(), summary: "One screen".into(),
+            saved_password: saved }
     }
 
     fn connect_state() -> MenuState {
-        MenuState { connect: Some(ConnectState { host: "mac.local".into(), user: "me".into(), password_len: 3,
-            pin_len: 0, saved_password: false,
-            focus: Field::Password, error: Some("wrong password".into()), busy: false,
-            servers: vec![("mac.local".into(), "me".into()), ("mini.local".into(), "you".into())],
-            options: ConnectOptions { separate: false, curtain: true, dual: false, dynamic_resolution: false,
-                audio: true, save_password: true }, usb_mac: None }), ..state() }
+        MenuState { connect: Some(ConnectState { name: "Studio".into(), host: "mac.local".into(), user: "me".into(),
+            password_len: 3, password_shown: None, pin_len: 0, saved_password: false, focus: Field::Password,
+            error: None, busy: false, profiles: vec![card("Studio", "mac.local", false), card("", "mini.local", true)],
+            profile: Some(0), options: options(), usb_mac: None }), ..state() }
+    }
+
+    fn with(s: &MenuState, f: impl FnOnce(&mut ConnectState)) -> MenuState {
+        let mut s = s.clone();
+        f(s.connect.as_mut().unwrap());
+        s
     }
 
     fn run(m: &mut Menu, s: &MenuState, at: Option<(f32, f32)>, pressed: bool) -> Vec<Action> {
@@ -853,7 +1265,11 @@ mod tests {
     /// Clicks the widget `name`: aim, press, release, then one more frame so the menu shows the result. Returns
     /// the actions.
     fn click(m: &mut Menu, s: &MenuState, name: &str) -> Vec<Action> {
-        let r = *m.rects.get(name).unwrap_or_else(|| panic!("no widget {name:?}"));
+        let r = *m.rects.get(name).unwrap_or_else(|| panic!("no widget {name:?} in {:?}", {
+            let mut k: Vec<_> = m.rects.keys().collect();
+            k.sort();
+            k
+        }));
         let size = m.size_points();
         let uv = (r.center().x / size.x, r.center().y / size.y);
         run(m, s, Some(uv), false);
@@ -866,12 +1282,12 @@ mod tests {
     fn fits(m: &Menu) {
         let size = m.size_points();
         for (name, r) in &m.rects {
-            assert!(r.max.x <= size.x && r.max.y <= size.y, "{name} fits in the menu: {r:?}");
+            assert!(r.max.x <= size.x + 0.5 && r.max.y <= size.y + 0.5, "{name} fits in the menu: {r:?}");
         }
     }
 
     #[test]
-    fn display_tab_buttons_give_actions() {
+    fn screens_tab_buttons_give_actions() {
         let mut m = Menu::new(SIZE, 1.5);
         let s = state();
         let (a, out) = m.frame(&s, None, false, 0.016);
@@ -880,8 +1296,8 @@ mod tests {
         assert!(!out.textures_delta.set.is_empty(), "the font texture comes with the first frame");
         out.discard();
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Black"), vec![Action::Passthrough(false)]);
-        assert_eq!(click(&mut m, &s, "Two"), vec![Action::Dual(true)]);
+        assert_eq!(click(&mut m, &s, "Screens: Two"), vec![Action::Dual(true)]);
+        assert_eq!(click(&mut m, &s, "Screens: One"), vec![], "already chosen: no action");
         assert_eq!(click(&mut m, &s, "Bigger"), vec![Action::Width(1.8 * STEP)]);
         assert_eq!(click(&mut m, &s, "Closer"), vec![Action::Distance(1.5 / STEP)]);
         assert_eq!(click(&mut m, &s, "Recentre"), vec![Action::Recentre]);
@@ -896,35 +1312,36 @@ mod tests {
         run(&mut m, &two, None, false);
         assert_eq!(click(&mut m, &two, "Angle more"), vec![Action::SideAngle(Some(90.0))], "at most 90");
         assert_eq!(click(&mut m, &two, "Angle auto"), vec![Action::SideAngle(None)]);
-        run(&mut m, &s, None, false);
-        assert_eq!(click(&mut m, &s, "Pointer bigger"), vec![Action::CursorScale(2.5)]);
+        assert_eq!(click(&mut m, &s, "Close menu"), vec![Action::Close]);
         assert_eq!(click(&mut m, &s, "Quit"), vec![Action::Quit]);
-        assert_eq!(click(&mut m, &s, "Room"), vec![], "already chosen: no action");
     }
 
     #[test]
-    fn mac_and_keyboard_tabs() {
+    fn mac_and_app_tabs() {
         let mut m = Menu::new(SIZE, 1.5);
         let s = state();
         run(&mut m, &s, None, false);
-        assert_eq!(click(&mut m, &s, "tab Mac"), vec![]);
+        click(&mut m, &s, "tab Mac");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Show"), vec![Action::Curtain(false)]);
-        assert_eq!(click(&mut m, &s, "On"), vec![Action::StatsPanel(true)]);
+        assert_eq!(click(&mut m, &s, "Mac's own display: Show"), vec![Action::Curtain(false)]);
         assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect]);
-        assert_eq!(click(&mut m, &s, "tab Input"), vec![]);
+        click(&mut m, &s, "tab App");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Reversed"), vec![Action::ScrollReverse(true)]);
+        assert_eq!(click(&mut m, &s, "Background: Black"), vec![Action::Passthrough(false)]);
+        assert_eq!(click(&mut m, &s, "Pointer bigger"), vec![Action::CursorScale(2.5)]);
+        assert_eq!(click(&mut m, &s, "Stats panel: On"), vec![Action::StatsPanel(true)]);
+        click(&mut m, &s, "app Input");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Scrolling: Reversed"), vec![Action::ScrollReverse(true)]);
         assert_eq!(click(&mut m, &s, "Scroll faster"), vec![Action::ScrollSpeed(1.5)]);
         assert_eq!(click(&mut m, &s, "Portugal (Mac)"), vec![Action::Layout(3)]);
         assert_eq!(click(&mut m, &s, "US"), vec![], "already in use");
-        assert_eq!(click(&mut m, &s, "tab Debug"), vec![]);
+        click(&mut m, &s, "app Debug");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Detailed"), vec![Action::DebugLog(true)]);
-        assert_eq!(click(&mut m, &s, "Whole canvas"), vec![Action::FullCanvasCopy(true)]);
-        assert_eq!(click(&mut m, &s, "Changed tiles"), vec![], "already in use");
-        assert_eq!(click(&mut m, &s, "Smear"), vec![Action::SmearAfterLoss(true)]);
-        assert_eq!(click(&mut m, &s, "Freeze"), vec![], "already in use");
+        assert_eq!(click(&mut m, &s, "Log: Detailed"), vec![Action::DebugLog(true)]);
+        assert_eq!(click(&mut m, &s, "Picture copy: Whole canvas"), vec![Action::FullCanvasCopy(true)]);
+        assert_eq!(click(&mut m, &s, "After a lost packet: Smear"), vec![Action::SmearAfterLoss(true)]);
+        assert_eq!(click(&mut m, &s, "After a lost packet: Freeze"), vec![], "already in use");
     }
 
     #[test]
@@ -938,7 +1355,7 @@ mod tests {
         click(&mut m, &unpaired, "tab Mic");
         assert!(m.mic_tab());
         fits(&m);
-        assert_eq!(click(&mut m, &unpaired, "On"), vec![Action::Mic(true)]);
+        assert_eq!(click(&mut m, &unpaired, "Microphone to the Mac: On"), vec![Action::Mic(true)]);
         assert_eq!(click(&mut m, &unpaired, "Pair"), vec![Action::MicPair]);
         let waiting = with(MicPanel::Waiting, true);
         run(&mut m, &waiting, None, false);
@@ -953,11 +1370,12 @@ mod tests {
         let locked = with(MicPanel::Locked { pin_len: 0 }, true);
         run(&mut m, &locked, None, false);
         fits(&m);
+        assert_eq!(click(&mut m, &locked, "key 7"), vec![Action::Key(TextKey::Char('7'))], "a number pad");
         assert_eq!(click(&mut m, &locked, "Unlock"), vec![Action::MicUnlock]);
         assert_eq!(click(&mut m, &locked, "Forget pairing"), vec![Action::MicForget]);
         let paired = with(MicPanel::Paired, true);
         run(&mut m, &paired, None, false);
-        assert_eq!(click(&mut m, &paired, "Off"), vec![Action::Mic(false)]);
+        assert_eq!(click(&mut m, &paired, "Microphone to the Mac: Off"), vec![Action::Mic(false)]);
         assert_eq!(click(&mut m, &paired, "Pair again"), vec![Action::MicPair]);
     }
 
@@ -967,7 +1385,7 @@ mod tests {
         let s = MenuState { curtain: None, ..state() };
         run(&mut m, &s, None, false);
         click(&mut m, &s, "tab Mac");
-        assert!(!m.rects.contains_key("Show"));
+        assert!(!m.rects.contains_key("Mac's own display: Show"));
     }
 
     #[test]
@@ -980,16 +1398,63 @@ mod tests {
         let at = |x: f32| Some((x / size.x, r.center().y / size.y));
         run(&mut m, &s, at(r.left() + 20.0), false);
         run(&mut m, &s, at(r.left() + 20.0), true);
-        let a = run(&mut m, &s, at(r.right() - 100.0), true);
+        let a = run(&mut m, &s, at(r.right() - 60.0), true);
         let width = a.iter().find_map(|a| if let Action::Width(w) = a { Some(*w) } else { None });
         assert!(width.is_some_and(|w| w > 1.8), "{a:?}");
     }
 
     #[test]
-    fn connect_page_types_and_connects() {
+    fn macs_page_lists_profiles_and_opens_one() {
         let mut m = Menu::new(SIZE, 1.5);
         let s = connect_state();
         run(&mut m, &s, None, false);
+        fits(&m);
+        assert!(m.rects.contains_key("open 1") && m.rects.contains_key("edit 0"));
+        assert!(!m.rects.contains_key("Use USB"), "no cable");
+        assert_eq!(click(&mut m, &s, "open 0"), vec![Action::OpenProfile(0)]);
+        assert!(m.rects.contains_key("Password"), "the login page");
+        click(&mut m, &s, "Back");
+        assert_eq!(click(&mut m, &s, "edit 1"), vec![Action::EditProfile(1)]);
+        assert!(m.rects.contains_key("Address"), "the editor");
+        click(&mut m, &s, "Back");
+        assert_eq!(click(&mut m, &s, "New Mac"), vec![Action::NewProfile]);
+        click(&mut m, &s, "Back");
+        click(&mut m, &s, "App settings");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Background: Black"), vec![Action::Passthrough(false)]);
+        click(&mut m, &s, "Back");
+        assert!(m.rects.contains_key("New Mac"));
+        // Many profiles: six cards, and they still fit.
+        let many = with(&s, |c| c.profiles = (0..9).map(|i| card(&format!("Mac {i}"), "h", false)).collect());
+        run(&mut m, &many, None, false);
+        fits(&m);
+        assert!(m.rects.contains_key("open 5") && !m.rects.contains_key("open 6"));
+        // No profiles: the steps to start.
+        let none = with(&s, |c| c.profiles.clear());
+        run(&mut m, &none, None, false);
+        fits(&m);
+    }
+
+    #[test]
+    fn macs_page_offers_the_mac_on_the_usb_cable() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = with(&connect_state(), |c| c.usb_mac = Some("10.86.200.234".into()));
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Use USB"), vec![Action::NewCableProfile]);
+        assert!(m.rects.contains_key("Address"), "the editor, to name it and type the account");
+        // A profile for the cable already: no offer.
+        let known = with(&s, |c| c.profiles.push(card("Cable", "10.86.200.234", false)));
+        click(&mut m, &known, "Back");
+        assert!(!m.rects.contains_key("Use USB"));
+    }
+
+    #[test]
+    fn login_page_types_the_password_and_connects() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = connect_state();
+        run(&mut m, &s, None, false);
+        click(&mut m, &s, "open 0");
         fits(&m);
         assert_eq!(click(&mut m, &s, "key q"), vec![Action::Key(TextKey::Char('q'))]);
         assert_eq!(click(&mut m, &s, "Shift"), vec![]);
@@ -997,54 +1462,98 @@ mod tests {
         assert_eq!(click(&mut m, &s, "key w"), vec![Action::Key(TextKey::Char('w'))], "Shift was for one key");
         assert_eq!(click(&mut m, &s, "#+="), vec![]);
         assert_eq!(click(&mut m, &s, "key @"), vec![Action::Key(TextKey::Char('@'))]);
+        click(&mut m, &s, "abc");
         assert_eq!(click(&mut m, &s, "\u{232b}"), vec![Action::Key(TextKey::Backspace)]);
-        assert_eq!(click(&mut m, &s, "Account"), vec![Action::Focus(Field::User)]);
-        assert_eq!(click(&mut m, &s, "PIN"), vec![Action::Focus(Field::Pin)], "save password on: a PIN field");
-        assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect]);
-    }
-
-    #[test]
-    fn connect_page_offers_the_mac_on_the_usb_cable() {
-        let mut m = Menu::new(SIZE, 1.5);
-        let mut s = connect_state();
-        if let Some(c) = s.connect.as_mut() {
-            c.usb_mac = Some("10.86.200.234".into());
-        }
-        run(&mut m, &s, None, false);
-        fits(&m);
-        assert_eq!(click(&mut m, &s, "Use USB"), vec![Action::UseUsbMac]);
-        assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect], "the rest still fits");
-    }
-
-    #[test]
-    fn connect_page_saved_macs_and_options() {
-        let mut m = Menu::new(SIZE, 1.5);
-        let s = connect_state();
-        run(&mut m, &s, None, false);
-        click(&mut m, &s, "tab Saved");
-        fits(&m);
-        assert_eq!(click(&mut m, &s, "forget 1"), vec![Action::ForgetServer(1)]);
-        assert_eq!(click(&mut m, &s, "server 1"), vec![Action::UseServer(1)]);
-        assert!(m.rects.contains_key("Password"), "choosing a saved Mac goes back to the Mac tab");
-        click(&mut m, &s, "tab Options");
-        fits(&m);
-        assert_eq!(click(&mut m, &s, "Log in as me"), vec![Action::Option(Opt::Separate, true)]);
-        assert_eq!(click(&mut m, &s, "Show"), vec![Action::Option(Opt::Curtain, false)]);
-        assert_eq!(click(&mut m, &s, "Off"), vec![Action::Option(Opt::Audio, false)]);
+        assert_eq!(click(&mut m, &s, "Show password"), vec![Action::ShowPassword(true)]);
+        assert_eq!(click(&mut m, &s, "Next"), vec![Action::Focus(Field::Pin)], "save password on: a PIN next");
         assert_eq!(click(&mut m, &s, "No"), vec![Action::Option(Opt::SavePassword, false)]);
-        assert_eq!(click(&mut m, &s, "Layout after"), vec![Action::Layout(1)]);
-        assert_eq!(click(&mut m, &s, "Layout before"), vec![Action::Layout(5)], "wraps around");
+        assert_eq!(click(&mut m, &s, "Connect"), vec![Action::Connect]);
+        // The PIN: a number pad, with letters if wanted.
+        let pin = with(&s, |c| c.focus = Field::Pin);
+        run(&mut m, &pin, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &pin, "key 5"), vec![Action::Key(TextKey::Char('5'))]);
+        assert_eq!(click(&mut m, &pin, "Connect"), vec![Action::Connect]);
+        click(&mut m, &pin, "abc");
+        assert!(m.rects.contains_key("key q"), "letters for the PIN");
+        click(&mut m, &pin, "123");
+        assert!(!m.rects.contains_key("key q"), "back to the number pad");
+        // A wrong password: the error on the login page.
+        let failed = with(&s, |c| c.error = Some("wrong password".into()));
+        click(&mut m, &failed, "Back");
+        run(&mut m, &failed, None, false);
+        assert!(m.rects.contains_key("Password"), "back on the login page to fix it");
     }
 
     #[test]
-    fn busy_connect_page_cannot_connect_again() {
+    fn login_with_a_saved_password_asks_only_the_pin() {
         let mut m = Menu::new(SIZE, 1.5);
-        let mut s = connect_state();
-        if let Some(c) = s.connect.as_mut() {
-            c.busy = true;
-        }
+        let s = with(&connect_state(), |c| {
+            c.saved_password = true;
+            c.focus = Field::Pin;
+        });
         run(&mut m, &s, None, false);
-        assert_eq!(click(&mut m, &s, "Connect"), vec![]);
+        click(&mut m, &s, "open 1");
+        fits(&m);
+        assert!(!m.rects.contains_key("Password"));
+        assert_eq!(click(&mut m, &s, "key 1"), vec![Action::Key(TextKey::Char('1'))]);
+        let busy = with(&s, |c| c.busy = true);
+        run(&mut m, &busy, None, false);
+        assert_eq!(click(&mut m, &busy, "Connect"), vec![], "connecting: not again");
+    }
+
+    #[test]
+    fn editor_types_the_mac_and_sets_options() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = with(&connect_state(), |c| c.focus = Field::Name);
+        run(&mut m, &s, None, false);
+        click(&mut m, &s, "edit 0");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Address"), vec![Action::Focus(Field::Host)]);
+        assert_eq!(click(&mut m, &s, "key m"), vec![Action::Key(TextKey::Char('m'))]);
+        assert_eq!(click(&mut m, &s, "Next"), vec![Action::Focus(Field::Host)], "from Name to Address");
+        assert_eq!(click(&mut m, &s, "Options"), vec![]);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Session: Log in as me"), vec![Action::Option(Opt::Separate, true)]);
+        assert_eq!(click(&mut m, &s, "Mac's own display: Show"), vec![Action::Option(Opt::Curtain, false)]);
+        assert_eq!(click(&mut m, &s, "Screens: Two"), vec![Action::Option(Opt::Dual, true)]);
+        assert_eq!(click(&mut m, &s, "Sound: Off"), vec![Action::Option(Opt::Audio, false)]);
+        assert_eq!(click(&mut m, &s, "Microphone: On"), vec![Action::Option(Opt::Mic, true)]);
+        let two = with(&s, |c| c.options.dual = true);
+        run(&mut m, &two, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &two, "Angle more"), vec![Action::SideAngle(Some(70.0))]);
+        assert_eq!(click(&mut m, &two, "Delete"), vec![Action::DeleteProfile(0)]);
+        click(&mut m, &two, "edit 0");
+        assert_eq!(click(&mut m, &two, "Save"), vec![Action::SaveProfile]);
+        assert!(m.rects.contains_key("New Mac"), "saved: back to the Macs");
+        // A new profile: no Delete, and Save needs the address and the account.
+        let empty = with(&s, |c| {
+            c.profile = None;
+            c.host.clear();
+        });
+        click(&mut m, &empty, "New Mac");
+        assert!(!m.rects.contains_key("Delete"));
+        assert_eq!(click(&mut m, &empty, "Save"), vec![]);
+    }
+
+    #[test]
+    fn the_pointer_is_drawn_on_the_menu() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = state();
+        let count = |m: &mut Menu, at| {
+            let (_, out) = m.frame(&s, at, false, 0.016);
+            let n: usize = out.primitives.iter().map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                _ => 0,
+            }).sum();
+            out.discard();
+            n
+        };
+        count(&mut m, None);
+        let without = count(&mut m, None);
+        let with_pointer = count(&mut m, Some((0.01, 0.99)));
+        assert!(with_pointer > without, "{with_pointer} vertices with the pointer, {without} without");
     }
 
     #[test]

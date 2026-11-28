@@ -40,19 +40,32 @@ no packets are lost. In our test: 60 pictures per second, no lost packets, 90 fr
 ## Menu
 Press the menu button on the left controller to open or close the menu.
 
-**Display**
-- Screens: One or Two. Two asks the Mac for two virtual displays.
-- Resolution: "Follows size" changes the Mac's display size when you make the screen bigger or smaller. "Fixed"
-  keeps it.
-- Size, Distance, Height. Recentre puts the screens in front of you.
-- Side angle (two screens): "Around me" puts both screens on a curve around you. "Flatter" and "Turn in" keep
-  the first screen in front of you, and turn the second one toward you by 10 degrees for each press (0 is flat,
-  90 is a right angle).
-- You can also grab a screen with the grip button and move it.
+A white dot on the menu shows where your controller points. It gets bigger while you hold the trigger.
 
-**Mac**
-- Mac's own display: Curtain hides the picture on the Mac's own display. It works when you connect; changing it during a session may do nothing until you reconnect.
-- Stats panel: charts about the stream (see below).
+**Before a session**
+- Your Macs: one card for each saved Mac (profile). Choose a card to log in. "Edit" changes it. "+ New Mac" adds
+  one. If the Frame has a USB cable link to a Mac, a card for it offers a new profile with that address.
+  "App settings" has View, Input and Debug (see below).
+- Login: type the password. "Show" puts the password on the menu panel so you can check it. It stays in memory
+  only: it is never saved or logged. Choose "Save it: With a PIN" to keep the password, encrypted with the PIN.
+  When the PIN field has focus, a big number pad shows. "abc" switches to letters. For a Mac with a saved
+  password, type the PIN only.
+- Edit Mac: the tab Mac has Name, Address and Account, with an on-screen keyboard. The tab Options is kept with
+  the profile: session, curtain, screens, side angle, resolution, sound and microphone. Each option has a help
+  line. Save keeps the profile. Delete removes it, and its saved password.
+
+**During a session** (tabs)
+- Screens: One or Two. Two asks the Mac for two virtual displays. Resolution: "Follows size" changes the Mac's
+  display size when you make the screen bigger or smaller. "Fixed" keeps it. Size, Distance, Height. Recentre
+  puts the screens in front of you. Side angle (two screens): "Around me" puts both screens on a curve around
+  you. "Flatter" and "Turn in" keep the first screen in front of you, and turn the second one toward you by 10
+  degrees for each press (0 is flat, 90 is a right angle). You can also grab a screen with the grip button and
+  move it. The profile keeps Screens, Resolution and Side angle.
+- Mac: Mac's own display. Curtain hides the picture on the Mac's own display. It works when you connect;
+  changing it during a session may do nothing until you reconnect. Stats panel: charts about the stream (see
+  below). Disconnect goes back to your Macs.
+- Mic: switch the microphone, pair with the Remote Mic app on the Mac, unlock or forget the pairing.
+- App: View (background, pointer size), Input (scrolling, keyboard layout) and Debug.
 
 **Debug**
 - Log: Detailed writes what each tile did every second, and the Wi-Fi link, to `~/.local/state/screenpane/`.

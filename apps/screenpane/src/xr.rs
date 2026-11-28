@@ -24,7 +24,7 @@ use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConf
 use screenpane_render::menu::MenuRenderer;
 use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::stats::StatsView;
-use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, TextKey};
+use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, ProfileCard, TextKey};
 
 use crate::mic::Mic;
 use crate::netstats::{Cpu, History, Rates, Sample, StatsFile, WifiWatch, parse_line, udp_rcvbuf_errors};
@@ -226,6 +226,7 @@ pub enum PasswordPrompt {
 
 /// The Connect page's text, typed in XR. The password stays in memory only and is wiped after use.
 struct ConnectForm {
+    name: String,
     host: String,
     user: String,
     password: String,
@@ -235,11 +236,16 @@ struct ConnectForm {
     error: Option<String>,
     busy: bool,
     options: ConnectOptions,
+    /// The saved profile in the form (index into the saved Macs); None: a new one.
+    profile: Option<usize>,
+    /// "Show" is on: the password goes to the menu panel (memory only, never logged or saved).
+    show_password: bool,
 }
 
 impl ConnectForm {
     fn field(&mut self) -> &mut String {
         match self.focus {
+            Field::Name => &mut self.name,
             Field::Host => &mut self.host,
             Field::User => &mut self.user,
             Field::Password => &mut self.password,
@@ -250,15 +256,46 @@ impl ConnectForm {
     fn state(&self, servers: &[Server], saved: &[(String, String)], usb_mac: Option<std::net::Ipv4Addr>)
         -> ConnectState {
         let key = (self.host.trim().to_owned(), self.user.trim().to_owned());
-        ConnectState { host: self.host.clone(), user: self.user.clone(), password_len: self.password.chars().count(),
-            pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus, error: self.error.clone(), busy: self.busy,
-            servers: servers.iter().map(|s| (s.host.clone(), s.user.clone())).collect(), options: self.options,
+        let profiles = servers.iter().map(|sv| ProfileCard { name: sv.name.clone(), host: sv.host.clone(),
+            user: sv.user.clone(), summary: summary(sv),
+            saved_password: saved.iter().any(|k| k.0 == sv.host && k.1 == sv.user) }).collect();
+        ConnectState { name: self.name.clone(), host: self.host.clone(), user: self.user.clone(),
+            password_len: self.password.chars().count(),
+            password_shown: self.show_password.then(|| screenpane_ui::Shown(self.password.clone())),
+            pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus,
+            error: self.error.clone(), busy: self.busy, profiles, profile: self.profile, options: self.options,
             usb_mac: usb_mac.map(|a| a.to_string()) }
+    }
+
+    /// Fills the form from a saved profile: no password, no PIN.
+    fn load(&mut self, sv: &Server, profile: Option<usize>) {
+        self.name = sv.name.clone();
+        self.host = sv.host.clone();
+        self.user = sv.user.clone();
+        self.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
+            dynamic_resolution: sv.dynamic_resolution, audio: sv.audio, mic: sv.mic,
+            side_angle_deg: sv.side_angle_deg, save_password: false };
+        self.profile = profile;
+        wipe(&mut self.password);
+        wipe(&mut self.pin);
+        self.show_password = false;
+        self.error = None;
+    }
+
+    /// The profile this form describes.
+    fn server(&self) -> Server {
+        let o = self.options;
+        Server { name: self.name.trim().to_owned(), host: self.host.trim().to_owned(),
+            user: self.user.trim().to_owned(), separate: o.separate, curtain: o.curtain, dual: o.dual,
+            dynamic_resolution: o.dynamic_resolution, audio: o.audio, mic: o.mic, side_angle_deg: o.side_angle_deg }
     }
 
     /// A Connect page for the Mac and options in `args`, with an optional reason (why we are back here).
     fn new(args: &XrArgs, dual: bool, dynamic: bool, error: Option<String>) -> Self {
         ConnectForm {
+            name: String::new(),
+            profile: None,
+            show_password: false,
             host: args.host.clone().unwrap_or_default(),
             user: args.user.clone().unwrap_or_default(),
             password: String::new(),
@@ -273,6 +310,8 @@ impl ConnectForm {
                 dual,
                 dynamic_resolution: dynamic,
                 audio: args.session.audio == crate::Toggle::On,
+                mic: false,
+                side_angle_deg: args.side_angle_deg,
                 save_password: false,
             },
         }
@@ -614,6 +653,38 @@ fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate
         session: a.session.clone() }
 }
 
+/// A few words about a profile's options, for its card.
+fn summary(s: &Server) -> String {
+    format!("{}, {}, sound {}", if s.dual { "Two screens" } else { "One screen" },
+        if s.separate { "own session" } else { "shared screen" }, if s.audio { "on" } else { "off" })
+}
+
+/// A profile with the default options.
+fn new_profile(name: String, host: String) -> Server {
+    Server { name, host, user: String::new(), separate: false, curtain: true, dual: false, dynamic_resolution: false,
+        audio: true, mic: false, side_angle_deg: None }
+}
+
+/// Writes the saved Macs to the settings file (no file: nothing).
+fn persist(saved: &mut Option<(PathBuf, Settings)>, servers: &[Server]) {
+    if let Some((path, s)) = saved.as_mut() {
+        s.set_servers(servers);
+        if let Err(e) = s.save(path) {
+            warn!("settings: {e:#}");
+        }
+    }
+}
+
+/// Changes the saved profile of the Mac in use (`host`, `user`) and saves the file.
+fn update_active(servers: &mut [Server], saved: &mut Option<(PathBuf, Settings)>, args: &XrArgs,
+    change: impl FnOnce(&mut Server)) {
+    let (Some(host), Some(user)) = (args.host.as_deref(), args.user.as_deref()) else { return };
+    if let Some(sv) = servers.iter_mut().find(|s| s.host == host && s.user == user) {
+        change(sv);
+        persist(saved, servers);
+    }
+}
+
 /// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
 fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArgs, pixels: (u32, u32),
     displays: u32) {
@@ -840,19 +911,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             {
                 // Connected from the Connect page: remember where (a saved Mac, newest first), forget the
                 // password.
-                let o = f.options;
-                let server = Server { host: f.host.trim().to_owned(), user: f.user.trim().to_owned(),
-                    separate: o.separate, curtain: o.curtain, dual: o.dual, dynamic_resolution: o.dynamic_resolution,
-                    audio: o.audio };
-                servers.retain(|s| !(s.host == server.host && s.user == server.user));
+                let server = f.server();
+                let at = f.profile.filter(|&i| servers.get(i).is_some_and(|sv| sv.host == server.host))
+                    .or_else(|| servers.iter().position(|s| s.host == server.host && s.user == server.user));
+                if let Some(i) = at {
+                    servers.remove(i);
+                }
                 servers.insert(0, server);
                 servers.truncate(MAX_SERVERS);
-                if let Some((path, s)) = saved.as_mut() {
-                    s.set_servers(&servers);
-                    if let Err(e) = s.save(path) {
-                        warn!("settings: {e:#}");
-                    }
-                }
+                persist(&mut saved, &servers);
                 if let (Some((host, user, pin, password)), Some(path)) = (pending_save.take(), vault_path.clone()) {
                     vault_list.retain(|k| !(k.0 == host && k.1 == user));
                     vault_list.push((host.clone(), user.clone()));
@@ -1191,45 +1258,47 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::Connect => connect_requested = true,
-                Action::UseUsbMac => {
-                    if let (Some(f), Some(ip)) = (form.as_mut(), usb.0) {
-                        let host = ip.to_string();
-                        info!("using the Mac on the USB cable: {host}");
-                        // A Mac saved with this address brings its account and options.
-                        if let Some(sv) = servers.iter().find(|s| s.host == host) {
-                            f.user = sv.user.clone();
-                            f.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
-                                dynamic_resolution: sv.dynamic_resolution, audio: sv.audio,
-                                save_password: f.options.save_password };
-                        }
-                        f.host = host;
-                        f.focus = if f.user.trim().is_empty() { Field::User } else { Field::Password };
-                    }
-                }
-                Action::Option(o, v) => {
-                    if let Some(f) = form.as_mut() {
-                        let opts = &mut f.options;
-                        match o {
-                            Opt::Separate => opts.separate = v,
-                            Opt::Curtain => opts.curtain = v,
-                            Opt::Dual => opts.dual = v,
-                            Opt::DynamicResolution => opts.dynamic_resolution = v,
-                            Opt::Audio => opts.audio = v,
-                            Opt::SavePassword => opts.save_password = v,
-                        }
-                    }
-                }
-                Action::UseServer(i) => {
+                Action::OpenProfile(i) | Action::EditProfile(i) => {
                     if let (Some(f), Some(sv)) = (form.as_mut(), servers.get(i)) {
-                        f.host = sv.host.clone();
-                        f.user = sv.user.clone();
-                        f.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
-                            dynamic_resolution: sv.dynamic_resolution, audio: sv.audio,
-                            save_password: f.options.save_password };
-                        f.focus = Field::Password;
+                        f.load(sv, Some(i));
+                        let key = (sv.host.clone(), sv.user.clone());
+                        f.focus = if matches!(a, Action::EditProfile(_)) { Field::Name }
+                            else if vault_list.contains(&key) { Field::Pin } else { Field::Password };
                     }
                 }
-                Action::ForgetServer(i) => {
+                Action::NewProfile => {
+                    if let Some(f) = form.as_mut() {
+                        f.load(&new_profile(String::new(), String::new()), None);
+                        f.focus = Field::Name;
+                    }
+                }
+                Action::NewCableProfile => {
+                    if let (Some(f), Some(ip)) = (form.as_mut(), usb.0) {
+                        info!("new profile for the Mac on the USB cable: {ip}");
+                        f.load(&new_profile("Mac on the USB cable".into(), ip.to_string()), None);
+                        f.focus = Field::User;
+                    }
+                }
+                Action::SaveProfile => {
+                    if let Some(f) = form.as_mut() {
+                        let server = f.server();
+                        if server.host.is_empty() || server.user.is_empty() {
+                            f.error = Some("Type the address and the account.".into());
+                        } else {
+                            match f.profile.filter(|&i| i < servers.len()) {
+                                Some(i) => servers[i] = server,
+                                None => {
+                                    servers.insert(0, server);
+                                    servers.truncate(MAX_SERVERS);
+                                    f.profile = Some(0);
+                                }
+                            }
+                            f.error = None;
+                            persist(&mut saved, &servers);
+                        }
+                    }
+                }
+                Action::DeleteProfile(i) => {
                     if i < servers.len() {
                         let gone = servers.remove(i);
                         if !servers.iter().any(|s| s.host == gone.host) {
@@ -1241,11 +1310,28 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                             }
                             vault_list.retain(|k| !(k.0 == gone.host && k.1 == gone.user));
                         }
-                        if let Some((path, s)) = saved.as_mut() {
-                            s.set_servers(&servers);
-                            if let Err(e) = s.save(path) {
-                                warn!("settings: {e:#}");
-                            }
+                        if let Some(f) = form.as_mut() {
+                            f.profile = None;
+                        }
+                        persist(&mut saved, &servers);
+                    }
+                }
+                Action::ShowPassword(on) => {
+                    if let Some(f) = form.as_mut() {
+                        f.show_password = on;
+                    }
+                }
+                Action::Option(o, v) => {
+                    if let Some(f) = form.as_mut() {
+                        let opts = &mut f.options;
+                        match o {
+                            Opt::Separate => opts.separate = v,
+                            Opt::Curtain => opts.curtain = v,
+                            Opt::Dual => opts.dual = v,
+                            Opt::DynamicResolution => opts.dynamic_resolution = v,
+                            Opt::Audio => opts.audio = v,
+                            Opt::Mic => opts.mic = v,
+                            Opt::SavePassword => opts.save_password = v,
                         }
                     }
                 }
@@ -1325,10 +1411,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::Dual(on) => {
                     sizes.switch(&mut arrangement, if on { 2 } else { 1 });
                     new_pixels = true;
+                    update_active(&mut servers, &mut saved, &args, |sv| sv.dual = on);
                 }
                 Action::DynamicResolution(on) => {
                     resolution = if on { Resolution::Dynamic } else { Resolution::Fixed };
                     new_pixels = true;
+                    update_active(&mut servers, &mut saved, &args, |sv| sv.dynamic_resolution = on);
                 }
                 Action::Width(w) => {
                     arrangement.width_m = w * arrangement.panels as f32;
@@ -1336,9 +1424,16 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
                 Action::Distance(d) => arrangement.distance_m = d,
                 Action::Height(h) => arrangement.height_m = h,
+                Action::SideAngle(a) if form.is_some() => {
+                    if let Some(f) = form.as_mut() {
+                        f.options.side_angle_deg = a.map(|d| d.clamp(0.0, Arrangement::MAX_SIDE_ANGLE_DEG));
+                    }
+                }
                 Action::SideAngle(a) => {
                     arrangement.side_angle_deg = a.map(|d| d.clamp(0.0, Arrangement::MAX_SIDE_ANGLE_DEG));
                     args.side_angle_deg = arrangement.side_angle_deg;
+                    let angle = arrangement.side_angle_deg;
+                    update_active(&mut servers, &mut saved, &args, |sv| sv.side_angle_deg = angle);
                 }
                 Action::Recentre => {
                     if let Some(head) = &last_head {
@@ -1348,7 +1443,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         arrangement.height_m = h.position.y;
                     }
                 }
-                Action::Mic(on) => mic.switch(on),
+                Action::Mic(on) => {
+                    mic.switch(on);
+                    update_active(&mut servers, &mut saved, &args, |sv| sv.mic = on);
+                }
                 Action::MicPair => {
                     if let Some(h) = &mic_host {
                         mic.pair(h);
@@ -1378,6 +1476,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
             args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
             curtain_on = o.curtain;
+            arrangement.side_angle_deg = o.side_angle_deg;
+            args.side_angle_deg = o.side_angle_deg;
+            mic.switch(o.mic);
             sizes.switch(&mut arrangement, if o.dual { 2 } else { 1 });
             resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
             let want = wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32);

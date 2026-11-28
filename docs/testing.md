@@ -81,10 +81,15 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 - In the headset: start **ScreenPane** from the library. The Connect page shows (Mac, account, password, on-screen
   keyboard; a Bluetooth keyboard types too). After the first connection the Mac and account are saved; the
   password never is. A wrong password, or a session that ends for good, brings the Connect page back.
-- Connect page tabs: Mac (fields, on-screen keyboard), Saved (saved Macs: choose or forget), Options (session,
-  curtain, screens, resolution, sound, save password with a PIN, keyboard layout). Saved passwords: ADR 0008.
-- Menu tabs when connected: Display (background, screens, resolution, size/distance with buttons, height,
-  recentre, pointer size), Mac (curtain, disconnect), Input (scrolling direction and speed, keyboard layout).
+- Menu pages before a session (2026-11-28): Macs (profile cards, + New Mac, App settings, USB cable card), Login
+  (password, Show/Hide, Save it with a PIN, number pad on the PIN field), Edit Mac (tabs Mac and Options: the
+  options are saved with the profile), App settings (View, Input, Debug). Saved passwords: ADR 0008.
+- Menu tabs when connected: Screens (screens, resolution, size, distance, height, side angle), Mac (curtain,
+  stats, disconnect), Mic, App (View, Input, Debug). Changing Screens, Resolution, Side angle or Mic updates the
+  profile in use. A white dot shows where the ray hits the menu.
+- "Show" sends the password to the menu panel (memory only, never saved or logged): do not use it with others
+  watching. Tests: `screenpane-ui` tests click each widget by name ("Label: Option") and check that every widget
+  fits in the 800x720 point panel.
 - Logs: `~/.local/state/screenpane/run-*.log` on the Frame (the last 10; never the password or typed keys).
 - From a terminal, `tools/frame.sh run xr ...` still asks for the password there (`--password-prompt terminal|xr`).
 

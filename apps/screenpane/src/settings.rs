@@ -17,8 +17,10 @@ const NEVER: [&str; 3] = ["password", "pass", "secret"];
 pub struct Settings(BTreeMap<String, String>);
 
 /// A saved Mac (bookmark): where, which account, and its connection options. Never a password.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Server {
+    /// The name shown on the card (may be empty: the host is shown then).
+    pub name: String,
     pub host: String,
     pub user: String,
     pub separate: bool,
@@ -26,6 +28,9 @@ pub struct Server {
     pub dual: bool,
     pub dynamic_resolution: bool,
     pub audio: bool,
+    pub mic: bool,
+    /// Angle of the side screen in degrees; None is the arc.
+    pub side_angle_deg: Option<f32>,
 }
 
 /// At most this many saved Macs.
@@ -106,9 +111,11 @@ impl Settings {
         (0..MAX_SERVERS).map_while(|n| {
             let host = self.get_str(&format!("server.{n}.host"))?.to_owned();
             let user = self.get_str(&format!("server.{n}.user")).unwrap_or_default().to_owned();
-            Some(Server { host, user, separate: flag(n, "separate", false), curtain: flag(n, "curtain", true),
+            let name = self.get_str(&format!("server.{n}.name")).unwrap_or_default().to_owned();
+            let side_angle_deg = self.get::<f32>(&format!("server.{n}.side_angle_deg")).filter(|v| v.is_finite());
+            Some(Server { name, host, user, separate: flag(n, "separate", false), curtain: flag(n, "curtain", true),
                 dual: flag(n, "dual", false), dynamic_resolution: flag(n, "dynamic_resolution", false),
-                audio: flag(n, "audio", true) })
+                audio: flag(n, "audio", true), mic: flag(n, "mic", false), side_angle_deg })
         }).collect()
     }
 
@@ -123,6 +130,10 @@ impl Settings {
             self.set(&format!("server.{n}.dual"), s.dual);
             self.set(&format!("server.{n}.dynamic_resolution"), s.dynamic_resolution);
             self.set(&format!("server.{n}.audio"), s.audio);
+            self.set(&format!("server.{n}.name"), &s.name);
+            self.set(&format!("server.{n}.mic"), s.mic);
+            self.set(&format!("server.{n}.side_angle_deg"),
+                s.side_angle_deg.map_or("arc".to_owned(), |d| format!("{d:.0}")));
         }
     }
 
@@ -179,7 +190,8 @@ mod tests {
 
     #[test]
     fn saved_macs_newest_first() {
-        let mac = |host: &str| Server { host: host.into(), user: "me".into(), separate: false, curtain: false,
+        let mac = |host: &str| Server { name: format!("Mac {host}"), mic: true, side_angle_deg: Some(30.0),
+            host: host.into(), user: "me".into(), separate: false, curtain: false,
             dual: true, dynamic_resolution: false, audio: true };
         let mut s = Settings::default();
         s.set_servers(&[mac("a.local"), mac("b.local")]);
@@ -188,5 +200,10 @@ mod tests {
         s.set_servers(&[mac("b.local")]);
         assert_eq!(s.servers(), vec![mac("b.local")], "old entries are removed");
         assert!(!s.to_text().contains("a.local"));
+        s.set_servers(&[Server { side_angle_deg: None, mic: false, ..mac("c.local") }]);
+        let back = Settings::parse(&s.to_text()).servers();
+        assert_eq!(back[0].side_angle_deg, None, "arc");
+        assert!(s.to_text().contains("server.0.side_angle_deg = arc"));
+        assert!(!back[0].mic);
     }
 }
