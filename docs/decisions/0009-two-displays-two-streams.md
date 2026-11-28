@@ -121,3 +121,16 @@ by RTP SSRC and sequence number with `tests/loss/compare.py`; `run-20261128-0210
   hide losses; only fewer losses, or concealment (pippin `AfterLoss::Conceal`), can.
 - The Frame is on 5 GHz (5180 MHz, channel 36), but its Wi-Fi supports 6 GHz (`iw phy`: band 4, 5955 MHz and
   up; regulatory domain PT). Its receive rate changed between MCS 4 and 9, 1 and 2 streams, every 30 s.
+
+## Side angle and a display mode the Mac keeps (2026-11-28)
+- Menu, Display tab, two screens: "Side angle". "Around me" is the arc (both screens face the user, the arc's
+  middle in front; with 1.8 m screens at 1.5 m the angle between them is about 62 degrees). "Flatter" and
+  "Turn in" (10 degrees a press, 0 to 90) switch to a hinge: the first screen in front, the second joined at
+  its right edge and turned toward the user by that angle (`Layout::side_angle_deg`). Saved as
+  `side_angle_deg` (a number, or `arc`).
+- With two displays on the host Mac (over the USB cable) display 1 came as 2624x1696 at 1x (log: `video
+  answers: 2624x1696/4, 3840x2160/4`, `4544x1696 points`) though we asked for 3840x2160 (1920x1080 points) for
+  both. This is the mode the user chose for display 1 in an earlier two-display session; the Mac kept it for
+  that set of displays (unverified how macOS keys it). With two displays the Mac does not take sizes from us
+  mid-session (pippin: Apple's viewer never resizes two virtual displays), so choose display 1's size again in
+  the Mac's Displays settings.

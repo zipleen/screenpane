@@ -167,6 +167,10 @@ pub struct Layout {
     pub panels: u32,
     /// Gap between panels, metres.
     pub gap_m: f32,
+    /// None: the panels are on an arc around the user, each facing them, the arc's middle at `yaw`. Some:
+    /// the first panel faces the user at `yaw`, and each next one is joined at the right edge of the one before,
+    /// turned toward the user by this angle (degrees; 0 is flat, 90 a right angle).
+    pub side_angle_deg: Option<f32>,
 }
 
 impl Layout {
@@ -188,18 +192,62 @@ impl Layout {
     pub const MAX_DISTANCE_M: f32 = 6.0;
     pub const MIN_WIDTH_M: f32 = 0.3;
     pub const MAX_WIDTH_M: f32 = 8.0;
+    pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
+
+    /// The angle between two neighbour panels on the arc (no `side_angle_deg`), degrees.
+    pub fn arc_angle_deg(&self) -> f32 {
+        let w = self.width_m / self.panels.max(1) as f32;
+        (2.0 * ((w + self.gap_m) / 2.0 / self.distance_m).atan()).to_degrees()
+    }
+
+    /// The angle from `yaw` to the outer edge of the leftmost panel, radians (positive is to the left).
+    pub fn left_edge(&self) -> f32 {
+        let n = self.panels.max(1) as f32;
+        let w = self.width_m / n;
+        let half = (w / 2.0 / self.distance_m).atan();
+        match self.side_angle_deg {
+            Some(_) => half,
+            None => self.arc_angle_deg().to_radians() * (n - 1.0) / 2.0 + half,
+        }
+    }
+
+    /// Centre and yaw of each panel, left to right.
+    fn poses(&self, w: f32) -> Vec<(Vec3, f32)> {
+        let n = self.panels.max(1);
+        let ahead = |yaw: f32| rotate_y(Vec3 { x: 0.0, y: 0.0, z: -self.distance_m }, yaw);
+        match self.side_angle_deg {
+            None => {
+                // Canvas left to right is the user's left to right: the first panel has the largest yaw (left).
+                let step = self.arc_angle_deg().to_radians();
+                (0..n).map(|i| {
+                    let yaw = self.yaw + step * ((n - 1) as f32 / 2.0 - i as f32);
+                    (ahead(yaw), yaw)
+                }).collect()
+            }
+            Some(deg) => {
+                let bend = deg.clamp(0.0, Self::MAX_SIDE_ANGLE_DEG).to_radians();
+                let along = |c: Vec3, yaw: f32, d: f32| {
+                    let o = rotate_y(Vec3 { x: d, y: 0.0, z: 0.0 }, yaw);
+                    Vec3 { x: c.x + o.x, y: c.y, z: c.z + o.z }
+                };
+                let mut out = vec![(ahead(self.yaw), self.yaw)];
+                for _ in 1..n {
+                    let (c, yaw) = out[out.len() - 1];
+                    let edge = along(c, yaw, w / 2.0 + self.gap_m / 2.0);
+                    let next = yaw - bend;
+                    out.push((along(edge, next, self.gap_m / 2.0 + w / 2.0), next));
+                }
+                out
+            }
+        }
+    }
 
     /// The panels for a canvas of this size (the height follows the canvas aspect ratio).
     pub fn surface(&self, canvas: (u32, u32)) -> Surface {
         let n = self.panels.max(1);
         let w = self.width_m / n as f32;
         let h = self.width_m * canvas.1 as f32 / canvas.0.max(1) as f32;
-        // Angle one panel (plus a gap) takes on the arc.
-        let step = 2.0 * ((w + self.gap_m) / 2.0 / self.distance_m).atan();
-        let panels = (0..n).map(|i| {
-            // Canvas left to right is the user's left to right: the first panel has the largest yaw (left).
-            let yaw = self.yaw + step * ((n - 1) as f32 / 2.0 - i as f32);
-            let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -self.distance_m }, yaw);
+        let panels = self.poses(w).into_iter().enumerate().map(|(i, (c, yaw))| {
             Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, width_m: w, height_m: h,
                 u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32), v_range: (0.0, 1.0) }
         }).collect();
@@ -929,7 +977,8 @@ mod tests {
     }
 
     fn layout(panels: u32) -> Layout {
-        Layout { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8 * panels as f32, panels, gap_m: 0.02 }
+        Layout { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8 * panels as f32, panels, gap_m: 0.02,
+            side_angle_deg: None }
     }
 
     fn ray_yaw(deg: f32) -> Ray {
@@ -986,6 +1035,32 @@ mod tests {
         assert_eq!(s.locate((0.2, 0.5), 0.0).map(|(i, _)| i), Some(0));
         // Wrong count: the even split.
         assert_eq!(layout(2).surface_regions((6464, 2160), &[(0, 0, 10, 10)]), layout(2).surface((6464, 2160)));
+    }
+
+    #[test]
+    fn side_angle_keeps_the_first_screen_in_front() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let mut l = layout(2);
+        assert!(near(l.arc_angle_deg(), 2.0 * (0.91f32 / 1.5).atan().to_degrees()), "auto: the arc");
+        // Flat: the second screen continues the first, to the right.
+        l.side_angle_deg = Some(0.0);
+        let s = l.surface((7680, 2160));
+        let (a, b) = (s.panels[0], s.panels[1]);
+        assert!(near(a.yaw, 0.0) && near(a.center.x, 0.0) && near(a.center.z, -1.5), "first in front");
+        assert!(near(b.yaw, 0.0) && near(b.center.x, 1.82) && near(b.center.z, -1.5), "{:?}", b.center);
+        // 30 degrees: turned toward the user, its left edge on the first one's right edge (plus the gap).
+        l.side_angle_deg = Some(30.0);
+        let b = l.surface((7680, 2160)).panels[1];
+        assert!(near(b.yaw, -30f32.to_radians()));
+        let left = rotate_y(Vec3 { x: -0.91, y: 0.0, z: 0.0 }, b.yaw);
+        assert!(near(b.center.x + left.x, 0.91) && near(b.center.z + left.z, -1.5), "{:?}", b.center);
+        assert!(b.center.z > -1.5, "the side screen comes toward the user");
+        // The menu and the stats panel go by the first screen.
+        assert!(near(l.left_edge(), (0.9f32 / 1.5).atan()));
+        // Pointing at the second screen's middle hits its middle.
+        let (u, _) = l.surface((7680, 2160)).hit(&Ray { position: Vec3::default(), orientation:
+            yaw(deg((-b.center.x).atan2(-b.center.z))) }).unwrap();
+        assert!((u - 0.75).abs() < 1e-3, "{u}");
     }
 
     fn grip(r: Ray, squeeze: f32) -> Hand {

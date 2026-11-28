@@ -171,6 +171,8 @@ print SKIPPED there).
   pippin's `after_loss` to `conceal` at once (both displays): a tile with a lost packet keeps decoding, damaged,
   until the keyframe, instead of freezing ("Freeze", `idr`, the default). Saved as `smear_after_loss`. The Mac
   does not resend lost video (ADR 0009, "Where video packets are lost").
+- Two screens, Display tab: "Side angle" (ADR 0009). Around me = the arc; Flatter / Turn in = first screen in
+  front, the second at that angle (0 flat, 90 a right angle).
 - Undecryptable video packets: with the detailed log, the first 32 are logged with their RTP header. They are
   RTCP sender reports on the video port, not resends (ADR 0009, fourth live test).
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).

@@ -22,7 +22,8 @@ fn menu_draws_on_the_gpu() {
         .expect("menu renderer");
     let mut menu = Menu::new((w, h), 1.5);
     let state = MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
-        dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, cursor_scale: 2.0,
+        dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
+        arc_angle_deg: 62.5, cursor_scale: 2.0,
         scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false, mac_state: None, layouts: vec!["US"], layout: Some(0), connect: None, mic: Default::default() };
     // Two frames: the first one uploads the font texture.
     for _ in 0..2 {

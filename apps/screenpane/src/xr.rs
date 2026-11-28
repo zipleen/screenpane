@@ -145,6 +145,9 @@ pub struct XrArgs {
     /// images; unverified for SteamVR until tested).
     #[arg(long)]
     pub full_canvas_copy: bool,
+    /// Two screens: the second one's angle to the first, degrees (None: on an arc around the user). Menu only.
+    #[arg(skip)]
+    pub side_angle_deg: Option<f32>,
     /// After a lost packet, keep decoding the damaged pictures (pippin `AfterLoss::Conceal`). Menu only.
     #[arg(skip)]
     pub smear_after_loss: bool,
@@ -191,14 +194,11 @@ const STATS_WIDTH_M: f32 = 0.8;
 /// Where the stats panel starts: left of the leftmost screen with a gap, a little closer, facing the user. Then
 /// it moves on its own (grip, like a screen).
 fn stats_layout(a: &Arrangement) -> Arrangement {
-    let n = a.panels.max(1) as f32;
-    let w = a.width_m / n;
-    // The screens are on an arc: the outer edge of the leftmost one, as an angle from the arc's middle.
-    let step = 2.0 * ((w + a.gap_m) / 2.0 / a.distance_m).atan();
-    let edge = step * (n - 1.0) / 2.0 + (w / 2.0 / a.distance_m).atan();
+    let edge = a.left_edge();
     let d = a.distance_m.min(1.4);
     let yaw = a.yaw + edge + 0.12 + (STATS_WIDTH_M / 2.0 / d).atan();
-    Arrangement { yaw, height_m: a.height_m, distance_m: d, width_m: STATS_WIDTH_M, panels: 1, gap_m: 0.0 }
+    Arrangement { yaw, height_m: a.height_m, distance_m: d, width_m: STATS_WIDTH_M, panels: 1, gap_m: 0.0,
+        side_angle_deg: None }
 }
 
 /// The stats panel where its layout puts it.
@@ -570,6 +570,8 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("full_canvas_copy") && let Some(v) = s.get::<bool>("full_canvas_copy") {
         a.full_canvas_copy = v;
     }
+    // A number, or "arc" (or nothing) for the arc around the user.
+    a.side_angle_deg = s.get::<f32>("side_angle_deg").filter(|v| v.is_finite());
     if let Some(v) = s.get::<bool>("smear_after_loss") {
         a.smear_after_loss = v;
     }
@@ -679,7 +681,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         dual: (args.dual_width_m, args.dual_distance_m) };
     let (w, d) = if panels > 1 { sizes.dual } else { sizes.single };
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
-        width_m: w * panels as f32, panels, gap_m: 0.02 };
+        width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg };
     // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
     let max_pixels = args.pixels.unwrap_or((3840, 2160));
     if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
@@ -1132,6 +1134,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     width_m: arrangement.width_m / arrangement.panels as f32,
                     distance_m: arrangement.distance_m,
                     height_m: arrangement.height_m,
+                    side_angle_deg: arrangement.side_angle_deg,
+                    arc_angle_deg: arrangement.arc_angle_deg(),
                     cursor_scale,
                     stats_panel: stats_on,
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
@@ -1332,6 +1336,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
                 Action::Distance(d) => arrangement.distance_m = d,
                 Action::Height(h) => arrangement.height_m = h,
+                Action::SideAngle(a) => {
+                    arrangement.side_angle_deg = a.map(|d| d.clamp(0.0, Arrangement::MAX_SIDE_ANGLE_DEG));
+                    args.side_angle_deg = arrangement.side_angle_deg;
+                }
                 Action::Recentre => {
                     if let Some(head) = &last_head {
                         let h: &screenpane_input::Ray = head;
@@ -1690,6 +1698,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("mic", mic.enabled);
         s.set("full_canvas_copy", args.full_canvas_copy);
         s.set("smear_after_loss", args.smear_after_loss);
+        s.set("side_angle_deg", args.side_angle_deg.map_or("arc".to_owned(), |d| format!("{d:.0}")));
         // The log filter only when chosen in the menu (a filter typed with --log or written by hand stays).
         if let Some(on) = log_choice {
             s.set("log", if on { crate::DEBUG_LOG_FILTER } else { "" });

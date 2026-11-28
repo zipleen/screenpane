@@ -24,6 +24,10 @@ pub struct MenuState {
     pub width_m: f32,
     pub distance_m: f32,
     pub height_m: f32,
+    /// Two screens: the angle of the second one to the first (degrees), None for the arc around the user; and
+    /// the arc's angle, shown while on the arc.
+    pub side_angle_deg: Option<f32>,
+    pub arc_angle_deg: f32,
     /// Size of the pointer (the Mac's cursor), 1 = its own size.
     pub cursor_scale: f32,
     /// The stats panel is shown.
@@ -186,6 +190,8 @@ pub enum Action {
     Width(f32),
     Distance(f32),
     Height(f32),
+    /// The second screen's angle to the first (degrees), or None for the arc.
+    SideAngle(Option<f32>),
     CursorScale(f32),
     StatsPanel(bool),
     DebugLog(bool),
@@ -229,6 +235,9 @@ pub const CURSOR_SCALE: (f32, f32) = (0.5, 8.0);
 pub const SCROLL_SPEED: (f32, f32) = (0.25, 8.0);
 /// One press of Bigger/Smaller or Closer/Farther: this factor.
 pub const STEP: f32 = 1.15;
+/// One press of Flatter/Turn in: this many degrees; and the largest side angle (`screenpane_input::Layout`).
+pub const SIDE_STEP_DEG: f32 = 10.0;
+pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsTab {
@@ -487,6 +496,25 @@ fn draw_settings(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &m
             slider(ui, "Size", s.width_m, WIDTH_M, Some(["Smaller", "Bigger"]), Action::Width);
             slider(ui, "Distance", s.distance_m, DISTANCE_M, Some(["Closer", "Farther"]), Action::Distance);
             slider(ui, "Height", s.height_m, HEIGHT_M, None, Action::Height);
+            if s.dual {
+                ui.horizontal(|ui| {
+                    ui.add_sized([110.0, 36.0], egui::Label::new("Side angle"));
+                    let now = s.side_angle_deg.unwrap_or(s.arc_angle_deg);
+                    if button(ui, rects, "Angle auto", "Around me", s.side_angle_deg.is_none(), None)
+                        && s.side_angle_deg.is_some() {
+                        actions.push(Action::SideAngle(None));
+                    }
+                    if button(ui, rects, "Angle less", "Flatter", false, None) {
+                        actions.push(Action::SideAngle(Some(((now / SIDE_STEP_DEG).round() - 1.0).max(0.0)
+                            * SIDE_STEP_DEG)));
+                    }
+                    ui.add_sized([70.0, 36.0], egui::Label::new(format!("{now:.0}\u{b0}")));
+                    if button(ui, rects, "Angle more", "Turn in", false, None) {
+                        actions.push(Action::SideAngle(Some((((now / SIDE_STEP_DEG).round() + 1.0) * SIDE_STEP_DEG)
+                            .min(MAX_SIDE_ANGLE_DEG))));
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 if button(ui, rects, "Recentre", "Recentre", false, None) {
                     actions.push(Action::Recentre);
@@ -799,7 +827,8 @@ mod tests {
 
     fn state() -> MenuState {
         MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
-            dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, cursor_scale: 2.0,
+            dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
+            arc_angle_deg: 62.5, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false,
             mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(),
@@ -856,6 +885,18 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Bigger"), vec![Action::Width(1.8 * STEP)]);
         assert_eq!(click(&mut m, &s, "Closer"), vec![Action::Distance(1.5 / STEP)]);
         assert_eq!(click(&mut m, &s, "Recentre"), vec![Action::Recentre]);
+        let mut two = state();
+        two.dual = true;
+        run(&mut m, &two, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &two, "Angle less"), vec![Action::SideAngle(Some(50.0))], "from the arc's 62.5");
+        assert_eq!(click(&mut m, &two, "Angle more"), vec![Action::SideAngle(Some(70.0))]);
+        assert_eq!(click(&mut m, &two, "Angle auto"), vec![], "already on the arc");
+        two.side_angle_deg = Some(90.0);
+        run(&mut m, &two, None, false);
+        assert_eq!(click(&mut m, &two, "Angle more"), vec![Action::SideAngle(Some(90.0))], "at most 90");
+        assert_eq!(click(&mut m, &two, "Angle auto"), vec![Action::SideAngle(None)]);
+        run(&mut m, &s, None, false);
         assert_eq!(click(&mut m, &s, "Pointer bigger"), vec![Action::CursorScale(2.5)]);
         assert_eq!(click(&mut m, &s, "Quit"), vec![Action::Quit]);
         assert_eq!(click(&mut m, &s, "Room"), vec![], "already chosen: no action");
