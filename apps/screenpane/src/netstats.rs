@@ -41,7 +41,8 @@ pub struct Sample {
     pub frozen_ms: f32,
     pub audio_pps: f32,
     pub audio_sound_ps: f32,
-    /// CPU busy percent: the whole Frame, its busiest fast core, and ScreenPane (100 = one core).
+    /// CPU busy percent: the whole Frame, its busiest fast core, and ScreenPane. All are shares of
+    /// the whole Frame (100 = every core busy), except the busiest core, so one warning line fits all three.
     pub cpu_total: f32,
     pub cpu_fast_max: f32,
     pub cpu_self: f32,
@@ -124,7 +125,7 @@ type CpuReading = (Vec<(u64, u64)>, u64, std::time::Instant);
 const FAST: [usize; 6] = [2, 3, 4, 5, 6, 7];
 
 impl Cpu {
-    /// (whole Frame %, busiest fast core %, this process % of one core). NaN on the first call.
+    /// (whole Frame %, busiest fast core %, this process % of the whole Frame). NaN on the first call.
     pub fn sample(&mut self) -> (f32, f32, f32) {
         let stat = std::fs::read_to_string("/proc/stat").map(|t| parse_proc_stat(&t)).unwrap_or_default();
         // utime + stime of this process, in clock ticks (fields 14 and 15 of /proc/self/stat).
@@ -143,7 +144,9 @@ impl Cpu {
                 let fast = FAST.iter().filter(|&&c| c + 1 < stat.len()).map(|&c| pct(c + 1)).fold(f32::NAN, f32::max);
                 // Clock ticks are 100 per second on Linux (USER_HZ).
                 let secs = now.duration_since(*at).as_secs_f32().max(1e-3);
-                (pct(0), fast, (own - prev_own.min(&own)) as f32 / 100.0 / secs * 100.0)
+                // Divided by the core count, so it shares the scale of the whole-Frame line.
+                let cores = (stat.len() - 1).max(1) as f32;
+                (pct(0), fast, (own - prev_own.min(&own)) as f32 / 100.0 / secs * 100.0 / cores)
             }
             _ => (f32::NAN, f32::NAN, f32::NAN),
         };
@@ -351,7 +354,8 @@ impl History {
             Chart { title: "Decode time per picture", unit: "ms", lines: vec![("avg", self.series(|s| s.decode_avg_ms)),
                 ("worst", self.series(|s| s.decode_worst_ms))], min_top: 20.0, warn_above: Some(16.7) },
             Chart { title: "CPU", unit: "%", lines: vec![("Frame", self.series(|s| s.cpu_total)),
-                ("busiest fast core", self.series(|s| s.cpu_fast_max)), ("ScreenPane", self.series(|s| s.cpu_self))],
+                ("busiest fast core", self.series(|s| s.cpu_fast_max)),
+                ("ScreenPane (of the Frame)", self.series(|s| s.cpu_self))],
                 min_top: 100.0, warn_above: Some(90.0) },
             Chart { title: "Packet loss (worst tile)", unit: "%", lines: vec![("display 1", self.series(|s| s.loss_pct)),
                 ("display 2", self.series(|s| s.loss2_pct))], min_top: 1.0, warn_above: Some(1.0) },
