@@ -51,6 +51,19 @@ pub struct MenuState {
     pub connect: Option<ConnectState>,
     /// The microphone to the Mac (the Mic tab).
     pub mic: MicState,
+    /// The Macs in this session, left to right (screens of Mac 1 first).
+    pub macs: Vec<MacLine>,
+    /// Another Mac can be added (fewer than 2 Macs, and one more fits on the canvas).
+    pub can_add_mac: bool,
+}
+
+/// One connected Mac, for the Mac tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacLine {
+    /// The profile name or host.
+    pub name: String,
+    /// A few words: "connected", "reconnecting", "connecting", plus the Mac's own state if known.
+    pub state: String,
 }
 
 /// A text field of the Mic tab.
@@ -169,6 +182,8 @@ pub struct ConnectState {
     pub options: ConnectOptions,
     /// The address of a computer on the Frame's USB cable network, when that link is up.
     pub usb_mac: Option<String>,
+    /// The Macs page was opened to add a Mac to the running session (not the first connection).
+    pub adding: bool,
 }
 
 /// The password while "Show" is on. Its `Debug` output hides the text, so a log line cannot leak it.
@@ -239,6 +254,12 @@ pub enum Action {
     Layout(usize),
     /// Back to the Macs page.
     Disconnect,
+    /// Mac tab: open the Macs page to add another Mac to the session.
+    AddMac,
+    /// Mac tab: end the session with Mac `i` only (the others stay).
+    DisconnectMac(usize),
+    /// Macs or Login page while adding: back to the session menu without adding.
+    CancelAdd,
     Close,
     Quit,
     /// A field was chosen, or a key typed into the chosen field.
@@ -649,12 +670,14 @@ fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mu
                 }
                 None => help(ui, "Curtain is only for a shared screen."),
             }
+            draw_macs_list(ui, s, actions, rects);
         }
         SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
         SettingsTab::App => draw_app(ui, s, st, actions, rects),
     }
     bottom_bar(ui, rects, actions, |ui, rects, actions| {
-        if button(ui, rects, "Disconnect", "Disconnect", false, Some([150.0, 40.0])) {
+        let all = if s.macs.len() >= 2 { "Disconnect all" } else { "Disconnect" };
+        if button(ui, rects, "Disconnect", all, false, Some([150.0, 40.0])) {
             actions.push(Action::Disconnect);
         }
         let stats = if s.stats_panel { "Hide stats" } else { "Show stats" };
@@ -665,6 +688,37 @@ fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mu
             actions.push(Action::Close);
         }
     });
+}
+
+/// Mac tab: a row per Mac when there are two (with its own Disconnect), and Add a Mac.
+fn draw_macs_list(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    if s.macs.len() >= 2 {
+        ui.add_space(8.0);
+        for (i, mac) in s.macs.iter().enumerate() {
+            egui::Frame::new().fill(CARD).corner_radius(10).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("Mac {}: {}", i + 1, mac.name)).strong());
+                        help(ui, &mac.state);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, rects, &format!("Disconnect Mac {}", i + 1), "Disconnect", false,
+                            Some([150.0, 40.0])) {
+                            actions.push(Action::DisconnectMac(i));
+                        }
+                    });
+                });
+            });
+        }
+    }
+    ui.add_space(8.0);
+    if primary(ui, rects, "Add a Mac", "Add a Mac", s.can_add_mac, [200.0, 40.0]) {
+        actions.push(Action::AddMac);
+    }
+    if !s.can_add_mac && s.macs.len() >= 2 {
+        help(ui, "Two Macs is the most.");
+    }
 }
 
 /// Screens tab: how many, the Mac's resolution, size and place.
@@ -807,7 +861,11 @@ fn draw_before_session(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &
 
 /// The Macs page: a card per saved profile, the Mac on the USB cable, and a new profile.
 fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
-    title(ui, "Your Macs", Some("Choose a Mac to connect to."));
+    if c.adding {
+        title(ui, "Add a Mac", Some("Choose a Mac to add to this session."));
+    } else {
+        title(ui, "Your Macs", Some("Choose a Mac to connect to."));
+    }
     error_box(ui, &if c.profile.is_none() { c.error.clone() } else { None });
     ui.add_space(4.0);
     let cable_known = c.usb_mac.as_ref().is_some_and(|ip| c.profiles.iter().any(|p| &p.host == ip));
@@ -874,6 +932,9 @@ fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mu
         help(ui, &format!("{} more: the most recently used are shown.", c.profiles.len() - MAX_CARDS));
     }
     bottom_bar(ui, rects, actions, |ui, rects, actions| {
+        if c.adding && button(ui, rects, "Cancel", "Cancel", false, Some([120.0, 40.0])) {
+            actions.push(Action::CancelAdd);
+        }
         if button(ui, rects, "New Mac", "+ New Mac", false, Some([150.0, 40.0])) {
             actions.push(Action::NewProfile);
             st.page = Page::Edit;
@@ -894,7 +955,17 @@ fn draw_login(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &m
         let name = if c.name.is_empty() { c.host.as_str() } else { c.name.as_str() };
         ui.heading(RichText::new(name).strong());
         ui.label(RichText::new(format!("{} @ {}", c.user, c.host)).color(HELP));
+        if c.adding {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, rects, "Cancel", "Cancel", false, Some([110.0, 40.0])) {
+                    actions.push(Action::CancelAdd);
+                }
+            });
+        }
     });
+    if c.adding {
+        help(ui, "Add a Mac to this session.");
+    }
     error_box(ui, &c.error);
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
     let pin_field = |ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>| {
@@ -1232,7 +1303,8 @@ mod tests {
             arc_angle_deg: 62.5, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
             smear_after_loss: false, mac_state: Some("curtain on, it can be changed".into()),
-            layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default() }
+            layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default(),
+            macs: Vec::new(), can_add_mac: false }
     }
 
     fn options() -> ConnectOptions {
@@ -1249,7 +1321,7 @@ mod tests {
         MenuState { connect: Some(ConnectState { name: "Studio".into(), host: "mac.local".into(), user: "me".into(),
             password_len: 3, password_shown: None, pin_len: 0, saved_password: false, focus: Field::Password,
             error: None, busy: false, profiles: vec![card("Studio", "mac.local", false), card("", "mini.local", true)],
-            profile: Some(0), options: options(), usb_mac: None }), ..state() }
+            profile: Some(0), options: options(), usb_mac: None, adding: false }), ..state() }
     }
 
     fn with(s: &MenuState, f: impl FnOnce(&mut ConnectState)) -> MenuState {
@@ -1344,6 +1416,63 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Picture copy: Whole canvas"), vec![Action::FullCanvasCopy(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Smear"), vec![Action::SmearAfterLoss(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Freeze"), vec![], "already in use");
+    }
+
+    fn two_macs() -> MenuState {
+        MenuState { macs: vec![
+            MacLine { name: "Studio".into(), state: "connected".into() },
+            MacLine { name: "A very long Mac name for the second one".into(), state: "reconnecting".into() }],
+            ..state() }
+    }
+
+    #[test]
+    fn two_macs_have_a_row_each() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = two_macs();
+        run(&mut m, &s, None, false);
+        click(&mut m, &s, "tab Mac");
+        fits(&m);
+        assert!(m.rects.contains_key("Disconnect Mac 1"));
+        assert_eq!(click(&mut m, &s, "Disconnect Mac 2"), vec![Action::DisconnectMac(1)]);
+        assert_eq!(click(&mut m, &s, "Disconnect Mac 1"), vec![Action::DisconnectMac(0)]);
+        assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect], "Disconnect all");
+        assert_eq!(click(&mut m, &s, "Add a Mac"), vec![], "two Macs is the most");
+        // One Mac: no rows.
+        let one = MenuState { macs: vec![MacLine { name: "Studio".into(), state: "connected".into() }], ..state() };
+        run(&mut m, &one, None, false);
+        assert!(!m.rects.contains_key("Disconnect Mac 1"));
+    }
+
+    #[test]
+    fn add_a_mac_button() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let mut s = state();
+        run(&mut m, &s, None, false);
+        click(&mut m, &s, "tab Mac");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Add a Mac"), vec![], "not allowed");
+        s.can_add_mac = true;
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Add a Mac"), vec![Action::AddMac]);
+    }
+
+    #[test]
+    fn adding_pages_cancel() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = with(&connect_state(), |c| c.adding = true);
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Cancel"), vec![Action::CancelAdd]);
+        assert_eq!(click(&mut m, &s, "open 0"), vec![Action::OpenProfile(0)]);
+        fits(&m);
+        assert!(m.rects.contains_key("Password"), "the login page");
+        assert_eq!(click(&mut m, &s, "Cancel"), vec![Action::CancelAdd]);
+        // Not adding: no Cancel.
+        let plain = connect_state();
+        click(&mut m, &plain, "Back");
+        run(&mut m, &plain, None, false);
+        assert!(!m.rects.contains_key("Cancel"));
     }
 
     #[test]

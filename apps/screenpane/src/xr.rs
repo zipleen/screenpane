@@ -278,7 +278,7 @@ impl ConnectForm {
             password_shown: self.show_password.then(|| screenpane_ui::Shown(self.password.clone())),
             pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus,
             error: self.error.clone(), busy: self.busy, profiles, profile: self.profile, options: self.options,
-            usb_mac: usb_mac.map(|a| a.to_string()) }
+            usb_mac: usb_mac.map(|a| a.to_string()), adding: false }
     }
 
     /// Fills the form from a saved profile: no password, no PIN.
@@ -1381,6 +1381,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     layout: layout_index(&args.keyboard_layout, &args.keyboard_variant),
                     connect: form.as_ref().map(|f| f.state(&servers, &vault_list, usb.0)),
                     mic: mic.state(mic_host.as_deref()),
+                    macs: Vec::new(), // step 5b
+                    can_add_mac: false, // step 5b
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -1636,6 +1638,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::MicFocus(f) => mic.focus(f),
+                Action::AddMac | Action::DisconnectMac(_) | Action::CancelAdd => {} // step 5b
                 Action::Close => menu_open = form.is_some(),
                 Action::Quit => STOP.store(true, Ordering::Relaxed),
             }
