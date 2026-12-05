@@ -24,7 +24,9 @@ use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConf
 use screenpane_render::menu::MenuRenderer;
 use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::stats::StatsView;
-use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, ProfileCard, TextKey};
+use screenpane_ui::{
+    Action, ConnectOptions, ConnectState, Field, MacLine, Menu, MenuState, Opt, ProfileCard, TextKey,
+};
 
 use crate::macs;
 use crate::mic::Mic;
@@ -254,6 +256,8 @@ struct ConnectForm {
     profile: Option<usize>,
     /// "Show" is on: the password goes to the menu panel (memory only, never logged or saved).
     show_password: bool,
+    /// The page was opened to add a Mac to the running session (ADR 0011).
+    adding: bool,
 }
 
 impl ConnectForm {
@@ -278,7 +282,7 @@ impl ConnectForm {
             password_shown: self.show_password.then(|| screenpane_ui::Shown(self.password.clone())),
             pin_len: self.pin.chars().count(), saved_password: saved.contains(&key), focus: self.focus,
             error: self.error.clone(), busy: self.busy, profiles, profile: self.profile, options: self.options,
-            usb_mac: usb_mac.map(|a| a.to_string()), adding: false }
+            usb_mac: usb_mac.map(|a| a.to_string()), adding: self.adding }
     }
 
     /// Fills the form from a saved profile: no password, no PIN.
@@ -310,6 +314,7 @@ impl ConnectForm {
             name: String::new(),
             profile: None,
             show_password: false,
+            adding: false,
             host: args.host.clone().unwrap_or_default(),
             user: args.user.clone().unwrap_or_default(),
             password: String::new(),
@@ -520,7 +525,7 @@ impl Feed {
     }
 }
 
-/// The session of the first feed (the Mac status in the menu, display sizes: per Mac in step 5).
+/// The session of the first feed (Mac 1: the Mac status line of the menu).
 fn first_session(feeds: &[Feed]) -> Option<&Session> {
     feeds.first().and_then(Feed::session)
 }
@@ -539,7 +544,7 @@ fn send_pointer(feeds: &[Feed], router: &mut macs::Router, spans: &[macs::MacSpa
     }
 }
 
-/// No feeds any more: forget held buttons, held keys and cursor shapes.
+/// Forget held buttons, held keys and cursor shapes (feeds were removed or no feed is left).
 fn reset_routing(router: &mut macs::Router, held_keys: &mut macs::HeldKeys, cursor_shapes: &mut Vec<CursorKind>) {
     router.reset();
     held_keys.clear();
@@ -589,6 +594,14 @@ struct Live {
     reconnector: Reconnector,
     retry_due: Option<Instant>,
     session_args: crate::SessionArgs,
+    /// The Mac's address as typed (a name or an IPv4 address), for the menu and the saved settings.
+    host: String,
+    /// The link is up now (a Connected event, and no drop since).
+    connected: bool,
+    /// It was up at least once.
+    was_connected: bool,
+    /// Started from the Connect page and not connected yet: the page's profile and password are for this feed.
+    from_form: bool,
 }
 
 /// What a live session reported this frame, for the main loop.
@@ -607,8 +620,15 @@ impl Live {
     fn start(cfg: session::Config, request: DisplayRequest, displays: u32, reconnect: bool,
         session_args: crate::SessionArgs) -> Self {
         let (session, rx) = crate::start_session(cfg.clone(), request, displays);
+        let host = cfg.host.to_string();
         Self { cfg, request, displays, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
-            retry_due: None, session_args }
+            retry_due: None, session_args, host, connected: false, was_connected: false, from_form: false }
+    }
+
+    /// Sets the address as the user typed it.
+    fn with_host(mut self, host: &str) -> Self {
+        self.host = host.to_owned();
+        self
     }
 
     /// A new session now, with the current request and number of displays (the old one ends first, so its UDP
@@ -619,6 +639,7 @@ impl Live {
             s.shutdown();
         }
         self.rx = None;
+        self.connected = false;
         self.retry_due = Some(Instant::now());
     }
 
@@ -644,6 +665,7 @@ impl Live {
             let cfg = session::Config { resumed: true, ..self.cfg.clone() };
             let (session, rx) = crate::start_session(cfg, self.request, self.displays);
             (self.session, self.rx) = (Some(session), Some(rx));
+            self.connected = false;
             news.restarted = true;
         }
         let events: Vec<Event> = self.rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -662,6 +684,7 @@ impl Live {
                 Event::Connected => {
                     info!("{}", if self.reconnector.reconnecting() { "reconnected" } else { "connected" });
                     self.reconnector.connected();
+                    (self.connected, self.was_connected) = (true, true);
                     news.connected = true;
                     if let Some(s) = &self.session {
                         crate::on_connected(s, &self.session_args);
@@ -684,6 +707,7 @@ impl Live {
         match self.reconnector.ended(retryable) {
             OnEnd::Retry(delay) => {
                 warn!("{reason}; reconnecting in {} s", delay.as_secs());
+                self.connected = false;
                 // Joins the old threads, so the UDP ports are free for the next session.
                 if let Some(s) = self.session.take() {
                     s.shutdown();
@@ -769,7 +793,7 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
 
 /// The Mac's address and options for a session.
 fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate::MacArgs {
-    crate::MacArgs { host, user, port: a.port, share_ports: false, pixels, scale: a.scale,
+    crate::MacArgs { host, user, port: a.port, share_ports: true, pixels, scale: a.scale,
         decode_threads: a.decode_threads, session: a.session.clone() }
 }
 
@@ -806,6 +830,7 @@ fn update_active(servers: &mut [Server], saved: &mut Option<(PathBuf, Settings)>
 }
 
 /// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
+/// While adding, the new feed is pushed after the running ones; else it replaces them.
 fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrArgs, pixels: (u32, u32),
     displays: u32) {
     let Some(f) = form.as_mut().filter(|f| !f.busy) else { return };
@@ -815,16 +840,104 @@ fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrA
     }
     let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), pixels);
     match crate::session_config_with(&mac, std::mem::take(&mut f.password), args.stats_json.clone()) {
+        Ok((mut cfg, _)) if f.adding && feeds.iter().filter_map(Feed::live_ref).any(|l| l.cfg.host == cfg.host) => {
+            // The shared media ports need two addresses.
+            wipe(&mut cfg.password);
+            f.error = Some("This Mac is already in the session.".into());
+        }
         Ok((cfg, request)) => {
             cfg.op.lock().after_loss = after_loss(args.smear_after_loss);
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
-            *feeds = vec![Feed::live(Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
-                args.session.clone()))];
+            let mut live = Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
+                args.session.clone()).with_host(&mac.host);
+            live.from_form = true;
+            if f.adding {
+                feeds.push(Feed::live(live));
+            } else {
+                *feeds = vec![Feed::live(live)];
+            }
         }
         Err(e) => f.error = Some(format!("{e:#}")),
     }
+}
+
+/// The most Macs in one session (two fit on the canvas, ADR 0011).
+const MAX_MACS: usize = 2;
+
+/// "Add a Mac" is offered when only live Macs run (no test clips), at least one has a session, there is room for
+/// one more, and the Connect page is not open already.
+fn can_add_mac(feeds: usize, live: usize, session_up: bool, form_open: bool) -> bool {
+    feeds >= 1 && live == feeds && feeds < MAX_MACS && session_up && !form_open
+}
+
+/// The words after a Mac's name in the menu. `own` is the Mac's own state (from its session flags).
+fn mac_line_state(session_up: bool, connected: bool, was_connected: bool, own: Option<String>) -> String {
+    match (session_up, connected, was_connected) {
+        (true, true, _) => own.map_or_else(|| "connected".to_owned(), |o| format!("connected, {o}")),
+        (true, false, false) => "connecting".to_owned(),
+        _ => "reconnecting".to_owned(),
+    }
+}
+
+/// The name of a Mac in the menu: its saved profile's name, else its address.
+fn mac_name(servers: &[Server], host: &str) -> String {
+    servers.iter().find(|s| s.host == host && !s.name.is_empty()).map_or_else(|| host.to_owned(),
+        |s| s.name.clone())
+}
+
+/// One menu line per feed.
+fn mac_lines(feeds: &[Feed], servers: &[Server]) -> Vec<MacLine> {
+    let mut clips = 0;
+    feeds.iter().map(|f| match &f.source {
+        Source::Clip(_) => {
+            clips += 1;
+            MacLine { name: format!("Test clips {clips}"), state: "playing".into() }
+        }
+        Source::Live(l) => MacLine { name: mac_name(servers, &l.host), state: mac_line_state(l.session.is_some(),
+            l.connected, l.was_connected, mac_state(l.session.as_ref().and_then(Session::session_flags))) },
+    }).collect()
+}
+
+/// Removes the items at `gone` (indices of `items`, any order, repeats ignored), keeping the order of the rest.
+fn remove_at<T>(items: &mut Vec<T>, gone: &[usize]) {
+    let mut i = 0;
+    items.retain(|_| {
+        i += 1;
+        !gone.contains(&(i - 1))
+    });
+}
+
+/// Ends the sessions of the feeds at `gone` and removes them. The old password is wiped.
+fn drop_feeds(feeds: &mut Vec<Feed>, gone: &[usize]) {
+    for &i in gone {
+        if let Some(live) = feeds.get_mut(i).and_then(Feed::live_mut) {
+            if let Some(s) = live.session.take() {
+                s.shutdown();
+            }
+            wipe(&mut live.cfg.password);
+        }
+    }
+    remove_at(feeds, gone);
+}
+
+/// Mac 1 left and another Mac moved up: it is now the one for the mic and the saved settings.
+fn set_primary(args: &mut XrArgs, feeds: &[Feed]) {
+    if let Some(l) = feeds.first().and_then(Feed::live_ref) {
+        info!("Mac 1 is now {}", l.host);
+        args.host = Some(l.host.clone());
+        args.user = Some(l.cfg.user.clone());
+    }
+}
+
+/// Feeds were removed: the canvas and its converter are rebuilt from the feeds that are left, and routing starts
+/// again (the feed numbers moved, so held buttons, held keys and cursor shapes would point to the wrong Mac).
+fn after_removal<T>(router: &mut macs::Router, held_keys: &mut macs::HeldKeys, cursor_shapes: &mut Vec<CursorKind>,
+    mac_layout: &mut Option<macs::MacLayout>, converter: &mut Option<T>) {
+    *mac_layout = None;
+    reset_routing(router, held_keys, cursor_shapes);
+    drop(converter.take());
 }
 
 /// What pippin does with the pictures after a lost packet.
@@ -953,12 +1066,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 PasswordPrompt::Auto => known && std::io::stdin().is_terminal(),
             };
             if terminal {
-                let mut mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
+                let mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
                     args.user.clone().context("give --user")?, first_pixels);
                 let mut macs = vec![(mac.clone(), args.stats_json.clone())];
                 if let Some(host) = args.second_host.clone() {
-                    // Two Macs (ADR 0011): both share the media ports.
-                    mac.share_ports = true;
+                    // Two Macs (ADR 0011): both share the media ports (`mac_args` sets that).
                     let user = args.second_user.clone().unwrap_or_else(|| mac.user.clone());
                     macs = vec![(mac.clone(), args.stats_json.clone()), (crate::MacArgs { host, user, ..mac },
                         args.stats_json.as_deref().map(crate::second_path))];
@@ -973,14 +1085,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 {
                     bail!("both Macs have the address {}: the shared media ports need two addresses", a.0.host);
                 }
-                configs.into_iter().map(|(cfg, request)| {
+                configs.into_iter().zip(&macs).map(|((cfg, request), (mac, _))| {
                     Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On,
-                        args.session.clone()))
+                        args.session.clone()).with_host(&mac.host))
                 }).collect()
             } else {
                 if args.second_host.is_some() {
                     warn!("--second-host needs both passwords on the terminal (--password-prompt terminal): \
-                        ignored; the second Mac comes with the menu in a later step");
+                        ignored; add the second Mac with the menu (Add a Mac)");
                 }
                 info!("waiting for the password on the Connect page");
                 Vec::new()
@@ -1058,47 +1170,57 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut snapshot_done = false;
     // The live session in use was started from the Connect page; it ended (back to the page).
     let mut from_page = form.is_some();
-    let mut ended_live = false;
 
     loop {
         let timed_out = args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds);
         cursor_shapes.resize(feeds.len(), CursorKind::Dot);
-        // Live session: events, reconnects, cursor shapes.
+        // Live session: events, reconnects, cursor shapes. Feeds that ended are removed after the loop (the loop
+        // indexes `cursor_shapes` and `held_keys` by feed).
+        let mut gone: Vec<usize> = Vec::new();
+        // Why a Mac that was in the session (not the one being added) ended.
+        let mut ended_reason: Option<String> = None;
         for (fi, feed) in feeds.iter_mut().enumerate() {
             let Feed { source: Source::Live(live), store, .. } = feed else { continue };
             let news = live.poll(store);
-            if news.connected
-                && let Some(mut f) = form.take()
-            {
-                // Connected from the Connect page: remember where (a saved Mac, newest first), forget the
-                // password.
-                let server = f.server();
-                let at = f.profile.filter(|&i| servers.get(i).is_some_and(|sv| sv.host == server.host))
-                    .or_else(|| servers.iter().position(|s| s.host == server.host && s.user == server.user));
-                if let Some(i) = at {
-                    servers.remove(i);
+            if news.connected && live.from_form {
+                live.from_form = false;
+                if let Some(mut f) = form.take() {
+                    // Connected from the Connect page: remember where (a saved Mac, newest first), forget the
+                    // password.
+                    let server = f.server();
+                    let at = f.profile.filter(|&i| servers.get(i).is_some_and(|sv| sv.host == server.host))
+                        .or_else(|| servers.iter().position(|s| s.host == server.host && s.user == server.user));
+                    if let Some(i) = at {
+                        servers.remove(i);
+                    }
+                    servers.insert(0, server);
+                    servers.truncate(MAX_SERVERS);
+                    persist(&mut saved, &servers);
+                    if let (Some((host, user, pin, password)), Some(path)) = (pending_save.take(), vault_path.clone())
+                    {
+                        vault_list.retain(|k| !(k.0 == host && k.1 == user));
+                        vault_list.push((host.clone(), user.clone()));
+                        std::thread::spawn(move || match Vault::load(&path).store(&host, &user, &pin, &password) {
+                            Ok(()) => info!("password saved for {user}@{host} (encrypted with the PIN)"),
+                            Err(e) => warn!("saving the password: {e:#}"),
+                        });
+                    }
+                    wipe(&mut f.pin);
+                    if fi == 0 {
+                        // Mac 1 is the one for the mic and the saved settings.
+                        args.host = Some(std::mem::take(&mut f.host).trim().to_owned());
+                        args.user = Some(std::mem::take(&mut f.user).trim().to_owned());
+                    }
+                    wipe(&mut f.password);
+                    menu_open = false;
                 }
-                servers.insert(0, server);
-                servers.truncate(MAX_SERVERS);
-                persist(&mut saved, &servers);
-                if let (Some((host, user, pin, password)), Some(path)) = (pending_save.take(), vault_path.clone()) {
-                    vault_list.retain(|k| !(k.0 == host && k.1 == user));
-                    vault_list.push((host.clone(), user.clone()));
-                    std::thread::spawn(move || match Vault::load(&path).store(&host, &user, &pin, &password) {
-                        Ok(()) => info!("password saved for {user}@{host} (encrypted with the PIN)"),
-                        Err(e) => warn!("saving the password: {e:#}"),
-                    });
-                }
-                wipe(&mut f.pin);
-                args.host = Some(std::mem::take(&mut f.host).trim().to_owned());
-                args.user = Some(std::mem::take(&mut f.user).trim().to_owned());
-                wipe(&mut f.password);
-                menu_open = false;
             }
             if let Some(reason) = news.ended {
-                warn!("session ended: {reason}");
-                if args.password_prompt == PasswordPrompt::Xr || from_page {
-                    // Back to the Connect page with the reason (a wrong password, the Mac went away).
+                warn!("session of Mac {} ended: {reason}", fi + 1);
+                gone.push(fi);
+                if live.from_form {
+                    // Not connected yet (a wrong password, the Mac is not there): the reason goes to the page. The
+                    // other Macs keep running.
                     let f = form.get_or_insert_with(|| ConnectForm::new(&args, displays_per_mac == 2,
                         resolution == Resolution::Dynamic, None));
                     wipe(&mut f.password);
@@ -1107,9 +1229,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     f.error = Some(reason);
                     f.busy = false;
                     f.focus = Field::Password;
-                    ended_live = true;
                 } else {
-                    ended = true;
+                    ended_reason = Some(reason);
                 }
             }
             if news.restarted {
@@ -1120,7 +1241,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 router.reset();
                 held_keys.forget_mac(fi);
             }
-            for c in news.cursors.into_iter().filter(|_| !ended_live) {
+            for c in news.cursors.into_iter().filter(|_| !gone.contains(&fi)) {
                 let id = macs::cursor_id(fi, c.cache_id);
                 cursor_shapes[fi] = match (c.width, c.height, &c.rgba) {
                     (0, _, _) | (_, 0, _) => CursorKind::Hidden,
@@ -1139,12 +1260,36 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 };
             }
         }
-        if ended_live {
-            ended_live = false;
-            feeds.clear();
-            mac_layout = None;
-            reset_routing(&mut router, &mut held_keys, &mut cursor_shapes);
-            drop(converter.take());
+        if !gone.is_empty() {
+            let first_gone = gone.contains(&0);
+            drop_feeds(&mut feeds, &gone);
+            after_removal(&mut router, &mut held_keys, &mut cursor_shapes, &mut mac_layout, &mut converter);
+            if feeds.is_empty() {
+                // No Mac is left. A form that was adding has nothing to add to now.
+                if let Some(f) = form.as_mut() {
+                    f.adding = false;
+                }
+                if let Some(reason) = ended_reason {
+                    if args.password_prompt == PasswordPrompt::Xr || from_page {
+                        // Back to the Connect page with the reason (a wrong password, the Mac went away).
+                        let f = form.get_or_insert_with(|| ConnectForm::new(&args, displays_per_mac == 2,
+                            resolution == Resolution::Dynamic, None));
+                        wipe(&mut f.password);
+                        wipe(&mut f.pin);
+                        pending_save = None;
+                        f.error = Some(reason);
+                        f.busy = false;
+                        f.focus = Field::Password;
+                    } else {
+                        ended = true;
+                    }
+                }
+            } else {
+                info!("{} Mac(s) left in the session", feeds.len());
+                if first_gone {
+                    set_primary(&mut args, &feeds);
+                }
+            }
         }
         if form.is_some() {
             menu_open = true; // the Connect page stays up until connected
@@ -1225,8 +1370,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             arrangement.surface_regions((l.canvas_width(), l.height()), &regions)
         });
         // The Mac the microphone goes to: the one we are connected to.
-        let mic_host: Option<String> =
-            (feeds.iter().any(Feed::is_live) && form.is_none()).then(|| args.host.clone()).flatten();
+        // (Not while the Connect page is for the first Mac; while adding, Mac 1 is still in the session.)
+        let mic_host: Option<String> = (feeds.iter().any(Feed::is_live) && form.as_ref().is_none_or(|f| f.adding))
+            .then(|| args.host.clone()).flatten();
         mic.update(mic_host.as_deref());
         // The menu's Mic tab is open on a text field: typed keys go there.
         let mic_typing =
@@ -1381,8 +1527,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     layout: layout_index(&args.keyboard_layout, &args.keyboard_variant),
                     connect: form.as_ref().map(|f| f.state(&servers, &vault_list, usb.0)),
                     mic: mic.state(mic_host.as_deref()),
-                    macs: Vec::new(), // step 5b
-                    can_add_mac: false, // step 5b
+                    macs: mac_lines(&feeds, &servers),
+                    can_add_mac: can_add_mac(feeds.len(), feeds.iter().filter(|f| f.is_live()).count(),
+                        feeds.iter().any(|f| f.session().is_some()), form.is_some()),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -1550,21 +1697,65 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     pointer.set_scroll_speed(args.scroll_speed * f);
                 }
                 Action::ScrollReverse(r) => scroll_reverse = r,
-                Action::Disconnect => {
-                    for live in feeds.iter_mut().filter_map(Feed::live_mut) {
-                        if let Some(s) = live.session.take() {
-                            s.shutdown();
-                        }
+                Action::DisconnectMac(i) if i >= feeds.len() => {}
+                Action::DisconnectMac(i) if feeds.len() > 1 => {
+                    info!("disconnecting Mac {}", i + 1);
+                    drop_feeds(&mut feeds, &[i]);
+                    after_removal(&mut router, &mut held_keys, &mut cursor_shapes, &mut mac_layout, &mut converter);
+                    if i == 0 {
+                        set_primary(&mut args, &feeds);
                     }
+                }
+                Action::Disconnect | Action::DisconnectMac(_) => {
                     if feeds.iter().any(Feed::is_live) {
                         info!("disconnected");
-                        feeds.clear();
-                        mac_layout = None;
-                        reset_routing(&mut router, &mut held_keys, &mut cursor_shapes);
-                        drop(converter.take());
+                        let all: Vec<usize> = (0..feeds.len()).collect();
+                        drop_feeds(&mut feeds, &all);
+                        after_removal(&mut router, &mut held_keys, &mut cursor_shapes, &mut mac_layout,
+                            &mut converter);
+                        // A page that was adding a Mac: its secrets go before the new page.
+                        if let Some(mut old) = form.take() {
+                            wipe(&mut old.password);
+                            wipe(&mut old.pin);
+                        }
+                        pending_save = None;
+                        unlock = None;
                         form = Some(ConnectForm::new(&args, displays_per_mac == 2, resolution == Resolution::Dynamic,
                             None));
                         from_page = true;
+                    }
+                }
+                Action::AddMac => {
+                    let live = feeds.iter().filter(|f| f.is_live()).count();
+                    if can_add_mac(feeds.len(), live, feeds.iter().any(|f| f.session().is_some()), form.is_some()) {
+                        info!("adding a Mac");
+                        let mut f = ConnectForm::new(&args, displays_per_mac == 2, resolution == Resolution::Dynamic,
+                            None);
+                        // Mac 1 is in the session already: the host is for the new Mac.
+                        f.host.clear();
+                        f.focus = Field::Host;
+                        f.adding = true;
+                        form = Some(f);
+                        menu_open = true;
+                    }
+                }
+                Action::CancelAdd => {
+                    if form.as_ref().is_some_and(|f| f.adding) {
+                        info!("adding a Mac cancelled");
+                        if let Some(mut f) = form.take() {
+                            wipe(&mut f.password);
+                            wipe(&mut f.pin);
+                        }
+                        pending_save = None;
+                        unlock = None;
+                        // A Mac that is still connecting for this page goes too.
+                        let gone: Vec<usize> = feeds.iter().enumerate()
+                            .filter(|(_, f)| f.live_ref().is_some_and(|l| l.from_form)).map(|(i, _)| i).collect();
+                        if !gone.is_empty() {
+                            drop_feeds(&mut feeds, &gone);
+                            after_removal(&mut router, &mut held_keys, &mut cursor_shapes, &mut mac_layout,
+                                &mut converter);
+                        }
                     }
                 }
                 Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
@@ -1638,7 +1829,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::MicFocus(f) => mic.focus(f),
-                Action::AddMac | Action::DisconnectMac(_) | Action::CancelAdd => {} // step 5b
                 Action::Close => menu_open = form.is_some(),
                 Action::Quit => STOP.store(true, Ordering::Relaxed),
             }
@@ -1646,16 +1836,21 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // Connect from the Connect page, with its options.
         if connect_requested && let Some(f) = form.as_ref().filter(|f| !f.busy) {
             let o = f.options;
-            args.session.kind = if o.separate { crate::SessionKind::Separate } else { crate::SessionKind::Share };
-            args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
-            args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
-            curtain_on = o.curtain;
-            arrangement.side_angle_deg = o.side_angle_deg;
-            args.side_angle_deg = o.side_angle_deg;
-            mic.switch(o.mic);
-            displays_per_mac = if o.dual { 2 } else { 1 };
-            sizes.switch(&mut arrangement, displays_per_mac);
-            resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
+            let adding = f.adding;
+            if !adding {
+                // An added Mac gets the session's current options (screens, curtain, sound: they are for the
+                // whole session), so the page's options are not applied.
+                args.session.kind = if o.separate { crate::SessionKind::Separate } else { crate::SessionKind::Share };
+                args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
+                args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
+                curtain_on = o.curtain;
+                arrangement.side_angle_deg = o.side_angle_deg;
+                args.side_angle_deg = o.side_angle_deg;
+                mic.switch(o.mic);
+                displays_per_mac = if o.dual { 2 } else { 1 };
+                sizes.switch(&mut arrangement, displays_per_mac);
+                resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
+            }
             let want = wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32);
             let f = form.as_mut().expect("form");
             let key = (f.host.trim().to_owned(), f.user.trim().to_owned());
@@ -1666,7 +1861,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     (None, _) => f.error = Some("Saved passwords need the settings file.".into()),
                     (Some(path), false) => {
                         let pin = Zeroizing::new(std::mem::take(&mut f.pin));
-                        mic.unlock_with(&key.0, &pin);
+                        if !adding {
+                            mic.unlock_with(&key.0, &pin);
+                        }
                         let (tx, rx) = crossbeam_channel::bounded(1);
                         std::thread::spawn(move || {
                             let _ = tx.send(Vault::load(&path).open(&key.0, &key.1, &pin));
@@ -1683,10 +1880,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 } else {
                     pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
                         Zeroizing::new(f.password.clone())));
-                    mic.unlock_with(&key.0, &f.pin);
+                    if !adding {
+                        mic.unlock_with(&key.0, &f.pin);
+                    }
                     connect_now(&mut form, &mut feeds, &args, want, displays_per_mac);
-                    if feeds.iter().any(Feed::is_live) {
-                        asked = (want, displays_per_mac);
+                    // connect_now sets `busy` when a session started.
+                    if form.as_ref().is_some_and(|f| f.busy) {
+                        if !adding {
+                            asked = (want, displays_per_mac);
+                        }
                         from_page = true;
                     } else {
                         pending_save = None;
@@ -1700,14 +1902,17 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         {
             let want = *want;
             unlock = None;
+            let adding = form.as_ref().is_some_and(|f| f.adding);
             if let Some(f) = form.as_mut() {
                 f.busy = false;
                 match result {
                     Ok(pw) => {
                         f.password = String::clone(&pw);
                         connect_now(&mut form, &mut feeds, &args, want, displays_per_mac);
-                        if feeds.iter().any(Feed::is_live) {
-                            asked = (want, displays_per_mac);
+                        if form.as_ref().is_some_and(|f| f.busy) {
+                            if !adding {
+                                asked = (want, displays_per_mac);
+                            }
                             from_page = true;
                         }
                     }
@@ -1893,6 +2098,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 wifi = Some(WifiWatch::start());
             }
             // Is the stream on Wi-Fi at all? With the Mac on the USB cable, Wi-Fi numbers are not the stream's.
+            // (Mac 1 only: the link numbers are the Frame's, one Wi-Fi link for both Macs.)
             if let Some(l) = feeds.first().and_then(Feed::live_ref) {
                 let host = l.cfg.host;
                 if route.is_none_or(|(h, at, _)| h != host || at.elapsed() >= Duration::from_secs(10)) {
@@ -1945,8 +2151,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         l.tiles(), asked.1, asked.0.0, asked.0.1),
                     None => "No picture yet".to_owned(),
                 }];
-                if let Some(m) = mac_state(first_session(&feeds).and_then(Session::session_flags)) {
-                    summary.push(format!("Mac's own display: {m}"));
+                let own: Vec<(usize, String)> = feeds.iter().enumerate()
+                    .filter_map(|(i, f)| Some((i, mac_state(f.session().and_then(Session::session_flags))?))).collect();
+                for (i, m) in &own {
+                    if feeds.len() > 1 {
+                        summary.push(format!("Mac {}'s own display: {m}", i + 1));
+                    } else {
+                        summary.push(format!("Mac's own display: {m}"));
+                    }
                 }
                 if let Some(w) = wifi.as_ref().and_then(WifiWatch::latest) {
                     summary.push(format!("Wi-Fi: {} ({:.0} MHz), signal {:.0} dBm, receive {:.0} Mbit/s ({})", w.band(),
@@ -2066,4 +2278,66 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
     *drawn = 0;
     draw_ms.clear();
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_a_mac_only_with_room_and_live_macs() {
+        assert!(can_add_mac(1, 1, true, false));
+        assert!(!can_add_mac(0, 0, false, false), "no Mac");
+        assert!(!can_add_mac(2, 2, true, false), "two is the most");
+        assert!(!can_add_mac(1, 0, false, false), "test clips");
+        assert!(!can_add_mac(2, 1, true, false), "a clip feed");
+        assert!(!can_add_mac(1, 1, false, false), "no session now");
+        assert!(!can_add_mac(1, 1, true, true), "the Connect page is open (adding, or the first Mac connecting)");
+    }
+
+    #[test]
+    fn mac_line_words() {
+        assert_eq!(mac_line_state(true, false, false, None), "connecting");
+        assert_eq!(mac_line_state(true, true, true, None), "connected");
+        assert_eq!(mac_line_state(true, true, true, Some("curtain on".into())), "connected, curtain on");
+        assert_eq!(mac_line_state(false, false, true, None), "reconnecting");
+        assert_eq!(mac_line_state(true, false, true, Some("x".into())), "reconnecting", "new session, not up yet");
+        assert_eq!(mac_line_state(false, false, false, None), "reconnecting", "first try failed, retry pending");
+    }
+
+    #[test]
+    fn mac_name_is_the_profile_name_or_the_host() {
+        let servers = vec![new_profile("Studio".into(), "studio.local".into()),
+            new_profile(String::new(), "mini.local".into())];
+        assert_eq!(mac_name(&servers, "studio.local"), "Studio");
+        assert_eq!(mac_name(&servers, "mini.local"), "mini.local", "a profile without a name");
+        assert_eq!(mac_name(&servers, "10.0.0.7"), "10.0.0.7");
+    }
+
+    #[test]
+    fn remove_feeds_by_index() {
+        let mut v = vec!["a", "b", "c"];
+        remove_at(&mut v, &[1]);
+        assert_eq!(v, ["a", "c"]);
+        remove_at(&mut v, &[0, 0, 7]);
+        assert_eq!(v, ["c"], "repeats and indices past the end are fine");
+        remove_at(&mut v, &[]);
+        assert_eq!(v, ["c"]);
+        remove_at(&mut v, &[0]);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn removal_forgets_routing_and_the_canvas() {
+        let mut router = macs::Router::default();
+        let mut held = macs::HeldKeys::default();
+        let mut shapes = vec![CursorKind::Dot, CursorKind::Hidden];
+        let mut layout = macs::combine(&[vec![Column { width: 100, tile_height: 16, tiles: 1, height: 16 }]]);
+        assert!(layout.is_some());
+        held.target(true, 65, 1);
+        let mut converter = Some(5u8);
+        after_removal(&mut router, &mut held, &mut shapes, &mut layout, &mut converter);
+        assert!(layout.is_none() && converter.is_none() && shapes.is_empty());
+        assert_eq!(held.target(false, 65, 0), 0, "the held key was forgotten");
+    }
 }
