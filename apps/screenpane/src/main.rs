@@ -142,6 +142,16 @@ pub fn on_connected(session: &Session, args: &SessionArgs) {
     }
 }
 
+/// `stats.jsonl` -> `stats-2.jsonl`: the second Mac's metrics file.
+pub fn second_path(p: &std::path::Path) -> PathBuf {
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = match p.extension() {
+        Some(ext) => format!("{stem}-2.{}", ext.to_string_lossy()),
+        None => format!("{stem}-2"),
+    };
+    p.with_file_name(name)
+}
+
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
     let n = |v: &str| v.parse::<u32>().map_err(|e| e.to_string());
@@ -281,5 +291,16 @@ fn main() -> Result<()> {
             }
             xr::main(a, saved)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_stats_file_gets_a_suffix() {
+        assert_eq!(second_path(std::path::Path::new("a/stats.jsonl")), PathBuf::from("a/stats-2.jsonl"));
+        assert_eq!(second_path(std::path::Path::new("stats")), PathBuf::from("stats-2"));
     }
 }

@@ -1038,6 +1038,31 @@ mod tests {
     }
 
     #[test]
+    fn three_and_four_panels_split_the_canvas() {
+        for n in [3u32, 4] {
+            for side in [None, Some(20.0)] {
+                let mut l = layout(n);
+                l.side_angle_deg = side;
+                let s = l.surface((3840 * n, 2160));
+                assert_eq!(s.panels.len(), n as usize);
+                for (i, p) in s.panels.iter().enumerate() {
+                    let (a, b) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+                    assert!((p.u_range.0 - a).abs() < 1e-5 && (p.u_range.1 - b).abs() < 1e-5);
+                    assert!((p.width_m - 1.8).abs() < 1e-5);
+                    // Pointing at the middle of a panel hits that panel's middle.
+                    let c = p.center;
+                    let ray = Ray { position: Vec3::default(), orientation: yaw(deg((-c.x).atan2(-c.z))) };
+                    let (u, v) = s.hit(&ray).expect("panel hit");
+                    assert!((u - (a + b) / 2.0).abs() < 1e-3 && (v - 0.5).abs() < 1e-3, "{n} {side:?} {i}: {u} {v}");
+                }
+                // The regions of a 4-column canvas give one region per panel.
+                let regions: Vec<_> = (0..n).map(|i| (i * 3840, 0, 3840, 2160)).collect();
+                assert_eq!(l.surface_regions((3840 * n, 2160), &regions).panels.len(), n as usize);
+            }
+        }
+    }
+
+    #[test]
     fn side_angle_keeps_the_first_screen_in_front() {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         let mut l = layout(2);

@@ -56,6 +56,8 @@ Step 2: two Macs in `xr`. Design (lead, 2026-12-05):
   3 input routing and cursors; 4 `--second-host` and `--clip-dir2`; 5 menu and stats; 6 a core test with two
   clip sources.
 
+Step 4 status (2026-12-05): built (`xr --second-host`, `--second-user`, `--clip-dir2`), to test.
+
 ## Consequences
 - Twice the decode work when both Macs change at the same time. Losses (the Mac does not resend video) happen on
   both streams.

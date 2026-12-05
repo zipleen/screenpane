@@ -59,7 +59,7 @@ pub fn main(args: StatsArgs) -> Result<()> {
     };
     // Both passwords first, so that the logs of the first session do not hide the second prompt.
     let first_cfg = crate::session_config(&first, args.stats_json.clone())?;
-    let second_cfg = crate::session_config(&second, args.stats_json.as_deref().map(second_path))?;
+    let second_cfg = crate::session_config(&second, args.stats_json.as_deref().map(crate::second_path))?;
     if first_cfg.0.host == second_cfg.0.host {
         bail!("both Macs have the address {}: the shared media ports need two addresses", first_cfg.0.host);
     }
@@ -88,16 +88,6 @@ pub fn main(args: StatsArgs) -> Result<()> {
         }
     }
     results.into_iter().collect()
-}
-
-/// `stats.jsonl` -> `stats-2.jsonl`.
-fn second_path(p: &std::path::Path) -> PathBuf {
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = match p.extension() {
-        Some(ext) => format!("{stem}-2.{}", ext.to_string_lossy()),
-        None => format!("{stem}-2"),
-    };
-    p.with_file_name(name)
 }
 
 
@@ -146,16 +136,5 @@ fn run(session: &Session, rx: &crossbeam_channel::Receiver<Event>, seconds: u64,
             info!("stopping after {seconds} s");
             return Ok(());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn second_stats_file_gets_a_suffix() {
-        assert_eq!(second_path(std::path::Path::new("a/stats.jsonl")), PathBuf::from("a/stats-2.jsonl"));
-        assert_eq!(second_path(std::path::Path::new("stats")), PathBuf::from("stats-2"));
     }
 }

@@ -38,8 +38,20 @@ use tracing::{debug, info, warn};
 #[derive(clap::Args)]
 pub struct XrArgs {
     /// Play test clips from this folder (band0.hevc, band1.hevc, ...) instead of connecting to a Mac.
-    #[arg(long, conflicts_with_all = ["host", "user"])]
+    #[arg(long, conflicts_with_all = ["host", "user", "second_host"])]
     pub clip_dir: Option<PathBuf>,
+    /// A second set of test clips, side by side with `--clip-dir` (a test of two Macs without Macs; ADR 0011).
+    /// Not saved in the settings file.
+    #[arg(long, requires = "clip_dir")]
+    pub clip_dir2: Option<PathBuf>,
+    /// A second Mac at the same time (host name or IPv4 address; ADR 0011). Both passwords are typed on the
+    /// terminal, so it needs `--password-prompt terminal` (or the host and `--user` with a terminal). The two
+    /// Macs need two IP addresses. Not saved in the settings file.
+    #[arg(long)]
+    pub second_host: Option<String>,
+    /// macOS account on the second Mac. Default: --user.
+    #[arg(long, requires = "second_host")]
+    pub second_user: Option<String>,
     /// Frame rate for clips.
     #[arg(long, default_value_t = 60.0)]
     pub clip_fps: f64,
@@ -170,7 +182,8 @@ pub struct XrArgs {
     /// gives up after 10 minutes without a picture). The password stays in memory only.
     #[arg(long, value_enum, default_value_t = crate::Toggle::On)]
     pub reconnect: crate::Toggle,
-    /// Append pippin's per-second metrics (JSON lines) to this file (live only).
+    /// Append pippin's per-second metrics (JSON lines) to this file (live only). The second Mac's go to the same
+    /// name with `-2` before the extension.
     #[arg(long)]
     pub stats_json: Option<PathBuf>,
 }
@@ -356,10 +369,11 @@ fn wheel_clicks(base: u32, factor: f32) -> u32 {
 /// virtual displays; change their size on the Mac (System Settings > Displays).
 const TWO_DISPLAY_PIXELS: (u32, u32) = (3840, 2160);
 
-/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel. Two displays:
-/// always [`TWO_DISPLAY_PIXELS`].
-fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
-    if a.panels > 1 {
+/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel. Two displays
+/// per Mac (`displays`): always [`TWO_DISPLAY_PIXELS`]. `a.panels` is the number of screens on the canvas (all
+/// Macs), only its width per panel matters here.
+fn wanted_pixels(a: &Arrangement, displays: u32, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
+    if displays > 1 {
         return TWO_DISPLAY_PIXELS;
     }
     match r {
@@ -370,6 +384,15 @@ fn wanted_pixels(a: &Arrangement, r: Resolution, max: (u32, u32), scale: f32) ->
             (d.0.min(max.0), d.1.min(max.1))
         }
     }
+}
+
+/// Asks every live Mac for `displays` displays of `pixels` each (see `ask_displays`). True if any took it.
+fn ask_all(feeds: &mut [Feed], pixels: (u32, u32), displays: u32, scale: f64) -> bool {
+    let mut any = false;
+    for live in feeds.iter_mut().filter_map(Feed::live_mut) {
+        any |= ask_displays(live, pixels, displays, scale);
+    }
+    any
 }
 
 /// Asks the live session for `displays` Mac displays of `pixels` each (side by side), now and after reconnects.
@@ -814,6 +837,27 @@ fn value_name<T: clap::ValueEnum>(v: T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
 }
 
+/// Starts a feed of test clips (band0.hevc, band1.hevc, ...) from `dir`.
+fn start_clips(dir: &std::path::Path, fps: f64, times: &Arc<DecodeTimes>) -> Result<Feed> {
+    let mut files = Vec::new();
+    for i in 0.. {
+        let f = dir.join(format!("band{i}.hevc"));
+        if !f.exists() {
+            break;
+        }
+        files.push(f);
+    }
+    if files.is_empty() {
+        bail!("no band0.hevc in {}", dir.display());
+    }
+    // One fast core per tile, like the stage 1 soak (cores 2, 3, 4, 7). Two clip sources use the same cores.
+    let cpus = [2usize, 3, 4, 7].iter().map(|&c| vec![c]).collect();
+    let n = files.len() as u32;
+    let store = Arc::new(TileStore::default());
+    let player = ClipPlayer::start(ClipOptions { files, fps, threads_per_tile: 1, cpus }, store.clone(), times.clone())?;
+    Ok(Feed::new(Source::Clip(player), store, Some(n)))
+}
+
 pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<()> {
     // Saved Macs (bookmarks), newest first.
     let mut servers: Vec<Server> = saved.as_ref().map(|(_, s)| s.servers()).unwrap_or_default();
@@ -847,6 +891,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut sizes = ScreenSizes { single: (args.width_m, args.distance_m),
         dual: (args.dual_width_m, args.dual_distance_m) };
     let (w, d) = if panels > 1 { sizes.dual } else { sizes.single };
+    // Mac displays per Mac (the menu's one or two screens). The panels in `arrangement` follow the canvas: one per
+    // column of all Macs together (ADR 0011).
+    let mut displays_per_mac = panels;
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
         width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg };
     // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
@@ -855,7 +902,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         DisplayRequest::set_max_backing(max_pixels.0, max_pixels.1);
     }
     DisplayRequest::set_display_attributes(args.virtual_display_attributes);
-    let first_pixels = wanted_pixels(&arrangement, args.resolution, max_pixels, args.scale as f32);
+    let first_pixels = wanted_pixels(&arrangement, displays_per_mac, args.resolution, max_pixels, args.scale as f32);
     // pippin's per-second metrics go to a file the stats panel reads: --stats-json, else one in the runtime folder
     // (memory), removed at the end.
     let own_stats = args.stats_json.is_none();
@@ -887,25 +934,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
 
     let mut feeds: Vec<Feed> = match &args.clip_dir {
         Some(dir) => {
-            let mut files = Vec::new();
-            for i in 0.. {
-                let f = dir.join(format!("band{i}.hevc"));
-                if !f.exists() {
-                    break;
-                }
-                files.push(f);
+            let mut feeds = vec![start_clips(dir, args.clip_fps, &times)?];
+            if let Some(dir2) = &args.clip_dir2 {
+                feeds.push(start_clips(dir2, args.clip_fps, &times)?);
             }
-            if files.is_empty() {
-                bail!("no band0.hevc in {}", dir.display());
-            }
-            // One fast core per tile, like the stage 1 soak (cores 2, 3, 4, 7).
-            let cpus = [2usize, 3, 4, 7].iter().map(|&c| vec![c]).collect();
-            let n = files.len() as u32;
-            let store = Arc::new(TileStore::default());
-            let player = ClipPlayer::start(
-                ClipOptions { files, fps: args.clip_fps, threads_per_tile: 1, cpus },
-                store.clone(), times.clone())?;
-            vec![Feed::new(Source::Clip(player), store, Some(n))]
+            feeds
         }
         None => {
             // pippin's decoder thread inherits this mask: keep it off the slow cores.
@@ -920,12 +953,35 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 PasswordPrompt::Auto => known && std::io::stdin().is_terminal(),
             };
             if terminal {
-                let mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
+                let mut mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
                     args.user.clone().context("give --user")?, first_pixels);
-                let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
-                let live = Live::start(cfg, request, panels, args.reconnect == crate::Toggle::On, args.session.clone());
-                vec![Feed::live(live)]
+                let mut macs = vec![(mac.clone(), args.stats_json.clone())];
+                if let Some(host) = args.second_host.clone() {
+                    // Two Macs (ADR 0011): both share the media ports.
+                    mac.share_ports = true;
+                    let user = args.second_user.clone().unwrap_or_else(|| mac.user.clone());
+                    macs = vec![(mac.clone(), args.stats_json.clone()), (crate::MacArgs { host, user, ..mac },
+                        args.stats_json.as_deref().map(crate::second_path))];
+                }
+                // Both passwords first, so that the logs of the first session do not hide the second prompt.
+                let mut configs = Vec::new();
+                for (mac, stats) in &macs {
+                    configs.push(crate::session_config(mac, stats.clone())?);
+                }
+                if let [a, b] = configs.as_slice()
+                    && a.0.host == b.0.host
+                {
+                    bail!("both Macs have the address {}: the shared media ports need two addresses", a.0.host);
+                }
+                configs.into_iter().map(|(cfg, request)| {
+                    Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On,
+                        args.session.clone()))
+                }).collect()
             } else {
+                if args.second_host.is_some() {
+                    warn!("--second-host needs both passwords on the terminal (--password-prompt terminal): \
+                        ignored; the second Mac comes with the menu in a later step");
+                }
                 info!("waiting for the password on the Connect page");
                 Vec::new()
             }
@@ -933,7 +989,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     };
     // The Connect page, while there is no Mac (password typed in XR).
     let mut form = feeds.is_empty()
-        .then(|| ConnectForm::new(&args, panels == 2, args.resolution == Resolution::Dynamic, None));
+        .then(|| ConnectForm::new(&args, displays_per_mac == 2, args.resolution == Resolution::Dynamic, None));
     let mut cursor_scale = args.cursor_scale;
     // Scrolling: a factor on the stick speed and the wheel clicks (menu Input tab), and the direction.
     let mut scroll_factor = 1.0f32;
@@ -986,7 +1042,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
     let mut mic = Mic::new(mic_saved, vault_path.clone());
     // Dynamic resolution: the size last asked for, and when the screen size last changed.
-    let mut asked = (first_pixels, panels);
+    let mut asked = (first_pixels, displays_per_mac);
     let mut resized_at: Option<Instant> = None;
     let start = Instant::now();
     // Where each feed is on the canvas (ADR 0011); kept across frames.
@@ -1043,7 +1099,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 warn!("session ended: {reason}");
                 if args.password_prompt == PasswordPrompt::Xr || from_page {
                     // Back to the Connect page with the reason (a wrong password, the Mac went away).
-                    let f = form.get_or_insert_with(|| ConnectForm::new(&args, arrangement.panels == 2,
+                    let f = form.get_or_insert_with(|| ConnectForm::new(&args, displays_per_mac == 2,
                         resolution == Resolution::Dynamic, None));
                     wipe(&mut f.password);
                     wipe(&mut f.pin);
@@ -1147,6 +1203,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 for session in feeds.iter().filter_map(Feed::session) {
                     session.request_keyframe();
                 }
+            }
+            // One panel per canvas column (all Macs together), each as wide as a panel of the menu's size.
+            let columns = layout.columns().len() as u32;
+            if columns != arrangement.panels {
+                info!("{columns} screen(s) on the canvas");
+                sizes.switch(&mut arrangement, columns);
             }
             // Tiles of a display that is gone (two displays, then one) do not fit the canvas.
             for (feed, span) in feeds.iter_mut().zip(&ml.spans) {
@@ -1300,7 +1362,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     passthrough: background == Background::Passthrough,
                     curtain: (feeds.iter().any(Feed::is_live) && args.session.kind == crate::SessionKind::Share)
                         .then_some(curtain_on),
-                    dual: arrangement.panels == 2,
+                    dual: displays_per_mac == 2,
                     dynamic_resolution: resolution == Resolution::Dynamic,
                     width_m: arrangement.width_m / arrangement.panels as f32,
                     distance_m: arrangement.distance_m,
@@ -1498,7 +1560,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         mac_layout = None;
                         reset_routing(&mut router, &mut held_keys, &mut cursor_shapes);
                         drop(converter.take());
-                        form = Some(ConnectForm::new(&args, arrangement.panels == 2, resolution == Resolution::Dynamic,
+                        form = Some(ConnectForm::new(&args, displays_per_mac == 2, resolution == Resolution::Dynamic,
                             None));
                         from_page = true;
                     }
@@ -1515,7 +1577,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::Dual(on) => {
-                    sizes.switch(&mut arrangement, if on { 2 } else { 1 });
+                    displays_per_mac = if on { 2 } else { 1 };
+                    if converter.is_none() {
+                        sizes.switch(&mut arrangement, displays_per_mac);
+                    } // else: the panels follow the canvas when the new pictures come
                     new_pixels = true;
                     update_active(&mut servers, &mut saved, &args, |sv| sv.dual = on);
                 }
@@ -1585,9 +1650,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             arrangement.side_angle_deg = o.side_angle_deg;
             args.side_angle_deg = o.side_angle_deg;
             mic.switch(o.mic);
-            sizes.switch(&mut arrangement, if o.dual { 2 } else { 1 });
+            displays_per_mac = if o.dual { 2 } else { 1 };
+            sizes.switch(&mut arrangement, displays_per_mac);
             resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
-            let want = wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32);
+            let want = wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32);
             let f = form.as_mut().expect("form");
             let key = (f.host.trim().to_owned(), f.user.trim().to_owned());
             if f.password.is_empty() && vault_list.contains(&key) {
@@ -1615,9 +1681,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
                         Zeroizing::new(f.password.clone())));
                     mic.unlock_with(&key.0, &f.pin);
-                    connect_now(&mut form, &mut feeds, &args, want, arrangement.panels);
+                    connect_now(&mut form, &mut feeds, &args, want, displays_per_mac);
                     if feeds.iter().any(Feed::is_live) {
-                        asked = (want, arrangement.panels);
+                        asked = (want, displays_per_mac);
                         from_page = true;
                     } else {
                         pending_save = None;
@@ -1636,9 +1702,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 match result {
                     Ok(pw) => {
                         f.password = String::clone(&pw);
-                        connect_now(&mut form, &mut feeds, &args, want, arrangement.panels);
+                        connect_now(&mut form, &mut feeds, &args, want, displays_per_mac);
                         if feeds.iter().any(Feed::is_live) {
-                            asked = (want, arrangement.panels);
+                            asked = (want, displays_per_mac);
                             from_page = true;
                         }
                     }
@@ -1648,11 +1714,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // A new layout or resolution mode: ask the Mac for the matching display size now.
         if new_pixels {
-            let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
-            if let Some(live) = feeds.first_mut().and_then(Feed::live_mut) // step 5: per Mac
-                && want != asked
-                && ask_displays(live, want.0, want.1, args.scale)
-            {
+            let want = (wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32),
+                displays_per_mac);
+            if want != asked && ask_all(&mut feeds, want.0, want.1, args.scale) {
                 asked = want;
             }
         }
@@ -1761,13 +1825,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
         if resolution == Resolution::Dynamic
-            && let (Some(t), Some(live)) = (resized_at, feeds.first_mut().and_then(Feed::live_mut)) // step 5: per Mac
+            && let Some(t) = resized_at
             && t.elapsed() >= Duration::from_millis(700)
             && mover.grabbing().is_none()
         {
             resized_at = None;
-            let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
-            if want != asked && ask_displays(live, want.0, want.1, args.scale) {
+            let want = (wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32),
+                displays_per_mac);
+            if want != asked && ask_all(&mut feeds, want.0, want.1, args.scale) {
                 asked = want;
             }
         }
@@ -1917,7 +1982,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         s.set("virtual_display_attributes", args.virtual_display_attributes);
         s.set_servers(&servers);
-        s.set("layout", value_name(if arrangement.panels == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
+        s.set("layout", value_name(if displays_per_mac == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
         s.set("resolution", value_name(resolution));
         s.set("background", value_name(background));
         s.set("curtain", value_name(if curtain_on { crate::Curtain::On } else { crate::Curtain::Off }));

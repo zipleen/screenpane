@@ -73,6 +73,21 @@ connected to its own Mac (the two Macs need two IP addresses). Pass: both logs (
 tools/frame.sh run stats <mac1> -u <user> --second-host <mac2> --second-user <user2> --seconds 60 --stats-json two.jsonl
 ```
 
+In XR (step 4, to test): both passwords on the terminal, first Mac, then second. The canvas has the columns of
+Mac 1, then Mac 2, and one screen per column. `--layout dual` means two displays per Mac (four screens).
+`--second-host` needs the terminal: the Connect page in XR does not start a second Mac yet. These options are not
+saved in the settings file. The second Mac's `--stats-json` file has `-2` before the extension.
+
+```sh
+tools/frame.sh run xr <mac1> -u <user> --second-host <mac2> --second-user <user2> --password-prompt terminal
+```
+
+Two clip sources side by side (no Macs): two columns, two screens.
+
+```sh
+tools/frame.sh run xr --clip-dir clips --clip-dir2 clips2 --seconds 20 --always-draw --snapshot snap.ppm
+```
+
 ## Unattended tests on the Frame (no Mac, no password)
 Clips: convert the stage 1 band clips to Annex B once (`ffmpeg -i band0.mkv -c copy -bsf:v hevc_mp4toannexb -f hevc
 band0.hevc`, same for 1-3) into `~/screenpane/clips/` on the Frame. Then, over ssh (SteamVR must be running):
