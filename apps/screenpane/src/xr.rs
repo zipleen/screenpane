@@ -497,9 +497,30 @@ impl Feed {
     }
 }
 
-/// The session of the first feed (step 3 of ADR 0011 will route input per Mac).
+/// The session of the first feed (the Mac status in the menu, display sizes: per Mac in step 5).
 fn first_session(feeds: &[Feed]) -> Option<&Session> {
     feeds.first().and_then(Feed::session)
+}
+
+/// Sends a pointer event (canvas coordinates) to the Mac under it, with the Mac's own x and y. `last` is the Mac
+/// of the last event: a change is logged. Nothing is sent without a canvas layout (`spans` empty).
+fn send_pointer(feeds: &[Feed], router: &mut macs::Router, spans: &[macs::MacSpan], last: &mut Option<usize>,
+    ev: &PointerEvent) {
+    let Some((mac, x, y)) = router.route(spans, ev.buttons, ev.x, ev.y) else { return };
+    if *last != Some(mac) {
+        debug!("pointer to Mac {}", mac + 1);
+        *last = Some(mac);
+    }
+    if let Some(session) = feeds.get(mac).and_then(Feed::session) {
+        session.pointer(ev.buttons, x, y);
+    }
+}
+
+/// No feeds any more: forget held buttons, held keys and cursor shapes.
+fn reset_routing(router: &mut macs::Router, held_keys: &mut macs::HeldKeys, cursor_shapes: &mut Vec<CursorKind>) {
+    router.reset();
+    held_keys.clear();
+    cursor_shapes.clear();
 }
 
 /// The canvas columns of one feed, left to right: two Mac displays (one column of tiles each, each its own size,
@@ -954,7 +975,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut menu_hand: Option<usize> = None;
     let mut last_dt = 0.0f32;
     let mut last_head = None;
-    let mut cursor_shape = CursorKind::Dot;
+    // The cursor shape of each feed (the drawn one is the focused feed's), the pointer routing to the Macs, the
+    // keys that are down and the Mac of the last pointer event (ADR 0011).
+    let mut cursor_shapes: Vec<CursorKind> = Vec::new();
+    let mut router = macs::Router::default();
+    let mut held_keys = macs::HeldKeys::default();
+    let mut routed_to: Option<usize> = None;
     let mut last_hidden_why: Option<&str> = None;
     // The microphone to the Mac (ADR 0010): its pairing is saved next to the passwords.
     let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
@@ -980,8 +1006,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
 
     loop {
         let timed_out = args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds);
+        cursor_shapes.resize(feeds.len(), CursorKind::Dot);
         // Live session: events, reconnects, cursor shapes.
-        for feed in feeds.iter_mut() {
+        for (fi, feed) in feeds.iter_mut().enumerate() {
             let Feed { source: Source::Live(live), store, .. } = feed else { continue };
             let news = live.poll(store);
             if news.connected
@@ -1034,22 +1061,24 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 let _ = mouse.release(0);
                 pointer = Pointer::new(pointer_config);
                 pointer.set_scroll_speed(args.scroll_speed * scroll_factor);
+                router.reset();
+                held_keys.forget_mac(fi);
             }
-            // step 3: per Mac (cursor shapes of every feed go to one cursor for now)
             for c in news.cursors.into_iter().filter(|_| !ended_live) {
-                cursor_shape = match (c.width, c.height, &c.rgba) {
+                let id = macs::cursor_id(fi, c.cache_id);
+                cursor_shapes[fi] = match (c.width, c.height, &c.rgba) {
                     (0, _, _) | (_, 0, _) => CursorKind::Hidden,
-                    (w, h, Some(rgba)) if c.fresh || !xr.has_cursor_shape(c.cache_id) => {
+                    (w, h, Some(rgba)) if c.fresh || !xr.has_cursor_shape(id) => {
                         let hot = (c.hotspot.0.min(w - 1) as u32, c.hotspot.1.min(h - 1) as u32);
-                        match xr.set_cursor_shape(c.cache_id, w as u32, h as u32, hot, rgba) {
-                            Ok(()) => CursorKind::Mac(c.cache_id),
+                        match xr.set_cursor_shape(id, w as u32, h as u32, hot, rgba) {
+                            Ok(()) => CursorKind::Mac(id),
                             Err(e) => {
                                 debug!("cursor shape: {e:#}");
                                 CursorKind::Dot
                             }
                         }
                     }
-                    _ if xr.has_cursor_shape(c.cache_id) => CursorKind::Mac(c.cache_id),
+                    _ if xr.has_cursor_shape(id) => CursorKind::Mac(id),
                     _ => CursorKind::Dot,
                 };
             }
@@ -1058,6 +1087,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             ended_live = false;
             feeds.clear();
             mac_layout = None;
+            reset_routing(&mut router, &mut held_keys, &mut cursor_shapes);
             drop(converter.take());
         }
         if form.is_some() {
@@ -1112,6 +1142,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 conv.partial = !args.full_canvas_copy;
                 converter = Some(conv);
                 xr.ensure_quad(layout.canvas_width(), height)?;
+                // The new canvas is black and a Mac sends only the bands that change: ask every Mac for a keyframe.
+                info!("new canvas layout: asking every Mac for a keyframe");
+                for session in feeds.iter().filter_map(Feed::session) {
+                    session.request_keyframe();
+                }
             }
             // Tiles of a display that is gone (two displays, then one) do not fit the canvas.
             for (feed, span) in feeds.iter_mut().zip(&ml.spans) {
@@ -1137,6 +1172,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // Keyboard and mouse: keys go to the Mac (or to a text field of the menu); the mouse moves the same pointer
         // as the controller.
         let mut typed: Vec<TextKey> = Vec::new();
+        let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
         if let Some(hid) = &hid {
             for ev in hid.events().try_iter() {
                 let mut pointer_ev: Vec<PointerEvent> = Vec::new();
@@ -1149,8 +1185,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     (HidEvent::Key { .. }, _) if form.is_some() || mic_typing => {}
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
-                        // step 3: per Mac
-                        if let Some(session) = first_session(&feeds) {
+                        // Keys go to the focused Mac; a key-up to the Mac of its key-down.
+                        let mac = held_keys.target(down, keysym, router.focus());
+                        if let Some(session) = feeds.get(mac).and_then(Feed::session) {
                             session.key(down, keysym);
                         }
                     }
@@ -1172,13 +1209,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     mouse_used = Some(Instant::now());
                     last_pos = Some((ev.x, ev.y));
                     pointer_events += 1;
-                    // step 3: per Mac
-                    if let Some(session) = first_session(&feeds) {
-                        session.pointer(ev.buttons, ev.x, ev.y);
-                    }
+                    send_pointer(&feeds, &mut router, spans, &mut routed_to, &ev);
                 }
             }
         }
+        // The drawn cursor is the focused Mac's.
+        let cursor_shape = cursor_shapes.get(router.focus()).copied().unwrap_or(CursorKind::Dot);
         // On the menu: a small dot where the menu pointer is.
         let menu_cursor = match (menu_open, menu_pointer) {
             (true, Some(uv)) => {
@@ -1460,6 +1496,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         info!("disconnected");
                         feeds.clear();
                         mac_layout = None;
+                        reset_routing(&mut router, &mut held_keys, &mut cursor_shapes);
                         drop(converter.take());
                         form = Some(ConnectForm::new(&args, arrangement.panels == 2, resolution == Resolution::Dynamic,
                             None));
@@ -1469,7 +1506,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
                 Action::Curtain(on) => {
                     curtain_on = on;
-                    // step 3: per Mac (all Macs for now)
+                    // Every live Mac gets the curtain.
                     for live in feeds.iter_mut().filter_map(Feed::live_mut) {
                         live.session_args.curtain = if on { crate::Curtain::On } else { crate::Curtain::Off };
                         if let Some(s) = &live.session {
@@ -1612,7 +1649,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // A new layout or resolution mode: ask the Mac for the matching display size now.
         if new_pixels {
             let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
-            if let Some(live) = feeds.first_mut().and_then(Feed::live_mut) // step 3: per Mac
+            if let Some(live) = feeds.first_mut().and_then(Feed::live_mut) // step 5: per Mac
                 && want != asked
                 && ask_displays(live, want.0, want.1, args.scale)
             {
@@ -1724,7 +1761,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
         if resolution == Resolution::Dynamic
-            && let (Some(t), Some(live)) = (resized_at, feeds.first_mut().and_then(Feed::live_mut)) // step 3
+            && let (Some(t), Some(live)) = (resized_at, feeds.first_mut().and_then(Feed::live_mut)) // step 5: per Mac
             && t.elapsed() >= Duration::from_millis(700)
             && mover.grabbing().is_none()
         {
@@ -1743,15 +1780,13 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if scroll_reverse {
                 hand.scroll = -hand.scroll;
             }
+            let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
             for mut ev in pointer.update(s, &hand, info.dt) {
                 ev.buttons |= mouse.buttons();
                 mouse.follow((ev.x, ev.y));
                 last_pos = Some((ev.x, ev.y));
                 pointer_events += 1;
-                // step 3: per Mac
-                if let Some(session) = first_session(&feeds) {
-                    session.pointer(ev.buttons, ev.x, ev.y);
-                }
+                send_pointer(&feeds, &mut router, spans, &mut routed_to, &ev);
             }
         }
         if let (Some(path), Some(conv)) = (args.snapshot.as_ref(), converter.as_ref())

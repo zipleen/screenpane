@@ -2,6 +2,8 @@
 //! Two Macs on one canvas (ADR 0011). Pure code: the canvas columns of all Macs, and the routing of pointer
 //! events to the right Mac.
 
+use std::collections::HashMap;
+
 use screenpane_render::Column;
 
 /// Where one Mac (feed) is on the shared canvas.
@@ -49,13 +51,11 @@ pub fn combine(per_mac: &[Vec<Column>]) -> Option<MacLayout> {
 
 /// Sends pointer events to the right Mac.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub struct Router {
     focus: usize,
     held: Option<usize>,
 }
 
-#[allow(dead_code)]
 impl Router {
     /// A canvas point to (Mac index, x, y on that Mac). The Mac is the span that contains x (spans with width 0
     /// never); x past the last span goes to the last non-empty span. While a button is held, events stay on the
@@ -90,9 +90,33 @@ impl Router {
     }
 }
 
+/// The keys that are down, and the Mac each one went to. A key-up goes to the Mac of its key-down, even if the
+/// focus moved in between: else that Mac keeps the key down.
+#[derive(Debug, Default)]
+pub struct HeldKeys {
+    down: HashMap<u32, usize>,
+}
+
+impl HeldKeys {
+    /// The Mac for a key event with `focus` as the current focus. A key-down of a key that is already down
+    /// (key repeat) stays on its Mac. The key-up forgets the key.
+    pub fn target(&mut self, down: bool, keysym: u32, focus: usize) -> usize {
+        if down { *self.down.entry(keysym).or_insert(focus) } else { self.down.remove(&keysym).unwrap_or(focus) }
+    }
+
+    /// Forget the keys of one Mac (its session restarted: the Mac forgot them too).
+    pub fn forget_mac(&mut self, mac: usize) {
+        self.down.retain(|_, m| *m != mac);
+    }
+
+    /// Forget all keys (no Macs).
+    pub fn clear(&mut self) {
+        self.down.clear();
+    }
+}
+
 /// The id in the XR cursor cache for a Mac's cursor cache id: the feed number in the top 4 bits, so two Macs'
 /// ids never clash. (Feeds 0..16.)
-#[allow(dead_code)]
 pub fn cursor_id(feed: usize, cache_id: u32) -> u32 {
     debug_assert!(feed < 16);
     ((feed as u32 & 0xF) << 28) | (cache_id & 0x0FFF_FFFF)
@@ -179,6 +203,33 @@ mod tests {
         assert_eq!(r.route(&l.spans, 1, 100, 0), Some((1, 0, 0)));
         r.reset();
         assert_eq!(r.route(&l.spans, 1, 100, 0), Some((0, 100, 0)));
+    }
+
+    #[test]
+    fn key_up_goes_to_the_mac_of_the_key_down() {
+        let mut k = HeldKeys::default();
+        assert_eq!(k.target(true, 0x61, 0), 0);
+        // Focus moved to Mac 1: the repeat and the release stay on Mac 0, a new key goes to Mac 1.
+        assert_eq!(k.target(true, 0x61, 1), 0);
+        assert_eq!(k.target(true, 0x62, 1), 1);
+        assert_eq!(k.target(false, 0x61, 1), 0);
+        assert_eq!(k.target(false, 0x62, 0), 1);
+        // Released keys are forgotten: a stray key-up goes to the focus.
+        assert_eq!(k.target(false, 0x61, 1), 1);
+        assert_eq!(k.target(true, 0x61, 1), 1);
+    }
+
+    #[test]
+    fn restart_forgets_keys_of_one_mac() {
+        let mut k = HeldKeys::default();
+        k.target(true, 1, 0);
+        k.target(true, 2, 1);
+        k.forget_mac(0);
+        assert_eq!(k.target(false, 1, 1), 1); // forgotten: goes to the focus
+        assert_eq!(k.target(false, 2, 0), 1); // kept
+        k.target(true, 3, 0);
+        k.clear();
+        assert_eq!(k.target(false, 3, 1), 1);
     }
 
     #[test]
