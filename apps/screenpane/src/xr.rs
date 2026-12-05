@@ -649,8 +649,8 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
 
 /// The Mac's address and options for a session.
 fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate::MacArgs {
-    crate::MacArgs { host, user, port: a.port, pixels, scale: a.scale, decode_threads: a.decode_threads,
-        session: a.session.clone() }
+    crate::MacArgs { host, user, port: a.port, share_ports: false, pixels, scale: a.scale,
+        decode_threads: a.decode_threads, session: a.session.clone() }
 }
 
 /// A few words about a profile's options, for its card.

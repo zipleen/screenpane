@@ -65,6 +65,14 @@ tools/frame.sh run <mac-host> -u <user> --seconds 60 --stats-json stats.jsonl
 `run` pins the app to the fast cores (`taskset -c 2-7`) and asks for the password on the terminal.
 The Frame goes to sleep: wake it if ssh times out.
 
+### Two Macs at the same time (ADR 0011)
+Headless, both passwords on the terminal (first Mac, then second). Both sessions share UDP 5900-5902, each socket
+connected to its own Mac (the two Macs need two IP addresses). Pass: both logs (`mac{n=1}`, `mac{n=2}`) show pictures per tile for 60 s.
+
+```sh
+tools/frame.sh run stats <mac1> -u <user> --second-host <mac2> --second-user <user2> --seconds 60 --stats-json two.jsonl
+```
+
 ## Unattended tests on the Frame (no Mac, no password)
 Clips: convert the stage 1 band clips to Annex B once (`ffmpeg -i band0.mkv -c copy -bsf:v hevc_mp4toannexb -f hevc
 band0.hevc`, same for 1-3) into `~/screenpane/clips/` on the Frame. Then, over ssh (SteamVR must be running):

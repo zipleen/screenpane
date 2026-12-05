@@ -15,3 +15,4 @@ Each ADR has Status (with date and the user's words if the user decided), Contex
 | [0008](0008-saved-passwords.md) | Saved passwords: encrypted with a key made from a PIN | accepted 2026-11-24 |
 | [0009](0009-two-displays-two-streams.md) | Two screens: two Mac displays, two video streams | built 2026-11-27 |
 | [0010](0010-remote-mic-helper.md) | The Frame's microphone on the Mac: our own small helper | built 2026-11-27, to accept |
+| [0011](0011-two-macs.md) | Two Macs at the same time: shared media ports, one connected socket per Mac | accepted 2026-12-05 |

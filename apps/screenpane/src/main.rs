@@ -79,6 +79,10 @@ pub struct MacArgs {
     pub user: String,
     #[arg(long, default_value_t = 5900)]
     pub port: u16,
+    /// Share the media ports (UDP 5900-5902) with a session to another Mac at the same time. Set by
+    /// `stats --second-host` for both Macs (ADR 0011).
+    #[arg(skip)]
+    pub share_ports: bool,
     /// Size of the virtual display in backing pixels, WIDTHxHEIGHT (at most 3840x2160).
     #[arg(long, default_value = "3840x2160", value_parser = parse_size)]
     pub pixels: (u32, u32),
@@ -197,6 +201,7 @@ fn config_with_password(mac: &MacArgs, host: Ipv4Addr, password: String, stats_j
     let cfg = session::Config {
         host,
         port: mac.port,
+        share_ports: mac.share_ports,
         user: mac.user.clone(),
         password,
         session_mode: match mac.session.kind {
