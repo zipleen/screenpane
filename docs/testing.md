@@ -127,6 +127,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | Colour conversion (CPU reference) | `pipeline.rs`: `cpu_conversion_shows_the_pattern`; `cpu::tests` |
 | GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
 | The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
+| Two Macs side by side (two clip feeds) | `core_xr.rs`: `xr_app_shows_two_feeds_side_by_side` (`--clip-dir2`, 3840 px canvas, both halves checked) |
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
 | Launcher: starts with no terminal, Connect page | `core_xr.rs`: `launcher_starts_on_the_connect_page` (runs `tools/ScreenPane`) |
 | Connect page and on-screen keyboard | `screenpane-ui`: `connect_page_*`, `keyboard_keysyms_become_text` |

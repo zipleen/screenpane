@@ -58,6 +58,8 @@ Step 2: two Macs in `xr`. Design (lead, 2026-12-05):
 
 Step 4 status (2026-12-05): built (`xr --second-host`, `--second-user`, `--clip-dir2`), to test.
 
+Step 6 status (2026-12-05): built (`xr_app_shows_two_feeds_side_by_side` in `core_xr.rs`), to run on the Frame.
+
 ## Consequences
 - Twice the decode work when both Macs change at the same time. Losses (the Mac does not resend video) happen on
   both streams.

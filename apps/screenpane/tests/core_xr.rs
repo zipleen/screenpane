@@ -31,6 +31,19 @@ fn read_ppm(path: &std::path::Path) -> (usize, usize, Vec<u8>) {
     (w, h, rgb)
 }
 
+/// Checks the four tile colours, top to bottom, in the column that starts at pixel `x0`.
+fn check_tiles(rgb: &[u8], w: usize, x0: usize) {
+    for (tile, colour) in COLOURS.iter().enumerate() {
+        // Corners of each tile, away from the moving white square and the black square.
+        for (x, y) in [(x0 + 10, tile * TILE_HEIGHT + 10), (x0 + 1700, tile * TILE_HEIGHT + 250)] {
+            let i = (y * w + x) * 3;
+            let px = [rgb[i], rgb[i + 1], rgb[i + 2]];
+            assert!(px.iter().zip(colour).all(|(a, b)| a.abs_diff(*b) <= 4),
+                "tile {tile} at ({x}, {y}) is {px:?}, expected {colour:?}");
+        }
+    }
+}
+
 #[test]
 fn xr_app_shows_the_test_streams() {
     if std::env::var("SCREENPANE_XR_TEST").as_deref() != Ok("1") {
@@ -62,15 +75,40 @@ fn xr_app_shows_the_test_streams() {
 
     let (w, h, rgb) = read_ppm(&snap);
     assert_eq!((w, h), (1920, 4 * TILE_HEIGHT), "canvas size");
-    for (tile, colour) in COLOURS.iter().enumerate() {
-        // Corners of each tile, away from the moving white square and the black square.
-        for (x, y) in [(10, tile * TILE_HEIGHT + 10), (1700, tile * TILE_HEIGHT + 250)] {
-            let i = (y * w + x) * 3;
-            let px = [rgb[i], rgb[i + 1], rgb[i + 2]];
-            assert!(px.iter().zip(colour).all(|(a, b)| a.abs_diff(*b) <= 4),
-                "tile {tile} at ({x}, {y}) is {px:?}, expected {colour:?}");
-        }
+    check_tiles(&rgb, w, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core test: two feeds side by side (ADR 0011, step 6). Two clip sources stand in for two Macs: the canvas has two
+/// columns and each half of the snapshot shows the fixture's tile colours. Frame only (`SCREENPANE_XR_TEST=1`).
+#[test]
+fn xr_app_shows_two_feeds_side_by_side() {
+    if std::env::var("SCREENPANE_XR_TEST").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: needs SteamVR; run on the Frame with SCREENPANE_XR_TEST=1 (tools/frame-test.sh)");
+        return;
     }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("screenpane-core-xr2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("snap.ppm");
+    let clips = root.join("fixtures/tiles-1080p");
+    let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
+        .args(["xr", "--clip-dir"]).arg(&clips)
+        .arg("--clip-dir2").arg(&clips)
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--no-settings"])
+        .arg("--snapshot").arg(&snap)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("running screenpane");
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "screenpane failed ({}):\n{log}", out.status);
+    for want in ["canvas layout", "n: 2", "snapshot saved", "done after"] {
+        assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
+    }
+    let (w, h, rgb) = read_ppm(&snap);
+    assert_eq!((w, h), (2 * 1920, 4 * TILE_HEIGHT), "canvas size");
+    check_tiles(&rgb, w, 0);
+    check_tiles(&rgb, w, 1920);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
