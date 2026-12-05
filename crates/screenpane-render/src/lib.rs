@@ -52,10 +52,10 @@ pub struct Column {
     pub height: u32,
 }
 
-/// Columns the canvas can have (Mac displays).
-pub const MAX_COLUMNS: usize = 2;
+/// Columns the canvas can have (Mac displays): two Macs with two displays each (ADR 0011).
+pub const MAX_COLUMNS: usize = 4;
 
-/// Geometry of the tiled canvas: columns side by side (one per Mac display), each a stack of tiles. The two
+/// Geometry of the tiled canvas: columns side by side (one per Mac display), each a stack of tiles. The
 /// displays can have different sizes (the user picks each one's mode on the Mac): the canvas is as wide as both
 /// and as high as the higher one; a lower column leaves rows at its bottom unused. Tiles are numbered column by
 /// column: display 1's first.
@@ -651,5 +651,45 @@ unsafe fn make_image(vk: &VkContext, width: u32, height: u32, format: vk::Format
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }), None)?;
         Ok(Image { image, memory, view })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(width: u32, tiles: u32, height: u32) -> Column {
+        Column { width, tile_height: 544, tiles, height }
+    }
+
+    #[test]
+    fn four_columns_number_tiles_column_by_column() {
+        let cols = [col(2384, 3, 1456), col(1920, 4, 2160), col(3840, 4, 2160), col(2560, 3, 1440)];
+        let l = CanvasLayout::new(&cols).expect("4 columns");
+        assert_eq!(l.columns().len(), 4);
+        assert_eq!(l.tiles(), 14);
+        assert_eq!(l.canvas_width(), 2384 + 1920 + 3840 + 2560);
+        assert_eq!(l.height(), 2160);
+        assert_eq!(l.column_rect(0), Some((0, 0, 2384, 1456)));
+        assert_eq!(l.column_rect(2), Some((4304, 0, 3840, 2160)));
+        assert_eq!(l.column_rect(3), Some((8144, 0, 2560, 1440)));
+        assert_eq!(l.column_rect(4), None);
+        // Tile 3 is the first of column 1; tile 7 the first of column 2; tile 13 the last of column 3.
+        assert_eq!(l.tile_place(2), Some((0, 2 * 544, 2384, 544)));
+        assert_eq!(l.tile_place(3), Some((2384, 0, 1920, 544)));
+        assert_eq!(l.tile_place(7), Some((4304, 0, 3840, 544)));
+        assert_eq!(l.tile_place(13), Some((8144, 2 * 544, 2560, 544)));
+        assert_eq!(l.tile_place(14), None);
+        // The last tile of column 3 is cut at the visible height (1440 - 1088 = 352 rows).
+        assert_eq!(l.tile_rect(13), Some((8144, 1088, 2560, 352)));
+        assert_eq!(rects_of(&l, &[0, 1, 2]), vec![(0, 0, 2384, 1456)]);
+        assert_eq!(rects_of(&l, &[3, 13]), vec![(2384, 0, 1920, 544), (8144, 1088, 2560, 352)]);
+    }
+
+    #[test]
+    fn five_columns_are_refused() {
+        assert!(CanvasLayout::new(&[col(100, 1, 100); 5]).is_none());
+        assert!(CanvasLayout::new(&[col(100, 1, 100); 4]).is_some());
+        assert_eq!(CanvasLayout::uniform(100, 544, 8, 544, 9).columns().len(), MAX_COLUMNS);
     }
 }

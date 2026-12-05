@@ -37,8 +37,24 @@ Step 1: test the connection before the app work.
   Audio 101 packets/s each (no doubling: each socket gets only its own Mac's packets). Tile loss under 1% in
   every second but the last (40-45%, when both sessions stopped). 8 keyframes after loss per Mac.
 
-Step 2 (after a pass): several sessions in `xr` (one source per Mac), panels per (Mac, display), input to the Mac
-whose panel the pointer is on, menu and stats per Mac. To plan after step 1.
+Step 2: two Macs in `xr`. Design (lead, 2026-12-05):
+- **One canvas for all Macs.** The canvas is the columns of Mac 1's displays, then Mac 2's, left to right, top
+  aligned (`screenpane-render` `Column`, `CanvasLayout`). One panel per column. The converter, the quad layer and
+  `Arrangement::surface_regions` do not change.
+- **One feed per Mac** (`Feed`: a source, its own `TileStore`, its own pending tiles). Tile numbers stay local to
+  the feed; the feed's `tile_base` (the sum of the tiles of the feeds before it) is added only at
+  `Converter::put_tile`. The feeds are a `Vec`; no feed = the Connect page (old `Source::Waiting`).
+- **`macs.rs`** (pure, unit tested): `combine` makes the canvas columns and one `MacSpan` per feed (x, width,
+  height, tile_base, tiles); `Router` maps a canvas point to (feed, x and y on that Mac). A drag stays on the Mac
+  where the button went down. Keys go to the Mac of the last pointer event (focus). Cursor shapes: the cache ids
+  of two Macs can be the same, so the id in the XR cursor cache has the feed number in its top 4 bits.
+- **Start:** `xr --second-host HOST [--second-user USER]` (password on the terminal, like `stats`), and
+  `--clip-dir2 DIR` (a second clip source, for tests without Macs). Both feeds then use shared ports.
+- **Per Mac:** reconnect, curtain, cursor shapes, stats lines. The menu shows both Macs; Disconnect ends both.
+- Later: connect a second saved Mac from the menu; clipboard between the Macs.
+- Steps (each builds, and the core tests pass): 1 `macs.rs`; 2 feeds in `xr.rs` (one Mac works as before);
+  3 input routing and cursors; 4 `--second-host` and `--clip-dir2`; 5 menu and stats; 6 a core test with two
+  clip sources.
 
 ## Consequences
 - Twice the decode work when both Macs change at the same time. Losses (the Mac does not resend video) happen on

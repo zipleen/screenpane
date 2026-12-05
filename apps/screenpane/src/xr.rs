@@ -26,6 +26,7 @@ use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::stats::StatsView;
 use screenpane_ui::{Action, ConnectOptions, ConnectState, Field, Menu, MenuState, Opt, ProfileCard, TextKey};
 
+use crate::macs;
 use crate::mic::Mic;
 use crate::netstats::{Cpu, History, Rates, Sample, StatsFile, WifiWatch, parse_line, udp_rcvbuf_errors};
 use crate::settings::{MAX_SERVERS, Server, Settings};
@@ -443,18 +444,93 @@ extern "C" fn on_signal(_: libc::c_int) {
 enum Source {
     Clip(#[allow(dead_code)] ClipPlayer),
     Live(Box<Live>),
-    /// No Mac yet: the Connect page is shown.
-    Waiting,
 }
 
-impl Source {
+/// One picture source (one Mac, or one set of test clips) with its own tiles (ADR 0011). Tile numbers are local to
+/// the feed; `macs::combine` gives the feed's place on the canvas. No feed = the Connect page.
+struct Feed {
+    source: Source,
+    /// The new pictures of this feed, from its decoders.
+    store: Arc<TileStore>,
+    /// Pictures taken from `store`, not yet copied to the canvas. Index = the feed's own tile number.
+    pending: Vec<Option<Picture>>,
+    /// Tiles of a clip source (known from the number of files).
+    expected_tiles: Option<u32>,
+    /// The canvas columns of this feed (from its pictures); empty until the first picture.
+    columns: Vec<Column>,
+}
+
+impl Feed {
+    fn new(source: Source, store: Arc<TileStore>, expected_tiles: Option<u32>) -> Self {
+        Self { source, store, pending: Vec::new(), expected_tiles, columns: Vec::new() }
+    }
+
+    /// A feed for a live Mac, with a new tile store.
+    fn live(live: Live) -> Self {
+        Self::new(Source::Live(Box::new(live)), Arc::new(TileStore::default()), None)
+    }
+
     /// The live session, while one is up.
     fn session(&self) -> Option<&Session> {
-        match self {
+        match &self.source {
             Source::Live(l) => l.session.as_ref(),
-            Source::Clip(_) | Source::Waiting => None,
+            Source::Clip(_) => None,
         }
     }
+
+    fn is_live(&self) -> bool {
+        matches!(self.source, Source::Live(_))
+    }
+
+    fn live_ref(&self) -> Option<&Live> {
+        match &self.source {
+            Source::Live(l) => Some(l),
+            Source::Clip(_) => None,
+        }
+    }
+
+    fn live_mut(&mut self) -> Option<&mut Live> {
+        match &mut self.source {
+            Source::Live(l) => Some(l),
+            Source::Clip(_) => None,
+        }
+    }
+}
+
+/// The session of the first feed (step 3 of ADR 0011 will route input per Mac).
+fn first_session(feeds: &[Feed]) -> Option<&Session> {
+    feeds.first().and_then(Feed::session)
+}
+
+/// The canvas columns of one feed, left to right: two Mac displays (one column of tiles each, each its own size,
+/// from the Mac's answers), else one column from the first picture and the canvas size. None while the feed has
+/// no picture.
+fn feed_columns(feed: &Feed) -> Option<Vec<Column>> {
+    let pending = &feed.pending;
+    let first = pending.iter().flatten().next()?;
+    let (width, tile_height) = (first.width, first.height);
+    let displays: Vec<(u32, u32, u32)> = feed.session()
+        .filter(|s| s.display_frames(1).is_some())
+        .map(|s| (0..2).map_while(|i| s.display_canvas(i)).collect()).unwrap_or_default();
+    let two = (displays.len() == 2 && displays.iter().all(|d| d.2 > 0)).then(|| {
+        let mut first_tile = 0;
+        let cols: Vec<Column> = displays.iter().map(|&(w, h, tiles)| {
+            // The coded tile height: from a picture of this display, else Apple's (rows padded to 16).
+            let th = pending[first_tile.min(pending.len())..(first_tile + tiles as usize).min(pending.len())]
+                .iter().flatten().next().map_or(h.div_ceil(tiles).div_ceil(16) * 16, |p| p.height);
+            first_tile += tiles as usize;
+            Column { width: w, tile_height: th, tiles, height: h.min(th * tiles) }
+        }).collect();
+        cols
+    }).filter(|cols| CanvasLayout::new(cols).is_some());
+    Some(two.unwrap_or_else(|| {
+        let (height, tiles) = match (feed.store.canvas(), feed.expected_tiles) {
+            (Some((_, h)), _) => (h, h.div_ceil(tile_height)),
+            (None, Some(n)) => (n * tile_height, n),
+            (None, None) => (tile_height * 4, 4),
+        };
+        vec![Column { width, tile_height, tiles, height }]
+    }))
 }
 
 /// A live Mac session that comes back by itself after a drop.
@@ -686,7 +762,7 @@ fn update_active(servers: &mut [Server], saved: &mut Option<(PathBuf, Settings)>
 }
 
 /// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
-fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArgs, pixels: (u32, u32),
+fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrArgs, pixels: (u32, u32),
     displays: u32) {
     let Some(f) = form.as_mut().filter(|f| !f.busy) else { return };
     if f.host.trim().is_empty() || f.user.trim().is_empty() || f.password.is_empty() {
@@ -700,8 +776,8 @@ fn connect_now(form: &mut Option<ConnectForm>, source: &mut Source, args: &XrArg
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
-            *source = Source::Live(Box::new(Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
-                args.session.clone())));
+            *feeds = vec![Feed::live(Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
+                args.session.clone()))];
         }
         Err(e) => f.error = Some(format!("{e:#}")),
     }
@@ -734,7 +810,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // SAFETY: set before any session thread starts; pippin reads it when a decoder starts.
         unsafe { std::env::set_var("PIPPIN_DUMP_HEVC", p) };
     }
-    let store = Arc::new(TileStore::default());
     let times = Arc::new(DecodeTimes::default());
     let mut ended = false;
 
@@ -789,7 +864,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut stats_view: Option<(StatsView, MenuRenderer)> = None;
     let mut stats_dirty = false;
 
-    let (mut source, expected_tiles) = match &args.clip_dir {
+    let mut feeds: Vec<Feed> = match &args.clip_dir {
         Some(dir) => {
             let mut files = Vec::new();
             for i in 0.. {
@@ -805,10 +880,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             // One fast core per tile, like the stage 1 soak (cores 2, 3, 4, 7).
             let cpus = [2usize, 3, 4, 7].iter().map(|&c| vec![c]).collect();
             let n = files.len() as u32;
+            let store = Arc::new(TileStore::default());
             let player = ClipPlayer::start(
                 ClipOptions { files, fps: args.clip_fps, threads_per_tile: 1, cpus },
                 store.clone(), times.clone())?;
-            (Source::Clip(player), Some(n))
+            vec![Feed::new(Source::Clip(player), store, Some(n))]
         }
         None => {
             // pippin's decoder thread inherits this mask: keep it off the slow cores.
@@ -827,15 +903,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     args.user.clone().context("give --user")?, first_pixels);
                 let (cfg, request) = crate::session_config(&mac, args.stats_json.clone())?;
                 let live = Live::start(cfg, request, panels, args.reconnect == crate::Toggle::On, args.session.clone());
-                (Source::Live(Box::new(live)), None)
+                vec![Feed::live(live)]
             } else {
                 info!("waiting for the password on the Connect page");
-                (Source::Waiting, None)
+                Vec::new()
             }
         }
     };
     // The Connect page, while there is no Mac (password typed in XR).
-    let mut form = matches!(source, Source::Waiting)
+    let mut form = feeds.is_empty()
         .then(|| ConnectForm::new(&args, panels == 2, args.resolution == Resolution::Dynamic, None));
     let mut cursor_scale = args.cursor_scale;
     // Scrolling: a factor on the stick speed and the wheel clicks (menu Input tab), and the direction.
@@ -887,7 +963,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut asked = (first_pixels, panels);
     let mut resized_at: Option<Instant> = None;
     let start = Instant::now();
-    let mut pending: Vec<Option<Picture>> = Vec::new();
+    // Where each feed is on the canvas (ADR 0011); kept across frames.
+    let mut mac_layout: Option<macs::MacLayout> = None;
     let mut second = Instant::now();
     let (mut frames, mut wanted, mut drawn) = (0u32, 0u32, 0u32);
     let mut draw_ms: Vec<f32> = Vec::new();
@@ -904,8 +981,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     loop {
         let timed_out = args.seconds > 0 && start.elapsed() >= Duration::from_secs(args.seconds);
         // Live session: events, reconnects, cursor shapes.
-        if let Source::Live(live) = &mut source {
-            let news = live.poll(&store);
+        for feed in feeds.iter_mut() {
+            let Feed { source: Source::Live(live), store, .. } = feed else { continue };
+            let news = live.poll(store);
             if news.connected
                 && let Some(mut f) = form.take()
             {
@@ -957,6 +1035,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 pointer = Pointer::new(pointer_config);
                 pointer.set_scroll_speed(args.scroll_speed * scroll_factor);
             }
+            // step 3: per Mac (cursor shapes of every feed go to one cursor for now)
             for c in news.cursors.into_iter().filter(|_| !ended_live) {
                 cursor_shape = match (c.width, c.height, &c.rgba) {
                     (0, _, _) | (_, 0, _) => CursorKind::Hidden,
@@ -977,9 +1056,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         if ended_live {
             ended_live = false;
-            source = Source::Waiting;
+            feeds.clear();
+            mac_layout = None;
             drop(converter.take());
-            store.take();
         }
         if form.is_some() {
             menu_open = true; // the Connect page stays up until connected
@@ -996,52 +1075,36 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     break; // never got a running session: nothing to end
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                let _ = log_second(&mut second, &store, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms,
+                let _ = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms,
                     &mut gpu_ms);
                 continue;
             }
             Status::Running => {}
         }
 
-        for (tile, pic) in store.take() {
-            if pending.len() <= tile {
-                pending.resize_with(tile + 1, || None);
+        for feed in feeds.iter_mut() {
+            for (tile, pic) in feed.store.take() {
+                if feed.pending.len() <= tile {
+                    feed.pending.resize_with(tile + 1, || None);
+                }
+                feed.pending[tile] = Some(pic);
             }
-            pending[tile] = Some(pic);
-        }
-
-        // Canvas geometry from the first pictures (and the live canvas size).
-        if let Some(first) = pending.iter().flatten().next() {
-            if first.layout != Layout::Planar {
+            if let Some(first) = feed.pending.iter().flatten().next()
+                && first.layout != Layout::Planar
+            {
                 bail!("picture layout {:?}: only planar 4:4:4 is supported", first.layout);
             }
-            let (width, tile_height) = (first.width, first.height);
-            // Two Mac displays: one column of tiles each, each its own size (the Mac's answers). Else one column,
-            // from the first picture and the canvas size.
-            let displays: Vec<(u32, u32, u32)> = source.session()
-                .filter(|s| s.display_frames(1).is_some())
-                .map(|s| (0..2).map_while(|i| s.display_canvas(i)).collect()).unwrap_or_default();
-            let two = (displays.len() == 2 && displays.iter().all(|d| d.2 > 0)).then(|| {
-                let mut first_tile = 0;
-                let cols: Vec<Column> = displays.iter().map(|&(w, h, tiles)| {
-                    // The coded tile height: from a picture of this display, else Apple's (rows padded to 16).
-                    let th = pending[first_tile.min(pending.len())..(first_tile + tiles as usize).min(pending.len())]
-                        .iter().flatten().next().map_or(h.div_ceil(tiles).div_ceil(16) * 16, |p| p.height);
-                    first_tile += tiles as usize;
-                    Column { width: w, tile_height: th, tiles, height: h.min(th * tiles) }
-                }).collect();
-                CanvasLayout::new(&cols)
-            }).flatten();
-            let layout = two.unwrap_or_else(|| {
-                let (height, tiles) = match (store.canvas(), expected_tiles) {
-                    (Some((_, h)), _) => (h, h.div_ceil(tile_height)),
-                    (None, Some(n)) => (n * tile_height, n),
-                    (None, None) => (tile_height * 4, 4),
-                };
-                CanvasLayout::uniform(width, tile_height, tiles, height, 1)
-            });
+            // Canvas columns from the feed's first pictures (and its live canvas size).
+            if let Some(cols) = feed_columns(feed) {
+                feed.columns = cols;
+            }
+        }
+        // One canvas for all feeds, side by side (a feed without a picture yet has no columns).
+        let per_feed: Vec<Vec<Column>> = feeds.iter().map(|f| f.columns.clone()).collect();
+        if let Some(ml) = macs::combine(&per_feed)
+            && let Some(layout) = CanvasLayout::new(&ml.columns)
+        {
             let height = layout.height();
-            let tiles = layout.tiles();
             if converter.as_ref().is_none_or(|c| c.layout() != layout) {
                 info!("canvas layout {layout:?}");
                 drop(converter.take()); // free the old Vulkan objects first
@@ -1051,7 +1114,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 xr.ensure_quad(layout.canvas_width(), height)?;
             }
             // Tiles of a display that is gone (two displays, then one) do not fit the canvas.
-            pending.truncate(tiles as usize);
+            for (feed, span) in feeds.iter_mut().zip(&ml.spans) {
+                feed.pending.truncate(span.tiles);
+            }
+            mac_layout = Some(ml);
         }
 
         // The screens for this frame.
@@ -1063,7 +1129,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         });
         // The Mac the microphone goes to: the one we are connected to.
         let mic_host: Option<String> =
-            (matches!(source, Source::Live(_)) && form.is_none()).then(|| args.host.clone()).flatten();
+            (feeds.iter().any(Feed::is_live) && form.is_none()).then(|| args.host.clone()).flatten();
         mic.update(mic_host.as_deref());
         // The menu's Mic tab is open on a text field: typed keys go there.
         let mic_typing =
@@ -1083,7 +1149,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     (HidEvent::Key { .. }, _) if form.is_some() || mic_typing => {}
                     (HidEvent::Key { down, keysym }, _) => {
                         keys_sent += 1;
-                        if let Some(session) = source.session() {
+                        // step 3: per Mac
+                        if let Some(session) = first_session(&feeds) {
                             session.key(down, keysym);
                         }
                     }
@@ -1105,7 +1172,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     mouse_used = Some(Instant::now());
                     last_pos = Some((ev.x, ev.y));
                     pointer_events += 1;
-                    if let Some(session) = source.session() {
+                    // step 3: per Mac
+                    if let Some(session) = first_session(&feeds) {
                         session.pointer(ev.buttons, ev.x, ev.y);
                     }
                 }
@@ -1185,16 +1253,16 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
             }
             if let Some((m, r)) = menu.as_mut() {
-                let status = match &source {
-                    Source::Clip(_) => "Test clips (no Mac)".to_owned(),
-                    Source::Waiting => "Not connected".to_owned(),
-                    Source::Live(l) => format!("{} {}", if l.session.is_some() { "Mac" } else { "Reconnecting to" },
+                let status = match feeds.first().map(|f| &f.source) {
+                    Some(Source::Clip(_)) => "Test clips (no Mac)".to_owned(),
+                    None => "Not connected".to_owned(),
+                    Some(Source::Live(l)) => format!("{} {}", if l.session.is_some() { "Mac" } else { "Reconnecting to" },
                         args.host.as_deref().unwrap_or("?")),
                 };
                 let state = MenuState {
                     status,
                     passthrough: background == Background::Passthrough,
-                    curtain: (matches!(source, Source::Live(_)) && args.session.kind == crate::SessionKind::Share)
+                    curtain: (feeds.iter().any(Feed::is_live) && args.session.kind == crate::SessionKind::Share)
                         .then_some(curtain_on),
                     dual: arrangement.panels == 2,
                     dynamic_resolution: resolution == Resolution::Dynamic,
@@ -1208,7 +1276,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
                     full_canvas_copy: args.full_canvas_copy,
                     smear_after_loss: args.smear_after_loss,
-                    mac_state: mac_state(source.session().and_then(Session::session_flags)),
+                    mac_state: mac_state(first_session(&feeds).and_then(Session::session_flags)),
                     scroll_speed: scroll_factor,
                     scroll_reverse,
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
@@ -1373,7 +1441,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     info!("after a loss: {}", if on { "smear" } else { "freeze" });
                     args.smear_after_loss = on;
                     // The operating point is shared by both displays' sessions and read at each loss.
-                    if let Source::Live(l) = &source {
+                    for l in feeds.iter().filter_map(Feed::live_ref) {
                         l.cfg.op.lock().after_loss = after_loss(on);
                     }
                 }
@@ -1383,16 +1451,16 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
                 Action::ScrollReverse(r) => scroll_reverse = r,
                 Action::Disconnect => {
-                    if let Source::Live(live) = &mut source
-                        && let Some(s) = live.session.take()
-                    {
-                        s.shutdown();
+                    for live in feeds.iter_mut().filter_map(Feed::live_mut) {
+                        if let Some(s) = live.session.take() {
+                            s.shutdown();
+                        }
                     }
-                    if matches!(source, Source::Live(_)) {
+                    if feeds.iter().any(Feed::is_live) {
                         info!("disconnected");
-                        source = Source::Waiting;
+                        feeds.clear();
+                        mac_layout = None;
                         drop(converter.take());
-                        store.take();
                         form = Some(ConnectForm::new(&args, arrangement.panels == 2, resolution == Resolution::Dynamic,
                             None));
                         from_page = true;
@@ -1401,7 +1469,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
                 Action::Curtain(on) => {
                     curtain_on = on;
-                    if let Source::Live(live) = &mut source {
+                    // step 3: per Mac (all Macs for now)
+                    for live in feeds.iter_mut().filter_map(Feed::live_mut) {
                         live.session_args.curtain = if on { crate::Curtain::On } else { crate::Curtain::Off };
                         if let Some(s) = &live.session {
                             s.set_curtain(on, &args.session.curtain_note);
@@ -1509,8 +1578,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     pending_save = save.then(|| (key.0.clone(), key.1.clone(), Zeroizing::new(f.pin.clone()),
                         Zeroizing::new(f.password.clone())));
                     mic.unlock_with(&key.0, &f.pin);
-                    connect_now(&mut form, &mut source, &args, want, arrangement.panels);
-                    if matches!(source, Source::Live(_)) {
+                    connect_now(&mut form, &mut feeds, &args, want, arrangement.panels);
+                    if feeds.iter().any(Feed::is_live) {
                         asked = (want, arrangement.panels);
                         from_page = true;
                     } else {
@@ -1530,8 +1599,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 match result {
                     Ok(pw) => {
                         f.password = String::clone(&pw);
-                        connect_now(&mut form, &mut source, &args, want, arrangement.panels);
-                        if matches!(source, Source::Live(_)) {
+                        connect_now(&mut form, &mut feeds, &args, want, arrangement.panels);
+                        if feeds.iter().any(Feed::is_live) {
                             asked = (want, arrangement.panels);
                             from_page = true;
                         }
@@ -1543,7 +1612,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // A new layout or resolution mode: ask the Mac for the matching display size now.
         if new_pixels {
             let want = (wanted_pixels(&arrangement, resolution, max_pixels, args.scale as f32), arrangement.panels);
-            if let Source::Live(live) = &mut source
+            if let Some(live) = feeds.first_mut().and_then(Feed::live_mut) // step 3: per Mac
                 && want != asked
                 && ask_displays(live, want.0, want.1, args.scale)
             {
@@ -1561,10 +1630,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             passthrough: background == Background::Passthrough,
         };
 
-        let has_new = pending.iter().any(Option::is_some);
+        let has_new = feeds.iter().any(|f| f.pending.iter().any(Option::is_some));
         let info = match converter.as_mut() {
             Some(conv) if has_new => {
-                let pending = &mut pending;
+                let feeds = &mut feeds;
+                let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
                 let draw_ms = &mut draw_ms;
                 let gpu_ms = &mut gpu_ms;
                 xr.frame(&frame_input, Some(&mut |image, bgr| {
@@ -1573,16 +1643,21 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     if let Some(ms) = conv.take_gpu_ms() {
                         gpu_ms.push(ms);
                     }
-                    for (tile, slot) in pending.iter_mut().enumerate() {
-                        if let Some(pic) = slot.take() {
-                            let planes = [0, 1, 2].map(|i| {
-                                let p = pic.plane(i);
-                                PlaneData { data: p.data, stride: p.stride as usize, width: p.width, height: p.height }
-                            });
-                            // A picture of another size (the Mac changed a display's mode): skipped; the layout
-                            // follows the new pictures on the next frame.
-                            if let Err(e) = conv.put_tile(tile as u32, planes) {
-                                tracing::warn!("{e:#}");
+                    for (fi, feed) in feeds.iter_mut().enumerate() {
+                        // The feed's tile numbers are local: its first tile is `tile_base` on the canvas.
+                        let tile_base = spans.get(fi).map_or(0, |s| s.tile_base);
+                        for (tile, slot) in feed.pending.iter_mut().enumerate() {
+                            if let Some(pic) = slot.take() {
+                                let planes = [0, 1, 2].map(|i| {
+                                    let p = pic.plane(i);
+                                    PlaneData { data: p.data, stride: p.stride as usize, width: p.width,
+                                        height: p.height }
+                                });
+                                // A picture of another size (the Mac changed a display's mode): skipped; the
+                                // layout follows the new pictures on the next frame.
+                                if let Err(e) = conv.put_tile((tile_base + tile) as u32, planes) {
+                                    tracing::warn!("{e:#}");
+                                }
                             }
                         }
                     }
@@ -1649,7 +1724,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
         if resolution == Resolution::Dynamic
-            && let (Some(t), Source::Live(live)) = (resized_at, &mut source)
+            && let (Some(t), Some(live)) = (resized_at, feeds.first_mut().and_then(Feed::live_mut)) // step 3
             && t.elapsed() >= Duration::from_millis(700)
             && mover.grabbing().is_none()
         {
@@ -1673,7 +1748,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 mouse.follow((ev.x, ev.y));
                 last_pos = Some((ev.x, ev.y));
                 pointer_events += 1;
-                if let Some(session) = source.session() {
+                // step 3: per Mac
+                if let Some(session) = first_session(&feeds) {
                     session.pointer(ev.buttons, ev.x, ev.y);
                 }
             }
@@ -1696,7 +1772,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         frames += 1;
         wanted += info.should_render as u32;
         drawn += info.drew as u32;
-        if let Some((pictures_min, gpu)) = log_second(&mut second, &store, &times, &mut frames, &mut wanted,
+        if let Some((pictures_min, gpu)) = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted,
             &mut drawn, &mut draw_ms, &mut gpu_ms)
         {
             // One stats sample per second: pippin's line (if new), CPU, and our own counts.
@@ -1714,7 +1790,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 wifi = Some(WifiWatch::start());
             }
             // Is the stream on Wi-Fi at all? With the Mac on the USB cable, Wi-Fi numbers are not the stream's.
-            if let Source::Live(l) = &source {
+            if let Some(l) = feeds.first().and_then(Feed::live_ref) {
                 let host = l.cfg.host;
                 if route.is_none_or(|(h, at, _)| h != host || at.elapsed() >= Duration::from_secs(10)) {
                     let by_wifi = crate::netstats::reached_by_wifi(host).unwrap_or(true);
@@ -1766,7 +1842,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         l.tiles(), asked.1, asked.0.0, asked.0.1),
                     None => "No picture yet".to_owned(),
                 }];
-                if let Some(m) = mac_state(source.session().and_then(Session::session_flags)) {
+                if let Some(m) = mac_state(first_session(&feeds).and_then(Session::session_flags)) {
                     summary.push(format!("Mac's own display: {m}"));
                 }
                 if let Some(w) = wifi.as_ref().and_then(WifiWatch::latest) {
@@ -1812,7 +1888,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("curtain", value_name(if curtain_on { crate::Curtain::On } else { crate::Curtain::Off }));
         s.set("keyboard_layout", &args.keyboard_layout);
         s.set("keyboard_variant", &args.keyboard_variant);
-        if matches!(source, Source::Live(_)) {
+        if feeds.iter().any(Feed::is_live) {
             if let Some(h) = &args.host {
                 s.set("host", h);
             }
@@ -1828,10 +1904,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     drop(menu);
     drop(stats_view);
     drop(converter);
-    if let Source::Live(live) = source
-        && let Some(s) = live.session
-    {
-        s.shutdown();
+    for feed in feeds {
+        if let Source::Live(live) = feed.source
+            && let Some(s) = live.session
+        {
+            s.shutdown();
+        }
     }
     if own_stats && let Some(p) = &args.stats_json {
         let _ = std::fs::remove_file(p);
@@ -1862,13 +1940,14 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn log_second(second: &mut Instant, store: &TileStore, times: &DecodeTimes, frames: &mut u32, wanted: &mut u32,
+fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames: &mut u32, wanted: &mut u32,
     drawn: &mut u32, draw_ms: &mut Vec<f32>, gpu_ms: &mut Vec<f32>) -> Option<(f32, f32)> {
     if second.elapsed() < Duration::from_secs(1) {
         return None;
     }
     *second = Instant::now();
-    let pics = store.take_counts();
+    // Pictures per tile: the feeds' tiles one after the other (the order of the canvas tiles).
+    let pics: Vec<u32> = feeds.iter().flat_map(|f| f.store.take_counts()).collect();
     let dec: Vec<String> = times.take().iter().map(|s| format!("{:.1}/{:.1}/{:.1}", s.p50, s.p95, s.max)).collect();
     let q = |v: &mut Vec<f32>, q: f32| {
         v.sort_by(f32::total_cmp);

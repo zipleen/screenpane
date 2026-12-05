@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Two Macs on one canvas (ADR 0011). Pure code: the canvas columns of all Macs, and the routing of pointer
+//! events to the right Mac.
+
+use screenpane_render::Column;
+
+/// Where one Mac (feed) is on the shared canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacSpan {
+    /// Canvas x of the Mac's first column.
+    pub x: u32,
+    /// Width of all its columns. 0 = no pictures yet.
+    pub width: u32,
+    /// Height of its highest column.
+    pub height: u32,
+    /// Number of the Mac's first tile on the canvas.
+    pub tile_base: usize,
+    pub tiles: usize,
+    pub columns: usize,
+}
+
+/// The canvas columns of all Macs, left to right, and where each Mac is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacLayout {
+    pub columns: Vec<Column>,
+    pub spans: Vec<MacSpan>,
+}
+
+/// `per_mac[i]` = the columns of Mac i (its displays, left to right). A Mac with no columns yet (no pictures)
+/// gets a span of width 0 and 0 tiles at the x where it would start. None if no Mac has a column.
+pub fn combine(per_mac: &[Vec<Column>]) -> Option<MacLayout> {
+    let mut columns = Vec::new();
+    let mut spans = Vec::with_capacity(per_mac.len());
+    let (mut x, mut tile_base) = (0u32, 0usize);
+    for cols in per_mac {
+        let width: u32 = cols.iter().map(|c| c.width).sum();
+        let tiles: usize = cols.iter().map(|c| c.tiles as usize).sum();
+        let height = cols.iter().map(|c| c.height).max().unwrap_or(0);
+        spans.push(MacSpan { x, width, height, tile_base, tiles, columns: cols.len() });
+        columns.extend_from_slice(cols);
+        x += width;
+        tile_base += tiles;
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    Some(MacLayout { columns, spans })
+}
+
+/// Sends pointer events to the right Mac.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct Router {
+    focus: usize,
+    held: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl Router {
+    /// A canvas point to (Mac index, x, y on that Mac). The Mac is the span that contains x (spans with width 0
+    /// never); x past the last span goes to the last non-empty span. While a button is held, events stay on the
+    /// Mac where the button went down: x and y are clamped into that Mac's span. y is clamped to the Mac's
+    /// height - 1. Updates focus to the returned Mac. None if no span has width > 0.
+    pub fn route(&mut self, spans: &[MacSpan], buttons: u8, x: u16, y: u16) -> Option<(usize, u16, u16)> {
+        let held = self.held.filter(|&m| spans.get(m).is_some_and(|s| s.width > 0));
+        let mac = match held {
+            Some(m) => m,
+            None => {
+                let x = u32::from(x);
+                let last = spans.iter().rposition(|s| s.width > 0)?;
+                spans.iter().position(|s| s.width > 0 && x >= s.x && x < s.x + s.width).unwrap_or(last)
+            }
+        };
+        let s = &spans[mac];
+        let lx = u32::from(x).saturating_sub(s.x).min(s.width - 1);
+        let ly = u32::from(y).min(s.height.saturating_sub(1));
+        self.held = (buttons != 0).then_some(mac);
+        self.focus = mac;
+        Some((mac, lx.min(u32::from(u16::MAX)) as u16, ly.min(u32::from(u16::MAX)) as u16))
+    }
+
+    /// The Mac that gets keys: the one of the last routed event (0 at first).
+    pub fn focus(&self) -> usize {
+        self.focus
+    }
+
+    /// Forget a held button (after a session restart).
+    pub fn reset(&mut self) {
+        self.held = None;
+    }
+}
+
+/// The id in the XR cursor cache for a Mac's cursor cache id: the feed number in the top 4 bits, so two Macs'
+/// ids never clash. (Feeds 0..16.)
+#[allow(dead_code)]
+pub fn cursor_id(feed: usize, cache_id: u32) -> u32 {
+    debug_assert!(feed < 16);
+    ((feed as u32 & 0xF) << 28) | (cache_id & 0x0FFF_FFFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use screenpane_render::CanvasLayout;
+
+    fn col(width: u32, tiles: u32, height: u32) -> Column {
+        Column { width, tile_height: 544, tiles, height }
+    }
+
+    #[test]
+    fn one_mac_one_column_is_identity() {
+        let l = combine(&[vec![col(3840, 4, 2160)]]).unwrap();
+        assert_eq!(l.spans.len(), 1);
+        let mut r = Router::default();
+        assert_eq!(r.route(&l.spans, 0, 100, 200), Some((0, 100, 200)));
+        assert_eq!(r.route(&l.spans, 0, 3839, 2159), Some((0, 3839, 2159)));
+        assert_eq!(r.route(&l.spans, 0, 5000, 3000), Some((0, 3839, 2159)));
+    }
+
+    #[test]
+    fn two_macs_different_sizes() {
+        let l = combine(&[vec![col(2384, 3, 1456)], vec![col(3840, 4, 2160)]]).unwrap();
+        assert_eq!(l.spans[1].x, 2384);
+        assert_eq!(l.spans[1].tile_base, 3);
+        let mut r = Router::default();
+        assert_eq!(r.route(&l.spans, 0, 2383, 1900), Some((0, 2383, 1455)));
+        assert_eq!(r.route(&l.spans, 0, 2384, 1900), Some((1, 0, 1900)));
+        assert_eq!(r.route(&l.spans, 0, 2400, 5), Some((1, 16, 5)));
+        assert_eq!(r.route(&l.spans, 0, 9000, 5), Some((1, 3839, 5)));
+    }
+
+    #[test]
+    fn mac_with_two_columns_then_one() {
+        let l = combine(&[vec![col(1920, 4, 2160), col(1920, 4, 2160)], vec![col(2560, 3, 1440)]]).unwrap();
+        let (a, b) = (l.spans[0], l.spans[1]);
+        assert_eq!((a.x, a.width, a.height, a.tile_base, a.tiles, a.columns), (0, 3840, 2160, 0, 8, 2));
+        assert_eq!((b.x, b.width, b.height, b.tile_base, b.tiles, b.columns), (3840, 2560, 1440, 8, 3, 1));
+        let mut r = Router::default();
+        assert_eq!(r.route(&l.spans, 0, 3000, 10), Some((0, 3000, 10)));
+        assert_eq!(r.route(&l.spans, 0, 3840 + 7, 2000), Some((1, 7, 1439)));
+    }
+
+    #[test]
+    fn mac_without_columns_is_skipped() {
+        let l = combine(&[vec![col(1000, 2, 900)], vec![], vec![col(800, 1, 500)]]).unwrap();
+        assert_eq!(l.spans[1], MacSpan { x: 1000, width: 0, height: 0, tile_base: 2, tiles: 0, columns: 0 });
+        assert_eq!(l.spans[2].x, 1000);
+        assert_eq!(l.spans[2].tile_base, 2);
+        let mut r = Router::default();
+        assert_eq!(r.route(&l.spans, 0, 1000, 0), Some((2, 0, 0)));
+        assert_eq!(r.route(&l.spans, 0, 999, 0), Some((0, 999, 0)));
+        // A trailing empty Mac: x past the end goes to the last non-empty Mac.
+        let l = combine(&[vec![col(1000, 2, 900)], vec![]]).unwrap();
+        assert_eq!(r.route(&l.spans, 0, 1500, 0), Some((0, 999, 0)));
+        assert_eq!(combine(&[vec![], vec![]]), None);
+        assert_eq!(combine(&[]), None);
+        assert_eq!(Router::default().route(&[], 0, 0, 0), None);
+    }
+
+    #[test]
+    fn drag_stays_on_first_mac_and_focus_follows() {
+        let l = combine(&[vec![col(1000, 2, 900)], vec![col(800, 1, 500)]]).unwrap();
+        let mut r = Router::default();
+        assert_eq!(r.focus(), 0);
+        assert_eq!(r.route(&l.spans, 0, 1100, 100), Some((1, 100, 100)));
+        assert_eq!(r.focus(), 1);
+        assert_eq!(r.route(&l.spans, 1, 990, 100), Some((0, 990, 100)));
+        assert_eq!(r.focus(), 0);
+        // Drag over Mac 2: stays on Mac 1, x clamped to its last pixel.
+        assert_eq!(r.route(&l.spans, 1, 1200, 950), Some((0, 999, 899)));
+        assert_eq!(r.focus(), 0);
+        // The release goes to Mac 1 too.
+        assert_eq!(r.route(&l.spans, 0, 1200, 50), Some((0, 999, 50)));
+        // The next move goes to Mac 2.
+        assert_eq!(r.route(&l.spans, 0, 1200, 50), Some((1, 200, 50)));
+        assert_eq!(r.focus(), 1);
+        // Drag from Mac 2 to the left: clamped to x = 0.
+        assert_eq!(r.route(&l.spans, 1, 1010, 0), Some((1, 10, 0)));
+        assert_eq!(r.route(&l.spans, 1, 100, 0), Some((1, 0, 0)));
+        r.reset();
+        assert_eq!(r.route(&l.spans, 1, 100, 0), Some((0, 100, 0)));
+    }
+
+    #[test]
+    fn cursor_ids() {
+        assert_ne!(cursor_id(0, 5), cursor_id(1, 5));
+        assert_eq!(cursor_id(0, 5), 5);
+        assert_eq!(cursor_id(0, (1 << 28) - 1), (1 << 28) - 1);
+        assert_eq!(cursor_id(1, 5) >> 28, 1);
+        assert_eq!(cursor_id(15, 0) >> 28, 15);
+    }
+
+    #[test]
+    fn combine_matches_canvas_layout() {
+        let per_mac = vec![vec![col(1920, 4, 2160), col(1280, 3, 1440)], vec![col(2560, 3, 1440)]];
+        let l = combine(&per_mac).unwrap();
+        let flat: Vec<Column> = per_mac.concat();
+        assert_eq!(l.columns, flat);
+        let mut first = 0;
+        for (cols, s) in per_mac.iter().zip(&l.spans) {
+            // CanvasLayout holds two columns at most; check pairs through a sub-layout of the first columns.
+            let all = CanvasLayout::new(&l.columns[..2]);
+            if first < 2 {
+                assert_eq!(all.unwrap().column_rect(first).unwrap().0, s.x);
+            }
+            first += cols.len();
+        }
+        let two = combine(&[vec![col(1920, 4, 2160)], vec![col(2560, 3, 1440)]]).unwrap();
+        let c = CanvasLayout::new(&two.columns).unwrap();
+        assert_eq!(c.column_rect(0).unwrap().0, two.spans[0].x);
+        assert_eq!(c.column_rect(1).unwrap().0, two.spans[1].x);
+        assert_eq!(c.canvas_width(), two.spans.iter().map(|s| s.width).sum::<u32>());
+        assert_eq!(c.height(), 2160);
+    }
+}
