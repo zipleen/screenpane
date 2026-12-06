@@ -79,3 +79,20 @@ One hub for the whole app (`pippin-core` `clipboard.rs`). Each session is a memb
 - Twice the decode work when both Macs change at the same time. Losses (the Mac does not resend video) happen on
   both streams.
 - Two sessions with sound on play two audio streams.
+
+## First live test with two Macs (2026-12-06, 00:37-00:45)
+Source: `~/.local/state/screenpane/run-20261206-003719.log` and `stats-15553.jsonl`, `stats-15553-2.jsonl` on the
+Frame. Mac 1: Mac mini (192.168.2.87), shared screen. Mac 2 (192.168.2.190) added from the menu (the first try had
+a wrong password; the session went on with Mac 1). Frame on 6 GHz Wi-Fi, receive 576 Mbit/s.
+- 00:41:05, 0.3 s after Mac 2 connected, **Mac 1 changed its own mode from 2384x1456 to 5120x2880** (the app did
+  not ask: no "asking for ... display(s)" line; resolution fixed). Why: unknown (unverified).
+- 00:41:05-00:42:05 (the "heavy breakage"): canvas 8960x2880 (5120 + 3840; the runtime's maximum swapchain is
+  8192). Mac 1 decode 9-10 ms per tile, decoder busy 100%, 26-29 pictures/s shown; the XR loop fell to 24-37
+  frames/s (draw CPU 30-40 ms, GPU 21-24 ms per frame; normal: 1 and 3 ms). Mac 1 showed 50-65% "loss" and about
+  12,000 "Could not find ref" decoder errors in that minute.
+- **Not the network:** in the same seconds Mac 2 had 0% loss on the same Wi-Fi, and both Macs together sent about
+  45 Mb/s. Mac 1's losses came from the Frame being too busy to read its packets.
+- 00:42:05 the user set Mac 1 back to 2384x1456 (from an iPad). After that, to the end: both Macs 0% loss, XR
+  90 frames/s, GPU 3.4 ms, decode 1 ms (Mac 1) and 2.7 ms (Mac 2) per tile. Two Macs work at these sizes.
+- To do: keep the canvas at most 8192 wide (one quad per Mac, or ask a smaller mode); warn when a Mac goes
+  above 4K; find out why Mac 1 changed its mode.
