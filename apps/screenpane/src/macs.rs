@@ -49,6 +49,19 @@ pub fn combine(per_mac: &[Vec<Column>]) -> Option<MacLayout> {
     Some(MacLayout { columns, spans })
 }
 
+/// The key events (down, keysym) of one complete press from the menu's Mac keyboard: the modifiers down, the key down
+/// and up, the modifiers up in reverse order. The keysyms are the ones a physical keyboard sends
+/// (`screenpane-hid`: left Shift, left Ctrl, left Alt = Option, left Super = Command).
+pub fn key_presses(keysym: u32, mods: screenpane_ui::KeyMods) -> Vec<(bool, u32)> {
+    let held: Vec<u32> = [(mods.shift, 0xffe1), (mods.ctrl, 0xffe3), (mods.option, 0xffe9), (mods.cmd, 0xffeb)]
+        .into_iter().filter_map(|(on, ks)| on.then_some(ks)).collect();
+    let mut out: Vec<(bool, u32)> = held.iter().map(|&ks| (true, ks)).collect();
+    out.push((true, keysym));
+    out.push((false, keysym));
+    out.extend(held.iter().rev().map(|&ks| (false, ks)));
+    out
+}
+
 /// Sends pointer events to the right Mac.
 #[derive(Debug, Default)]
 pub struct Router {
@@ -203,6 +216,15 @@ mod tests {
         assert_eq!(r.route(&l.spans, 1, 100, 0), Some((1, 0, 0)));
         r.reset();
         assert_eq!(r.route(&l.spans, 1, 100, 0), Some((0, 100, 0)));
+    }
+
+    #[test]
+    fn menu_keyboard_presses_are_complete() {
+        use screenpane_ui::KeyMods;
+        assert_eq!(key_presses(0x61, KeyMods::default()), vec![(true, 0x61), (false, 0x61)]);
+        let mods = KeyMods { shift: true, ctrl: false, option: true, cmd: true };
+        assert_eq!(key_presses(0x63, mods), vec![(true, 0xffe1), (true, 0xffe9), (true, 0xffeb), (true, 0x63),
+            (false, 0x63), (false, 0xffeb), (false, 0xffe9), (false, 0xffe1)]);
     }
 
     #[test]

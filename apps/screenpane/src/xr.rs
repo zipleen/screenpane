@@ -936,6 +936,15 @@ fn mac_lines(feeds: &[Feed], servers: &[Server]) -> Vec<MacLine> {
     }).collect()
 }
 
+/// Where the Mac keyboard types: "Mac 2: studio" for the focused Mac; None with one Mac.
+fn typing_to(lines: &[MacLine], focus: usize) -> Option<String> {
+    if lines.len() < 2 {
+        return None;
+    }
+    let i = focus.min(lines.len() - 1);
+    Some(format!("Mac {}: {}", i + 1, lines[i].name))
+}
+
 /// Removes the items at `gone` (indices of `items`, any order, repeats ignored), keeping the order of the rest.
 fn remove_at<T>(items: &mut Vec<T>, gone: &[usize]) {
     let mut i = 0;
@@ -1184,6 +1193,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut router = macs::Router::default();
     let mut held_keys = macs::HeldKeys::default();
     let mut routed_to: Option<usize> = None;
+    // The menu's Mac keyboard is shown.
+    let mut mac_keyboard = false;
     let mut last_hidden_why: Option<&str> = None;
     // The microphone to the Mac (ADR 0010): its pairing is saved next to the passwords.
     let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
@@ -1565,6 +1576,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     macs: mac_lines(&feeds, &servers),
                     can_add_mac: can_add_mac(feeds.len(), feeds.iter().filter(|f| f.is_live()).count(),
                         feeds.iter().any(|f| f.session().is_some()), form.is_some()),
+                    mac_keyboard,
+                    typing_to: typing_to(&mac_lines(&feeds, &servers), router.focus()),
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -1580,13 +1593,23 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         for a in actions {
             match a {
                 // Never logged: they are what the user types (the password too).
-                Action::Key(_) => {}
+                Action::Key(_) | Action::MacKey { .. } => {}
                 a => info!("menu: {a:?}"),
             }
             match a {
                 Action::Focus(f) => {
                     if let Some(form) = form.as_mut() {
                         form.focus = f;
+                    }
+                }
+                Action::MacKeyboard(on) => mac_keyboard = on,
+                // Complete presses, not through `held_keys`. Never logged (above).
+                Action::MacKey { keysym, mods } => {
+                    if let Some(session) = feeds.get(router.focus()).and_then(Feed::session) {
+                        for (down, ks) in macs::key_presses(keysym, mods) {
+                            session.key(down, ks);
+                        }
+                        keys_sent += 1;
                     }
                 }
                 Action::Key(k) if form.is_none() => mic.key(k, mic_host.as_deref()),
@@ -2343,6 +2366,14 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_target_is_named_with_two_macs_only() {
+        let line = |n: &str| MacLine { name: n.into(), state: String::new() };
+        assert_eq!(typing_to(&[line("a")], 0), None);
+        assert_eq!(typing_to(&[line("a"), line("studio")], 1), Some("Mac 2: studio".into()));
+        assert_eq!(typing_to(&[line("a"), line("studio")], 5), Some("Mac 2: studio".into()), "focus clamped");
+    }
 
     #[test]
     fn add_a_mac_only_with_room_and_live_macs() {

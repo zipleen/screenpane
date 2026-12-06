@@ -55,6 +55,24 @@ pub struct MenuState {
     pub macs: Vec<MacLine>,
     /// Another Mac can be added (fewer than 2 Macs, and one more fits on the canvas).
     pub can_add_mac: bool,
+    /// The Mac keyboard (keys typed into the Mac) is shown instead of the tab.
+    pub mac_keyboard: bool,
+    /// Which Mac the keys go to ("Mac 2: studio"); None with one Mac.
+    pub typing_to: Option<String>,
+}
+
+/// Modifier keys held for one key of the Mac keyboard (Option is Alt on a PC keyboard, Cmd is Super).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub option: bool,
+    pub cmd: bool,
+}
+
+impl KeyMods {
+    /// Ctrl, Option or Cmd is on: a physical keyboard then sends the key's plain symbol (Cmd+C sends `c`).
+    pub fn shortcut(self) -> bool { self.ctrl || self.option || self.cmd }
 }
 
 /// One connected Mac, for the Mac tab.
@@ -286,6 +304,11 @@ pub enum Action {
     MicUnlock,
     MicForget,
     MicFocus(MicField),
+    /// Show (true) or hide the Mac keyboard.
+    MacKeyboard(bool),
+    /// A key of the Mac keyboard: an X11 keysym, as a physical keyboard would send it (the character a key makes
+    /// with Shift: `A`, `@`; the plain key for a shortcut: `c` for Cmd+C), and the modifiers to hold with it.
+    MacKey { keysym: u32, mods: KeyMods },
 }
 
 /// Limits of the sliders (the same as the grip controls in `screenpane-input`).
@@ -371,6 +394,9 @@ struct UiState {
     symbols: bool,
     /// The full keyboard for a PIN (else the number pad).
     pin_letters: bool,
+    /// The Mac keyboard: modifiers for the next key, and its symbols page.
+    mac_mods: KeyMods,
+    mac_symbols: bool,
 }
 
 /// egui's output for one frame, ready for the renderer.
@@ -542,15 +568,19 @@ fn error_box(ui: &mut egui::Ui, error: &Option<String>) {
 }
 
 /// A row of tabs.
-fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut T, names: &[(T, &str)]) {
+/// The tab buttons. True when one was clicked.
+fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, rects: &mut Rects, current: &mut T, names: &[(T, &str)]) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         for &(t, name) in names {
             if button(ui, rects, &format!("tab {name}"), name, *current == t, Some([150.0, 40.0])) {
                 *current = t;
+                clicked = true;
             }
         }
     });
     ui.separator();
+    clicked
 }
 
 /// "label: [a] [b]" with help under it: two choices, true for the first. Some(new value) when changed.
@@ -653,8 +683,38 @@ fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mu
         ui.heading(RichText::new("ScreenPane").strong());
         ui.label(RichText::new(&s.status).color(HELP));
     });
-    tabs(ui, rects, &mut st.tab, &[(SettingsTab::Screens, "Screens"), (SettingsTab::Mac, "Mac"),
+    let tab_clicked = tabs(ui, rects, &mut st.tab, &[(SettingsTab::Screens, "Screens"), (SettingsTab::Mac, "Mac"),
         (SettingsTab::Mic, "Mic"), (SettingsTab::App, "App")]);
+    // Choosing a tab hides the Mac keyboard (the tab shows at once: the app's flag follows next frame).
+    let keyboard_shown = s.mac_keyboard && !tab_clicked;
+    if s.mac_keyboard && tab_clicked {
+        actions.push(Action::MacKeyboard(false));
+    }
+    if keyboard_shown {
+        mac_keyboard(ui, s, st, actions, rects);
+    } else {
+        draw_tab(ui, s, st, actions, rects);
+    }
+    bottom_bar(ui, rects, actions, |ui, rects, actions| {
+        let all = if s.macs.len() >= 2 { "Disconnect all" } else { "Disconnect" };
+        if button(ui, rects, "Disconnect", all, false, Some([120.0, 40.0])) {
+            actions.push(Action::Disconnect);
+        }
+        let stats = if s.stats_panel { "Hide stats" } else { "Show stats" };
+        if button(ui, rects, "Stats", stats, s.stats_panel, Some([120.0, 40.0])) {
+            actions.push(Action::StatsPanel(!s.stats_panel));
+        }
+        if button(ui, rects, "Keyboard", "Keyboard", keyboard_shown, Some([120.0, 40.0])) {
+            actions.push(Action::MacKeyboard(!keyboard_shown));
+        }
+        if button(ui, rects, "Close menu", "Close menu", false, Some([120.0, 40.0])) {
+            actions.push(Action::Close);
+        }
+    });
+}
+
+/// The body of the chosen tab.
+fn draw_tab(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
     match st.tab {
         SettingsTab::Screens => draw_screens(ui, s, actions, rects),
         SettingsTab::Mac => {
@@ -675,19 +735,6 @@ fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mu
         SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
         SettingsTab::App => draw_app(ui, s, st, actions, rects),
     }
-    bottom_bar(ui, rects, actions, |ui, rects, actions| {
-        let all = if s.macs.len() >= 2 { "Disconnect all" } else { "Disconnect" };
-        if button(ui, rects, "Disconnect", all, false, Some([150.0, 40.0])) {
-            actions.push(Action::Disconnect);
-        }
-        let stats = if s.stats_panel { "Hide stats" } else { "Show stats" };
-        if button(ui, rects, "Stats", stats, s.stats_panel, Some([150.0, 40.0])) {
-            actions.push(Action::StatsPanel(!s.stats_panel));
-        }
-        if button(ui, rects, "Close menu", "Close menu", false, Some([150.0, 40.0])) {
-            actions.push(Action::Close);
-        }
-    });
 }
 
 /// Mac tab: a row per Mac when there are two (with its own Disconnect), and Add a Mac.
@@ -1199,6 +1246,114 @@ fn keyboard(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>, rect
     }).inner
 }
 
+/// The shifted symbol of a digit, `.` or `-` key on a US keyboard.
+fn shifted_digit(c: char) -> char {
+    match c {
+        '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%', '6' => '^', '7' => '&', '8' => '*', '9' => '(',
+        '0' => ')', '.' => '>', '-' => '_',
+        c => c,
+    }
+}
+
+/// The keysym of a character (as `screenpane-hid`'s `char_keysym`): Latin-1 as is, the rest in the Unicode range.
+fn char_keysym(c: char) -> u32 {
+    match c as u32 {
+        cp @ (0x20..=0x7e | 0xa0..=0xff) => cp,
+        cp => 0x0100_0000 | cp,
+    }
+}
+
+/// What a physical US keyboard sends for the key `ch` with `mods`: with Shift alone the character the key makes
+/// (`A`, `!`), with Ctrl, Option or Cmd the plain key (`a`, `1`) and Shift as a modifier. Symbols that need Shift
+/// on a US keyboard (`@`, `{`) go with Shift on; with Ctrl, Option or Cmd they are unverified (the plain key
+/// would be needed).
+fn mac_char_key(ch: char, mut mods: KeyMods) -> Action {
+    let shifted_symbol = "!@#$%^&*()_+{}|:\"<>?~".contains(ch);
+    let ch = if ch.is_ascii_lowercase() && mods.shift && !mods.shortcut() {
+        ch.to_ascii_uppercase()
+    } else if (ch.is_ascii_digit() || ch == '.' || ch == '-') && mods.shift && !mods.shortcut() {
+        shifted_digit(ch)
+    } else {
+        ch
+    };
+    mods.shift |= shifted_symbol;
+    Action::MacKey { keysym: char_keysym(ch), mods }
+}
+
+/// A key of the Mac keyboard that sends a keysym by itself. True when clicked.
+fn mac_special(ui: &mut egui::Ui, rects: &mut Rects, st: &mut UiState, actions: &mut Vec<Action>, name: &str,
+    keysym: u32, size: [f32; 2]) -> bool {
+    let clicked = button(ui, rects, name, name, false, Some(size));
+    if clicked {
+        actions.push(Action::MacKey { keysym, mods: st.mac_mods });
+        st.mac_mods = KeyMods::default();
+    }
+    clicked
+}
+
+/// The keyboard that types into the Mac: the keys of a physical keyboard, with Shift, Ctrl, Option and Cmd for the
+/// next key only. Words for the keys the font cannot draw (arrows, delete).
+fn mac_keyboard(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    match &s.typing_to {
+        Some(t) => help(ui, &format!("Typing on {t}")),
+        None => help(ui, "Typing on the Mac"),
+    }
+    let rows: [&str; 4] = if st.mac_symbols {
+        ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u{20ac}\u{a3}\u{a7}"]
+    } else {
+        ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm.-"]
+    };
+    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+    for row in rows {
+        ui.horizontal(|ui| {
+            for ch in row.chars() {
+                let mods = st.mac_mods;
+                let shown = match mac_char_key(ch, mods) {
+                    // The character on the key now (A, !), as the key will send it.
+                    Action::MacKey { keysym, .. } if !mods.shortcut() && !st.mac_symbols =>
+                        char::from_u32(keysym).unwrap_or(ch),
+                    _ => ch,
+                };
+                let r = ui.add_sized([68.0, 44.0], egui::Button::new(RichText::new(shown.to_string()).size(22.0)));
+                rects.insert(format!("key {shown}"), r.rect);
+                if r.clicked() {
+                    actions.push(mac_char_key(ch, mods));
+                    st.mac_mods = KeyMods::default();
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        let m = &mut st.mac_mods;
+        for (name, flag) in [("Shift", &mut m.shift), ("Ctrl", &mut m.ctrl), ("Option", &mut m.option),
+            ("Cmd", &mut m.cmd)] {
+            if button(ui, rects, name, name, *flag, Some([100.0, 44.0])) {
+                *flag = !*flag;
+            }
+        }
+        let sym = if st.mac_symbols { "abc" } else { "#+=" };
+        if button(ui, rects, sym, sym, false, Some([80.0, 44.0])) {
+            st.mac_symbols = !st.mac_symbols;
+        }
+    });
+    ui.horizontal(|ui| {
+        mac_special(ui, rects, st, actions, "Esc", 0xff1b, [80.0, 44.0]);
+        mac_special(ui, rects, st, actions, "Tab", 0xff09, [80.0, 44.0]);
+        if button(ui, rects, "space", "space", false, Some([220.0, 44.0])) {
+            actions.push(Action::MacKey { keysym: 0x20, mods: st.mac_mods });
+            st.mac_mods = KeyMods::default();
+        }
+        mac_special(ui, rects, st, actions, "Delete", 0xff08, [100.0, 44.0]);
+        mac_special(ui, rects, st, actions, "Return", 0xff0d, [110.0, 44.0]);
+    });
+    ui.horizontal(|ui| {
+        mac_special(ui, rects, st, actions, "Left", 0xff51, [100.0, 44.0]);
+        mac_special(ui, rects, st, actions, "Up", 0xff52, [100.0, 44.0]);
+        mac_special(ui, rects, st, actions, "Down", 0xff54, [100.0, 44.0]);
+        mac_special(ui, rects, st, actions, "Right", 0xff53, [100.0, 44.0]);
+    });
+}
+
 /// A text field of the Mic tab: a button that shows the text and takes the focus, and maybe a button after it.
 #[allow(clippy::too_many_arguments)]
 fn mic_field(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, field: MicField, label: &str,
@@ -1304,7 +1459,7 @@ mod tests {
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
             smear_after_loss: false, mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default(),
-            macs: Vec::new(), can_add_mac: false }
+            macs: Vec::new(), can_add_mac: false, mac_keyboard: false, typing_to: None }
     }
 
     fn options() -> ConnectOptions {
@@ -1416,6 +1571,72 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Picture copy: Whole canvas"), vec![Action::FullCanvasCopy(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Smear"), vec![Action::SmearAfterLoss(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Freeze"), vec![], "already in use");
+    }
+
+    fn mac_keys_state() -> MenuState {
+        MenuState { mac_keyboard: true, typing_to: Some("Mac 2: studio".into()), ..state() }
+    }
+
+    fn key(keysym: u32, mods: KeyMods) -> Action { Action::MacKey { keysym, mods } }
+
+    #[test]
+    fn keyboard_button_shows_and_hides_the_mac_keyboard() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = state();
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "Keyboard"), vec![Action::MacKeyboard(true)]);
+        let k = mac_keys_state();
+        run(&mut m, &k, None, false);
+        assert_eq!(click(&mut m, &k, "Keyboard"), vec![Action::MacKeyboard(false)]);
+        assert_eq!(click(&mut m, &k, "tab Mic"), vec![Action::MacKeyboard(false)], "a tab hides the keyboard");
+    }
+
+    #[test]
+    fn mac_keys_send_keysyms_and_modifiers_apply_once() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = mac_keys_state();
+        run(&mut m, &s, None, false);
+        fits(&m);
+        let none = KeyMods::default();
+        assert_eq!(click(&mut m, &s, "key a"), vec![key(0x61, none)]);
+        let cmd = KeyMods { cmd: true, ..none };
+        assert_eq!(click(&mut m, &s, "Cmd"), vec![]);
+        assert_eq!(click(&mut m, &s, "key c"), vec![key(0x63, cmd)]);
+        assert_eq!(click(&mut m, &s, "key c"), vec![key(0x63, none)], "the latch cleared");
+        // Shift: the character the key makes, with Shift on; with Cmd the plain key.
+        let shift = KeyMods { shift: true, ..none };
+        click(&mut m, &s, "Shift");
+        assert_eq!(click(&mut m, &s, "key A"), vec![key(0x41, shift)]);
+        click(&mut m, &s, "Shift");
+        assert_eq!(click(&mut m, &s, "key !"), vec![key(b'!' as u32, shift)]);
+        click(&mut m, &s, "Shift");
+        click(&mut m, &s, "Cmd");
+        assert_eq!(click(&mut m, &s, "key a"), vec![key(0x61, KeyMods { shift: true, cmd: true, ..none })]);
+        assert_eq!(click(&mut m, &s, "Return"), vec![key(0xff0d, none)]);
+        assert_eq!(click(&mut m, &s, "Left"), vec![key(0xff51, none)]);
+        assert_eq!(click(&mut m, &s, "Up"), vec![key(0xff52, none)]);
+        assert_eq!(click(&mut m, &s, "Right"), vec![key(0xff53, none)]);
+        assert_eq!(click(&mut m, &s, "Down"), vec![key(0xff54, none)]);
+        assert_eq!(click(&mut m, &s, "Esc"), vec![key(0xff1b, none)]);
+        assert_eq!(click(&mut m, &s, "Tab"), vec![key(0xff09, none)]);
+        assert_eq!(click(&mut m, &s, "Delete"), vec![key(0xff08, none)]);
+        assert_eq!(click(&mut m, &s, "space"), vec![key(0x20, none)]);
+        // The symbols page: `@` needs Shift on a US keyboard, `-` does not, the euro sign is a Unicode keysym.
+        click(&mut m, &s, "#+=");
+        fits(&m);
+        assert_eq!(click(&mut m, &s, "key @"), vec![key(b'@' as u32, shift)]);
+        assert_eq!(click(&mut m, &s, "key -"), vec![key(b'-' as u32, none)]);
+        assert_eq!(click(&mut m, &s, "key \u{20ac}"), vec![key(0x0100_20ac, none)]);
+    }
+
+    #[test]
+    fn mac_keyboard_fits_with_two_macs() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = MenuState { macs: two_macs().macs, ..mac_keys_state() };
+        run(&mut m, &s, None, false);
+        fits(&m);
+        assert!(m.rects.contains_key("Quit"));
     }
 
     fn two_macs() -> MenuState {
