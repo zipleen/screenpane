@@ -142,14 +142,19 @@ pub fn on_connected(session: &Session, args: &SessionArgs) {
     }
 }
 
-/// `stats.jsonl` -> `stats-2.jsonl`: the second Mac's metrics file.
-pub fn second_path(p: &std::path::Path) -> PathBuf {
+/// `stats.jsonl` -> `stats-3.jsonl` for n = 3: the metrics file of the n-th Mac (n >= 2; Mac 1 has the plain name).
+pub fn nth_path(p: &std::path::Path, n: usize) -> PathBuf {
     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let name = match p.extension() {
-        Some(ext) => format!("{stem}-2.{}", ext.to_string_lossy()),
-        None => format!("{stem}-2"),
+        Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{n}"),
     };
     p.with_file_name(name)
+}
+
+/// `stats.jsonl` -> `stats-2.jsonl`: the second Mac's metrics file.
+pub fn second_path(p: &std::path::Path) -> PathBuf {
+    nth_path(p, 2)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -302,5 +307,6 @@ mod tests {
     fn second_stats_file_gets_a_suffix() {
         assert_eq!(second_path(std::path::Path::new("a/stats.jsonl")), PathBuf::from("a/stats-2.jsonl"));
         assert_eq!(second_path(std::path::Path::new("stats")), PathBuf::from("stats-2"));
+        assert_eq!(nth_path(std::path::Path::new("a/stats.jsonl"), 3), PathBuf::from("a/stats-3.jsonl"));
     }
 }

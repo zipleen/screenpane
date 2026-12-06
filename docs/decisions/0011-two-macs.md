@@ -60,6 +60,12 @@ Step 4 status (2026-12-05): built (`xr --second-host`, `--second-user`, `--clip-
 
 Step 6 status (2026-12-05): built (`xr_app_shows_two_feeds_side_by_side` in `core_xr.rs`), passed on the Frame (core suite, 2026-12-05).
 
+### Stats panel
+Each Mac has its own `--stats-json` file: Mac 1 the plain name, a later Mac `-2`, `-3` (the first free slot; display 2
+adds `-display2`). Each feed reads its own files and keeps its own history, so they leave with the feed. With two
+Macs, the session charts (bandwidth, fps, decode, loss, resends, frozen time, audio) have one line per Mac ("Mac 1",
+"Mac 2"); the Frame charts (CPU, Wi-Fi, drops) stay single. The summary has one line per Mac.
+
 ### Clipboard
 One hub for the whole app (`pippin-core` `clipboard.rs`). Each session is a member; the hub keeps the shared value.
 - The first message of a Mac (the prime): if other Macs are there and the hub has a value, the Mac gets the hub

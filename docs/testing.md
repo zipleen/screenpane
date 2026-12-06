@@ -76,7 +76,7 @@ tools/frame.sh run stats <mac1> -u <user> --second-host <mac2> --second-user <us
 In XR (step 4, to test): both passwords on the terminal, first Mac, then second. The canvas has the columns of
 Mac 1, then Mac 2, and one screen per column. `--layout dual` means two displays per Mac (four screens).
 `--second-host` needs the terminal: the Connect page in XR does not start a second Mac yet. These options are not
-saved in the settings file. The second Mac's `--stats-json` file has `-2` before the extension.
+saved in the settings file. The second Mac's `--stats-json` file has `-2` before the extension. The stats panel (two Macs) shows one chart line per Mac.
 
 ```sh
 tools/frame.sh run xr <mac1> -u <user> --second-host <mac2> --second-user <user2> --password-prompt terminal

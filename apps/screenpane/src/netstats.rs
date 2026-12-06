@@ -202,8 +202,15 @@ pub struct StatsFile {
 }
 
 impl StatsFile {
+    #[cfg(test)]
     pub fn new(path: &Path) -> Self {
         Self { path: path.to_owned(), offset: 0, partial: String::new() }
+    }
+
+    /// A reader that skips what is in the file now (a file of an earlier Mac of the same name).
+    pub fn from_end(path: &Path) -> Self {
+        let offset = std::fs::metadata(path).map_or(0, |m| m.len());
+        Self { path: path.to_owned(), offset, partial: String::new() }
     }
 
     /// The newest complete line written since the last call, if any.
@@ -365,6 +372,14 @@ impl Rates {
     }
 }
 
+/// The names of the Macs in the stats panel (one chart line each).
+pub const MAC_LABELS: [&str; 4] = ["Mac 1", "Mac 2", "Mac 3", "Mac 4"];
+
+/// The larger of two values; NaN (unknown) loses unless both are NaN.
+fn worst(a: f32, b: f32) -> f32 {
+    if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) }
+}
+
 /// The last minute of samples.
 #[derive(Default)]
 pub struct History {
@@ -385,37 +400,92 @@ impl History {
         self.samples.iter().map(f).collect()
     }
 
-    /// The charts of the panel.
+    /// The charts of the panel, for a history that holds both the Frame's and the Mac's numbers.
+    #[cfg(test)]
     pub fn charts(&self) -> Vec<Chart> {
-        vec![
-            Chart { title: "Bandwidth", unit: "Mbps", lines: vec![("display 1", self.series(|s| s.mbps)),
-                ("display 2", self.series(|s| s.mbps2))], min_top: 20.0, warn_above: None },
-            Chart { title: "Frames per second", unit: "fps", lines: vec![("shown", self.series(|s| s.presented_fps)),
-                ("slowest tile", self.series(|s| s.tile_fps_min))], min_top: 60.0, warn_above: None },
-            Chart { title: "Decode time per picture", unit: "ms", lines: vec![("avg", self.series(|s| s.decode_avg_ms)),
-                ("worst", self.series(|s| s.decode_worst_ms))], min_top: 20.0, warn_above: Some(16.7) },
-            Chart { title: "CPU", unit: "%", lines: vec![("Frame", self.series(|s| s.cpu_total)),
-                ("busiest fast core", self.series(|s| s.cpu_fast_max)),
-                ("ScreenPane (of the Frame)", self.series(|s| s.cpu_self))],
-                min_top: 100.0, warn_above: Some(90.0) },
-            Chart { title: "Packet loss (worst tile)", unit: "%", lines: vec![("display 1", self.series(|s| s.loss_pct)),
-                ("display 2", self.series(|s| s.loss2_pct))], min_top: 1.0, warn_above: Some(1.0) },
+        Self::charts_multi(self, &[self])
+    }
+
+    /// The charts of the panel. `frame` has the Frame's own numbers (CPU, Wi-Fi, drops); `macs` has one history
+    /// per Mac with the session numbers (the files pippin writes). With one Mac (or none) each chart has the
+    /// lines of that Mac's displays. With more, each session chart has one line per Mac, and the same number of
+    /// charts: the lines are the main value of each chart (both displays of a Mac added, the worse one for loss).
+    pub fn charts_multi(frame: &History, macs: &[&History]) -> Vec<Chart> {
+        let one = macs.first().copied().unwrap_or(frame);
+        let multi = macs.len() > 1;
+        let each = |f: fn(&Sample) -> f32| -> Vec<(&'static str, Vec<f32>)> {
+            macs.iter().enumerate().map(|(i, h)| (MAC_LABELS.get(i).copied().unwrap_or("Mac"), h.series(f))).collect()
+        };
+        let bandwidth = if multi {
+            Chart { title: "Bandwidth", unit: "Mbps", lines: each(|s| sum(s.mbps, s.mbps2)), min_top: 20.0,
+                warn_above: None }
+        } else {
+            Chart { title: "Bandwidth", unit: "Mbps", lines: vec![("display 1", one.series(|s| s.mbps)),
+                ("display 2", one.series(|s| s.mbps2))], min_top: 20.0, warn_above: None }
+        };
+        let fps = if multi {
+            Chart { title: "Frames per second (shown)", unit: "fps", lines: each(|s| s.presented_fps),
+                min_top: 60.0, warn_above: None }
+        } else {
+            Chart { title: "Frames per second", unit: "fps", lines: vec![("shown", one.series(|s| s.presented_fps)),
+                ("slowest tile", one.series(|s| s.tile_fps_min))], min_top: 60.0, warn_above: None }
+        };
+        let decode = if multi {
+            Chart { title: "Decode time per picture (worst)", unit: "ms", lines: each(|s| s.decode_worst_ms),
+                min_top: 20.0, warn_above: Some(16.7) }
+        } else {
+            Chart { title: "Decode time per picture", unit: "ms", lines: vec![("avg", one.series(|s| s.decode_avg_ms)),
+                ("worst", one.series(|s| s.decode_worst_ms))], min_top: 20.0, warn_above: Some(16.7) }
+        };
+        let loss = if multi {
+            Chart { title: "Packet loss (worst tile)", unit: "%", lines: each(|s| worst(s.loss_pct, s.loss2_pct)),
+                min_top: 1.0, warn_above: Some(1.0) }
+        } else {
+            Chart { title: "Packet loss (worst tile)", unit: "%", lines: vec![("display 1", one.series(|s| s.loss_pct)),
+                ("display 2", one.series(|s| s.loss2_pct))], min_top: 1.0, warn_above: Some(1.0) }
+        };
+        let resends = if multi {
+            Chart { title: "Resends asked", unit: "per s", lines: each(|s| sum(s.nacks_ps, s.nacks2_ps)),
+                min_top: 2.0, warn_above: None }
+        } else {
             Chart { title: "Keyframes and resends", unit: "per s", lines: vec![
-                ("keyframes", self.series(|s| sum(s.keyframes_ps, s.keyframes2_ps))),
-                ("resends asked", self.series(|s| sum(s.nacks_ps, s.nacks2_ps))),
-                ("resends arrived", self.series(|s| sum(s.resent_ps, s.resent2_ps)))],
-                min_top: 2.0, warn_above: None },
-            Chart { title: if self.wired { "Wi-Fi link (not used: Mac on the cable)" } else { "Wi-Fi link (receive)" },
-                unit: "Mbit/s", lines: vec![("rate", self.series(|s| s.wifi_rx_mbit))],
+                ("keyframes", one.series(|s| sum(s.keyframes_ps, s.keyframes2_ps))),
+                ("resends asked", one.series(|s| sum(s.nacks_ps, s.nacks2_ps))),
+                ("resends arrived", one.series(|s| sum(s.resent_ps, s.resent2_ps)))],
+                min_top: 2.0, warn_above: None }
+        };
+        let rtt = if multi {
+            Chart { title: "Frozen time", unit: "ms", lines: each(|s| s.frozen_ms), min_top: 20.0, warn_above: None }
+        } else {
+            Chart { title: "Round trip / frozen", unit: "ms", lines: vec![("RTT", one.series(|s| s.rtt_ms)),
+                ("frozen", one.series(|s| s.frozen_ms))], min_top: 20.0, warn_above: None }
+        };
+        let audio = if multi {
+            Chart { title: "Audio received", unit: "packets/s", lines: each(|s| s.audio_pps), min_top: 10.0,
+                warn_above: None }
+        } else {
+            Chart { title: "Audio", unit: "packets/s", lines: vec![("received", one.series(|s| s.audio_pps)),
+                ("with sound", one.series(|s| s.audio_sound_ps))], min_top: 10.0, warn_above: None }
+        };
+        vec![
+            bandwidth,
+            fps,
+            decode,
+            Chart { title: "CPU", unit: "%", lines: vec![("Frame", frame.series(|s| s.cpu_total)),
+                ("busiest fast core", frame.series(|s| s.cpu_fast_max)),
+                ("ScreenPane (of the Frame)", frame.series(|s| s.cpu_self))],
+                min_top: 100.0, warn_above: Some(90.0) },
+            loss,
+            resends,
+            Chart { title: if frame.wired { "Wi-Fi link (not used: Mac on the cable)" } else { "Wi-Fi link (receive)" },
+                unit: "Mbit/s", lines: vec![("rate", frame.series(|s| s.wifi_rx_mbit))],
                 min_top: 100.0, warn_above: None },
             Chart { title: "Dropped on the Frame", unit: "packets/s", lines: vec![
-                (if self.wired { "Wi-Fi driver (not the stream)" } else { "Wi-Fi driver" },
-                    self.series(|s| s.wifi_drops_ps)), ("UDP buffer full", self.series(|s| s.udp_drops_ps))],
+                (if frame.wired { "Wi-Fi driver (not the stream)" } else { "Wi-Fi driver" },
+                    frame.series(|s| s.wifi_drops_ps)), ("UDP buffer full", frame.series(|s| s.udp_drops_ps))],
                 min_top: 1.0, warn_above: Some(0.5) },
-            Chart { title: "Round trip / frozen", unit: "ms", lines: vec![("RTT", self.series(|s| s.rtt_ms)),
-                ("frozen", self.series(|s| s.frozen_ms))], min_top: 20.0, warn_above: None },
-            Chart { title: "Audio", unit: "packets/s", lines: vec![("received", self.series(|s| s.audio_pps)),
-                ("with sound", self.series(|s| s.audio_sound_ps))], min_top: 10.0, warn_above: None },
+            rtt,
+            audio,
         ]
     }
 }
@@ -476,6 +546,60 @@ mod tests {
         std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
         assert_eq!(f.newest().as_deref(), Some("three"), "the rest of the partial line");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stats_file_from_end_skips_old_lines() {
+        let dir = std::env::temp_dir().join(format!("screenpane-statsfile-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.jsonl");
+        std::fs::write(&path, "old\n").unwrap();
+        let mut f = StatsFile::from_end(&path);
+        assert_eq!(f.newest(), None, "the old line is skipped");
+        std::fs::write(&path, "old\nnew\n").unwrap();
+        assert_eq!(f.newest().as_deref(), Some("new"));
+        assert_eq!(StatsFile::from_end(&dir.join("none")).newest(), None, "no file yet");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn history_of(mbps: f32, fps: f32) -> History {
+        let mut h = History::default();
+        h.push(Sample { mbps, presented_fps: fps, mbps2: f32::NAN, ..Sample::unknown() });
+        h
+    }
+
+    #[test]
+    fn one_mac_gives_todays_charts() {
+        let mut h = history_of(10.0, 55.0);
+        h.push(Sample { cpu_total: 30.0, ..Sample::unknown() });
+        let frame_only = History::default();
+        let split = History::charts_multi(&frame_only, &[&h]);
+        let both = History::charts_multi(&h, &[&h]);
+        assert_eq!(format!("{both:?}"), format!("{:?}", h.charts()));
+        // The Frame's charts come from `frame`, the session's from the Mac.
+        assert_eq!(format!("{:?}", split[0]), format!("{:?}", both[0]));
+        assert_eq!(split[3].lines[0].1.len(), 0);
+        assert_eq!(format!("{:?}", History::charts_multi(&h, &[])), format!("{:?}", h.charts()), "no Mac");
+    }
+
+    #[test]
+    fn two_macs_give_one_line_each() {
+        let (a, b) = (history_of(10.0, 55.0), history_of(20.0, 30.0));
+        let mut frame = History::default();
+        frame.push(Sample { cpu_total: 40.0, ..Sample::unknown() });
+        let one = History::charts_multi(&frame, &[&a]);
+        let two = History::charts_multi(&frame, &[&a, &b]);
+        assert_eq!(two.len(), one.len(), "no new charts");
+        let bw = &two[0];
+        assert_eq!(bw.lines.iter().map(|l| l.0).collect::<Vec<_>>(), ["Mac 1", "Mac 2"]);
+        assert_eq!((bw.lines[0].1[0], bw.lines[1].1[0]), (10.0, 20.0), "NaN display 2 counts as 0");
+        assert_eq!(two[1].lines[1].1, vec![30.0]);
+        // The Frame's charts stay single and the same.
+        for k in [3, 6, 7] {
+            assert_eq!(format!("{:?}", two[k]), format!("{:?}", one[k]));
+        }
+        assert_eq!(two[3].lines.len(), 3);
+        assert!(two.iter().all(|c| c.lines.len() <= 3));
     }
 
     #[test]

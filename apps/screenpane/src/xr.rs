@@ -486,11 +486,44 @@ struct Feed {
     expected_tiles: Option<u32>,
     /// The canvas columns of this feed (from its pictures); empty until the first picture.
     columns: Vec<Column>,
+    /// This Mac's metrics files and the last minute of them. They go away with the feed.
+    stats: FeedStats,
+}
+
+/// One Mac's metrics: the files its session writes (display 1 and display 2), and what was read from them.
+#[derive(Default)]
+struct FeedStats {
+    /// Which metrics file the session has (1 = the plain name, n = `-n`), so that no two sessions share one.
+    slot: Option<usize>,
+    file: Option<StatsFile>,
+    file2: Option<StatsFile>,
+    history: History,
+}
+
+/// The metrics file of the Mac in `slot` (1 = `base`, n = `base-n`).
+fn stats_path(base: &std::path::Path, slot: usize) -> PathBuf {
+    if slot <= 1 { base.to_owned() } else { crate::nth_path(base, slot) }
+}
+
+/// The lowest slot no feed uses.
+fn free_stats_slot(feeds: &[Feed]) -> usize {
+    (1..).find(|n| !feeds.iter().any(|f| f.stats.slot == Some(*n))).unwrap_or(1)
 }
 
 impl Feed {
     fn new(source: Source, store: Arc<TileStore>, expected_tiles: Option<u32>) -> Self {
-        Self { source, store, pending: Vec::new(), expected_tiles, columns: Vec::new() }
+        Self { source, store, pending: Vec::new(), expected_tiles, columns: Vec::new(), stats: FeedStats::default() }
+    }
+
+    /// Reads the metrics file of `slot` under `base` (and display 2's). Lines already in it are old: skipped.
+    fn with_stats(mut self, base: Option<&std::path::Path>, slot: usize) -> Self {
+        if let Some(base) = base {
+            let path = stats_path(base, slot);
+            self.stats.file2 = Some(StatsFile::from_end(&display2_path(&path)));
+            self.stats.file = Some(StatsFile::from_end(&path));
+            self.stats.slot = Some(slot);
+        }
+        self
     }
 
     /// A feed for a live Mac, with a new tile store.
@@ -839,7 +872,10 @@ fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrA
         return;
     }
     let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), pixels);
-    match crate::session_config_with(&mac, std::mem::take(&mut f.password), args.stats_json.clone()) {
+    // Each Mac has its own metrics file: the first free slot (a Mac that left frees its slot).
+    let slot = if f.adding { free_stats_slot(feeds) } else { 1 };
+    let stats = args.stats_json.as_deref().map(|p| stats_path(p, slot));
+    match crate::session_config_with(&mac, std::mem::take(&mut f.password), stats) {
         Ok((mut cfg, _)) if f.adding && feeds.iter().filter_map(Feed::live_ref).any(|l| l.cfg.host == cfg.host) => {
             // The shared media ports need two addresses.
             wipe(&mut cfg.password);
@@ -854,9 +890,9 @@ fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrA
                 args.session.clone()).with_host(&mac.host);
             live.from_form = true;
             if f.adding {
-                feeds.push(Feed::live(live));
+                feeds.push(Feed::live(live).with_stats(args.stats_json.as_deref(), slot));
             } else {
-                *feeds = vec![Feed::live(live)];
+                *feeds = vec![Feed::live(live).with_stats(args.stats_json.as_deref(), slot)];
             }
         }
         Err(e) => f.error = Some(format!("{e:#}")),
@@ -1025,14 +1061,13 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             args.stats_json = Some(dir.join(format!("stats-{}.jsonl", std::process::id())));
         }
     }
-    let mut stats_file = args.stats_json.as_deref().map(StatsFile::new);
-    // Display 2's metrics: pippin writes them next to display 1's, as `<stem>-display2<ext>`.
-    let stats_path2 = args.stats_json.as_deref().map(display2_path);
-    let mut stats_file2 = stats_path2.as_deref().map(StatsFile::new);
+    // Each Mac's feed reads its own file (`with_stats`). Display 2's metrics: pippin writes them next to
+    // display 1's, as `<stem>-display2<ext>`.
     // The Wi-Fi link: read in a thread, started when the stats panel is first shown or debug logs are on.
     let mut wifi: Option<WifiWatch> = None;
     let mut drop_rates = Rates::default();
     let mut wifi_logged: Option<Instant> = None;
+    // The Frame's own numbers (CPU, Wi-Fi); each Mac's session numbers are in its feed.
     let mut history = History::default();
     // The computer on the USB cable (checked every 2 s while the Connect page is open), and whether the Mac of
     // the session is reached by Wi-Fi (checked every 10 s): (Mac, when, by Wi-Fi).
@@ -1085,9 +1120,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 {
                     bail!("both Macs have the address {}: the shared media ports need two addresses", a.0.host);
                 }
-                configs.into_iter().zip(&macs).map(|((cfg, request), (mac, _))| {
+                configs.into_iter().zip(&macs).enumerate().map(|(i, ((cfg, request), (mac, _)))| {
                     Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On,
-                        args.session.clone()).with_host(&mac.host))
+                        args.session.clone()).with_host(&mac.host)).with_stats(args.stats_json.as_deref(), i + 1)
                 }).collect()
             } else {
                 if args.second_host.is_some() {
@@ -2084,16 +2119,21 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             &mut drawn, &mut draw_ms, &mut gpu_ms)
         {
             // One stats sample per second: pippin's line (if new), CPU, and our own counts.
-            let mut sample = Sample::unknown();
-            if let Some(line) = stats_file.as_mut().and_then(StatsFile::newest) {
-                parse_line(&line, &mut sample);
-            }
-            if let Some(line) = stats_file2.as_mut().and_then(StatsFile::newest) {
-                let mut d2 = Sample::unknown();
-                if parse_line(&line, &mut d2) {
-                    sample.set_display2(&d2);
+            // Each Mac has its own sample, from its own files; this one is the Frame's.
+            for feed in &mut feeds {
+                let mut mac_sample = Sample::unknown();
+                if let Some(line) = feed.stats.file.as_mut().and_then(StatsFile::newest) {
+                    parse_line(&line, &mut mac_sample);
                 }
+                if let Some(line) = feed.stats.file2.as_mut().and_then(StatsFile::newest) {
+                    let mut d2 = Sample::unknown();
+                    if parse_line(&line, &mut d2) {
+                        mac_sample.set_display2(&d2);
+                    }
+                }
+                feed.stats.history.push(mac_sample);
             }
+            let mut sample = Sample::unknown();
             if wifi.is_none() && (stats_on || tracing::enabled!(tracing::Level::DEBUG)) {
                 wifi = Some(WifiWatch::start());
             }
@@ -2164,7 +2204,21 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     summary.push(format!("Wi-Fi: {} ({:.0} MHz), signal {:.0} dBm, receive {:.0} Mbit/s ({})", w.band(),
                         w.freq_mhz, w.signal_dbm, w.rx_mbit, w.rx_detail));
                 }
-                let mut f = v.frame("Stats (last minute)", &summary, &history.charts(), 1.0);
+                // The Macs with a session file (not the test clips), one chart line each.
+                let macs: Vec<(&History, String)> = feeds.iter().filter(|f| f.stats.slot.is_some())
+                    .map(|f| (&f.stats.history, f.live_ref().map_or_else(String::new, |l| mac_name(&servers, &l.host))))
+                    .collect();
+                if macs.len() > 1 {
+                    for (n, (h, name)) in macs.iter().enumerate() {
+                        let last = |f: fn(&Sample) -> f32| h.samples.back().map_or(f32::NAN, f);
+                        let mbps = last(|s| s.mbps) + last(|s| s.mbps2).max(0.0);
+                        summary.push(format!("{} ({name}): {} pictures/s, {} Mb/s",
+                            crate::netstats::MAC_LABELS.get(n).copied().unwrap_or("Mac"),
+                            last_text(last(|s| s.presented_fps)), last_text(mbps)));
+                    }
+                }
+                let hs: Vec<&History> = macs.iter().map(|m| m.0).collect();
+                let mut f = v.frame("Stats (last minute)", &summary, &History::charts_multi(&history, &hs), 1.0);
                 if let Err(e) = xr.draw_panel(UiPanel::Stats, &mut |i| r.draw(i, &f.primitives, &mut f.textures_delta,
                     f.pixels_per_point))
                 {
@@ -2227,13 +2281,19 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
     }
     if own_stats && let Some(p) = &args.stats_json {
-        let _ = std::fs::remove_file(p);
-        if let Some(p2) = &stats_path2 {
-            let _ = std::fs::remove_file(p2);
+        for slot in 1..=MAX_MACS {
+            let p = stats_path(p, slot);
+            let _ = std::fs::remove_file(display2_path(&p));
+            let _ = std::fs::remove_file(p);
         }
     }
     info!("done after {:.1} s", start.elapsed().as_secs_f32());
     Ok(())
+}
+
+/// A value for a summary line: rounded, or "-" when unknown.
+fn last_text(v: f32) -> String {
+    if v.is_finite() { format!("{v:.0}") } else { "-".into() }
 }
 
 /// Where pippin writes display 2's metrics: `<stem>-display2<ext>` next to `path`.
