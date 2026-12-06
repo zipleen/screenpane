@@ -96,3 +96,6 @@ a wrong password; the session went on with Mac 1). Frame on 6 GHz Wi-Fi, receive
   90 frames/s, GPU 3.4 ms, decode 1 ms (Mac 1) and 2.7 ms (Mac 2) per tile. Two Macs work at these sizes.
 - To do: keep the canvas at most 8192 wide (one quad per Mac, or ask a smaller mode); warn when a Mac goes
   above 4K; find out why Mac 1 changed its mode.
+- Same run, 00:49-00:51: Mac 1 went to 5120x2880 three more times (the user changed modes). It broke each time,
+  also after Mac 2 was disconnected (00:50:38): one Mac at 5120x2880 is already too much for the Frame (decoder
+  errors, GPU 13 ms). At 3840x2160 and below it was smooth. So the limit is the Mac's mode, not the second Mac.
