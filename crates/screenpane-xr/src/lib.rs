@@ -254,6 +254,8 @@ pub struct Xr {
     last_blend: xr::EnvironmentBlendMode,
     /// Last logged interaction profile per hand (the runtime sends many change events).
     profiles: [String; 2],
+    /// The runtime's biggest swapchain image (width, height).
+    max_swapchain: (u32, u32),
 }
 
 impl Xr {
@@ -351,6 +353,8 @@ impl Xr {
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
             cursor: None, ui: [None, None, None], shapes: Default::default(), clear: None,
             last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
+            max_swapchain: (sys_props.graphics_properties.max_swapchain_image_width,
+                sys_props.graphics_properties.max_swapchain_image_height),
         })
     }
 
@@ -359,6 +363,11 @@ impl Xr {
     }
 
     /// The session has input focus (the user sees this app and the controllers belong to it).
+    /// The runtime's biggest swapchain image (width, height); the canvas quad must fit in it.
+    pub fn max_swapchain(&self) -> (u32, u32) {
+        self.max_swapchain
+    }
+
     pub fn focused(&self) -> bool {
         self.focused
     }

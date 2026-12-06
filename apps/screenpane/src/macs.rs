@@ -49,6 +49,87 @@ pub fn combine(per_mac: &[Vec<Column>]) -> Option<MacLayout> {
     Some(MacLayout { columns, spans })
 }
 
+/// The biggest display the Frame decodes well (pixels). At 5120x2880 the decoder is 100% busy (ADR 0011).
+pub const CAP: (u32, u32) = (3840, 2160);
+
+/// True if a display of this size (pixels) is above 4K.
+pub fn over_cap(width: u32, height: u32) -> bool {
+    width > CAP.0 || height > CAP.1 || u64::from(width) * u64::from(height) > u64::from(CAP.0) * u64::from(CAP.1)
+}
+
+/// The size to ask for when a Mac is above the cap: the same shape, scaled down to fit 3840x2160.
+pub fn capped_size(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || !over_cap(width, height) {
+        return CAP;
+    }
+    let f = (f64::from(CAP.0) / f64::from(width)).min(f64::from(CAP.1) / f64::from(height));
+    let even = |v: f64| (v.floor() as u32 & !1).max(2);
+    (even(f64::from(width) * f).min(CAP.0), even(f64::from(height) * f).min(CAP.1))
+}
+
+/// What to do after a new display size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapStep {
+    /// Nothing new.
+    Nothing,
+    /// Ask the Mac for this size (pixels). Once per time above the cap.
+    Ask((u32, u32)),
+    /// The display stays above the cap (asked and refused, or it cannot be asked): warn, once per mode.
+    Warn(u32, u32),
+}
+
+/// Keeps a display within 4K: ask once, then warn. One per display of a Mac.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModeCap {
+    state: CapState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CapState {
+    /// The last size was within the cap.
+    #[default]
+    Within,
+    /// We asked for a smaller size and wait for the answer.
+    Asked,
+    /// Above the cap and no more asking; the size is the last one seen.
+    Refused(u32, u32),
+}
+
+impl ModeCap {
+    /// The Mac shows this size now (pixels). `can_ask`: the session can resize this display.
+    pub fn size(&mut self, width: u32, height: u32, can_ask: bool) -> CapStep {
+        if !over_cap(width, height) {
+            self.state = CapState::Within;
+            return CapStep::Nothing;
+        }
+        match self.state {
+            CapState::Within if can_ask => {
+                self.state = CapState::Asked;
+                CapStep::Ask(capped_size(width, height))
+            }
+            CapState::Refused(w, h) if (w, h) == (width, height) => CapStep::Nothing,
+            CapState::Within | CapState::Asked | CapState::Refused(..) => {
+                self.state = CapState::Refused(width, height);
+                CapStep::Warn(width, height)
+            }
+        }
+    }
+
+    /// The size to warn about now (above the cap, and no more asking).
+    pub fn warning(&self) -> Option<(u32, u32)> {
+        match self.state {
+            CapState::Refused(w, h) => Some((w, h)),
+            _ => None,
+        }
+    }
+}
+
+/// The menu's words for a display above the cap.
+pub fn too_big_text(width: u32, height: u32) -> String {
+    format!("{width}x{height} is too big for the Frame. Choose {}x{} or less in the Mac's Displays settings.",
+        CAP.0, CAP.1)
+}
+
 /// The key events (down, keysym) of one complete press from the menu's Mac keyboard: the modifiers down, the key down
 /// and up, the modifiers up in reverse order. The keysyms are the ones a physical keyboard sends
 /// (`screenpane-hid`: left Shift, left Ctrl, left Alt = Option, left Super = Command).
@@ -139,6 +220,67 @@ pub fn cursor_id(feed: usize, cache_id: u32) -> u32 {
 mod tests {
     use super::*;
     use screenpane_render::CanvasLayout;
+
+    #[test]
+    fn over_cap_limits() {
+        assert!(!over_cap(3840, 2160));
+        assert!(!over_cap(2384, 1456));
+        assert!(over_cap(5120, 2880));
+        assert!(over_cap(3841, 1000), "too wide");
+        assert!(over_cap(1000, 2161), "too high");
+        assert!(over_cap(3840, 2161));
+        assert!(!over_cap(3000, 2160));
+        assert!(!over_cap(0, 0));
+    }
+
+    #[test]
+    fn capped_size_keeps_the_shape() {
+        assert_eq!(capped_size(5120, 2880), (3840, 2160));
+        assert_eq!(capped_size(5120, 2160), (3840, 1620));
+        assert_eq!(capped_size(3000, 3000), (2160, 2160));
+        assert!(!over_cap(capped_size(6016, 3384).0, capped_size(6016, 3384).1));
+    }
+
+    #[test]
+    fn mode_cap_asks_once_then_warns() {
+        let mut c = ModeCap::default();
+        assert_eq!(c.size(2384, 1456, true), CapStep::Nothing);
+        assert_eq!(c.size(5120, 2880, true), CapStep::Ask((3840, 2160)));
+        assert_eq!(c.warning(), None, "waiting for the answer");
+        assert_eq!(c.size(5120, 2880, true), CapStep::Warn(5120, 2880), "refused");
+        assert_eq!(c.warning(), Some((5120, 2880)));
+        assert_eq!(c.size(5120, 2880, true), CapStep::Nothing, "warn once per mode");
+    }
+
+    #[test]
+    fn mode_cap_does_not_loop_with_other_sizes() {
+        let mut c = ModeCap::default();
+        assert!(matches!(c.size(5120, 2880, true), CapStep::Ask(_)));
+        assert_eq!(c.size(4096, 2304, true), CapStep::Warn(4096, 2304), "other size after asking: refused");
+        assert_eq!(c.size(5120, 2880, true), CapStep::Warn(5120, 2880), "new mode, new warning, no ask");
+        assert_eq!(c.size(6016, 3384, true), CapStep::Warn(6016, 3384));
+    }
+
+    #[test]
+    fn mode_cap_resets_in_the_cap() {
+        let mut c = ModeCap::default();
+        c.size(5120, 2880, true);
+        c.size(5120, 2880, true);
+        assert_eq!(c.size(3840, 2160, true), CapStep::Nothing);
+        assert_eq!(c.warning(), None);
+        assert_eq!(c.size(5120, 2880, true), CapStep::Ask((3840, 2160)), "above again: ask again");
+        // Asked, then the answer is within the cap: reset too.
+        assert_eq!(c.size(3840, 2160, true), CapStep::Nothing);
+        assert!(matches!(c.size(5120, 2880, true), CapStep::Ask(_)));
+    }
+
+    #[test]
+    fn mode_cap_warns_at_once_when_it_cannot_ask() {
+        let mut c = ModeCap::default();
+        assert_eq!(c.size(5120, 2880, false), CapStep::Warn(5120, 2880), "two displays: Apple's viewer never resizes");
+        assert_eq!(c.warning(), Some((5120, 2880)));
+        assert!(too_big_text(5120, 2880).starts_with("5120x2880 is too big"));
+    }
 
     fn col(width: u32, tiles: u32, height: u32) -> Column {
         Column { width, tile_height: 544, tiles, height }

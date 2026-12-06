@@ -81,6 +81,8 @@ pub struct MacLine {
     pub name: String,
     /// A few words: "connected", "reconnecting", "connecting", plus the Mac's own state if known.
     pub state: String,
+    /// The Mac's display is above 4K and the Frame cannot decode it: what to do (shown in red in the Mac tab).
+    pub warning: Option<String>,
 }
 
 /// A text field of the Mic tab.
@@ -738,6 +740,14 @@ fn draw_tab(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Ve
     }
 }
 
+/// The warning of a Mac (its display is too big), if any. Its place is in `rects` as "Mac warning N" (for tests).
+fn mac_warning(ui: &mut egui::Ui, rects: &mut Rects, i: usize, mac: &MacLine) {
+    if let Some(w) = &mac.warning {
+        let r = ui.label(RichText::new(w).small().color(ERROR));
+        rects.insert(format!("Mac warning {}", i + 1), r.rect);
+    }
+}
+
 /// Mac tab: a row per Mac when there are two (with its own Disconnect), and Add a Mac.
 fn draw_macs_list(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rects: &mut Rects) {
     if s.macs.len() >= 2 {
@@ -749,6 +759,7 @@ fn draw_macs_list(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, r
                     ui.vertical(|ui| {
                         ui.label(RichText::new(format!("Mac {}: {}", i + 1, mac.name)).strong());
                         help(ui, &mac.state);
+                        mac_warning(ui, rects, i, mac);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if button(ui, rects, &format!("Disconnect Mac {}", i + 1), "Disconnect", false,
@@ -759,6 +770,9 @@ fn draw_macs_list(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, r
                 });
             });
         }
+    }
+    if s.macs.len() == 1 {
+        mac_warning(ui, rects, 0, &s.macs[0]);
     }
     ui.add_space(8.0);
     if primary(ui, rects, "Add a Mac", "Add a Mac", s.can_add_mac, [200.0, 40.0]) {
@@ -1484,8 +1498,9 @@ mod tests {
 
     fn two_macs() -> MenuState {
         MenuState { macs: vec![
-            MacLine { name: "Studio".into(), state: "connected".into() },
-            MacLine { name: "A very long Mac name for the second one".into(), state: "reconnecting".into() }],
+            MacLine { name: "Studio".into(), state: "connected".into(), warning: None },
+            MacLine { name: "A very long Mac name for the second one".into(), state: "reconnecting".into(),
+                warning: None }],
             ..state() }
     }
 
@@ -1502,9 +1517,34 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect], "Disconnect all");
         assert_eq!(click(&mut m, &s, "Add a Mac"), vec![], "two Macs is the most");
         // One Mac: no rows.
-        let one = MenuState { macs: vec![MacLine { name: "Studio".into(), state: "connected".into() }], ..state() };
+        let one = MenuState { macs: vec![MacLine { name: "Studio".into(), state: "connected".into(), warning: None }],
+            ..state() };
         run(&mut m, &one, None, false);
         assert!(!m.rects.contains_key("Disconnect Mac 1"));
+    }
+
+    const TOO_BIG: &str = "5120x2880 is too big for the Frame. Choose 3840x2160 or less in the Mac's Displays \
+        settings.";
+
+    #[test]
+    fn too_big_warning_shows_with_one_mac_and_with_two() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let line = |warning: Option<&str>| MacLine { name: "Studio".into(), state: "connected".into(),
+            warning: warning.map(str::to_owned) };
+        let one = MenuState { macs: vec![line(Some(TOO_BIG))], ..state() };
+        run(&mut m, &one, None, false);
+        click(&mut m, &one, "tab Mac");
+        fits(&m);
+        assert!(m.rects.contains_key("Mac warning 1"), "one Mac: the Mac tab shows the warning");
+        let fine = MenuState { macs: vec![line(None)], ..state() };
+        run(&mut m, &fine, None, false);
+        assert!(!m.rects.contains_key("Mac warning 1"), "no warning, no line");
+        let mut two = two_macs();
+        two.macs[1].warning = Some(TOO_BIG.into());
+        run(&mut m, &two, None, false);
+        fits(&m);
+        assert!(!m.rects.contains_key("Mac warning 1") && m.rects.contains_key("Mac warning 2"));
+        assert!(m.rects["Mac warning 2"].max.x <= m.size_points().x, "the long text wraps inside the menu");
     }
 
     #[test]

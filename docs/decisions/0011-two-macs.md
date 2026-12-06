@@ -99,3 +99,8 @@ a wrong password; the session went on with Mac 1). Frame on 6 GHz Wi-Fi, receive
 - Same run, 00:49-00:51: Mac 1 went to 5120x2880 three more times (the user changed modes). It broke each time,
   also after Mac 2 was disconnected (00:50:38): one Mac at 5120x2880 is already too much for the Frame (decoder
   errors, GPU 13 ms). At 3840x2160 and below it was smooth. So the limit is the Mac's mode, not the second Mac.
+- Cap: each display is kept at 3840x2160 or less (`macs::ModeCap`, run in `Live::check_cap` on every canvas size). One
+  display above 4K: ask once for 3840x2160 (same shape). If the Mac still shows more, or with two displays per Mac
+  (Apple's viewer never resizes them), the Mac tab shows a red warning and the log warns once per mode. A size within
+  4K resets it. A canvas wider than the runtime's maximum swapchain is logged. To test live: does a shared screen
+  accept the resize?

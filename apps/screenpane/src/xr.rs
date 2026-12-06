@@ -661,6 +661,8 @@ struct Live {
     was_connected: bool,
     /// Started from the Connect page and not connected yet: the page's profile and password are for this feed.
     from_form: bool,
+    /// Keeps each display of the Mac within 4K (the Frame cannot decode more; ADR 0011).
+    caps: [macs::ModeCap; 2],
 }
 
 /// What a live session reported this frame, for the main loop.
@@ -681,7 +683,8 @@ impl Live {
         let (session, rx) = crate::start_session(cfg.clone(), request, displays);
         let host = cfg.host.to_string();
         Self { cfg, request, displays, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
-            retry_due: None, session_args, host, connected: false, was_connected: false, from_form: false }
+            retry_due: None, session_args, host, connected: false, was_connected: false, from_form: false,
+            caps: Default::default() }
     }
 
     /// Sets the address as the user typed it.
@@ -699,7 +702,31 @@ impl Live {
         }
         self.rx = None;
         self.connected = false;
+        self.caps = Default::default();
         self.retry_due = Some(Instant::now());
+    }
+
+    /// The display `index` of the Mac shows `w`x`h` pixels: keeps it within 4K. With one display, asks once for
+    /// a smaller mode; with two (Apple's viewer never resizes them) or after a refusal, only warns (once per mode).
+    fn check_cap(&mut self, index: usize, w: u32, h: u32) {
+        let can_ask = self.displays == 1 && index == 0 && self.session.is_some();
+        match self.caps[index].size(w, h, can_ask) {
+            macs::CapStep::Nothing => {}
+            macs::CapStep::Ask((pw, ph)) => {
+                info!("Mac {}: mode {w}x{h} is above 4K; asking for {pw}x{ph}", self.host);
+                let req = DisplayRequest::for_pixels(pw, ph, self.request.scale);
+                if let Some(s) = &self.session {
+                    s.resize(req);
+                }
+            }
+            macs::CapStep::Warn(w, h) => warn!("Mac {}: mode {w}x{h} is above 4K; the Frame cannot decode it. \
+                Choose {}x{} or less in the Mac's Displays settings", self.host, macs::CAP.0, macs::CAP.1),
+        }
+    }
+
+    /// The warning for the menu: the first display of the Mac that stays above 4K.
+    fn too_big(&self) -> Option<String> {
+        self.caps.iter().find_map(|c| c.warning()).map(|(w, h)| macs::too_big_text(w, h))
     }
 
     /// Takes the new pictures of every display into `store`. Display 2's tiles come after display 1's: the
@@ -725,6 +752,7 @@ impl Live {
             let (session, rx) = crate::start_session(cfg, self.request, self.displays);
             (self.session, self.rx) = (Some(session), Some(rx));
             self.connected = false;
+            self.caps = Default::default();
             news.restarted = true;
         }
         let events: Vec<Event> = self.rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -739,6 +767,12 @@ impl Live {
                 Event::Canvas { width, height } => {
                     info!("canvas {width}x{height}");
                     store.set_canvas(width, height);
+                    self.check_cap(0, width, height);
+                    if self.displays > 1
+                        && let Some((w, h, _)) = self.session.as_ref().and_then(|s| s.display_canvas(1))
+                    {
+                        self.check_cap(1, w, h);
+                    }
                 }
                 Event::Connected => {
                     info!("{}", if self.reconnector.reconnecting() { "reconnected" } else { "connected" });
@@ -958,10 +992,11 @@ fn mac_lines(feeds: &[Feed], servers: &[Server]) -> Vec<MacLine> {
     feeds.iter().map(|f| match &f.source {
         Source::Clip(_) => {
             clips += 1;
-            MacLine { name: format!("Test clips {clips}"), state: "playing".into() }
+            MacLine { name: format!("Test clips {clips}"), state: "playing".into(), warning: None }
         }
         Source::Live(l) => MacLine { name: mac_name(servers, &l.host), state: mac_line_state(l.session.is_some(),
-            l.connected, l.was_connected, mac_state(l.session.as_ref().and_then(Session::session_flags))) },
+            l.connected, l.was_connected, mac_state(l.session.as_ref().and_then(Session::session_flags))),
+            warning: l.too_big() },
     }).collect()
 }
 
@@ -1427,6 +1462,12 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 let mut conv = Converter::new(xr.vk(), layout)?;
                 conv.partial = !args.full_canvas_copy;
                 converter = Some(conv);
+                let max = xr.max_swapchain();
+                if max.0 > 0 && layout.canvas_width() > max.0 {
+                    let widths: Vec<u32> = ml.spans.iter().map(|s| s.width).collect();
+                    warn!("the canvas is {}x{}, wider than the runtime's maximum swapchain ({}x{}); Mac widths: \
+                        {widths:?}", layout.canvas_width(), height, max.0, max.1);
+                }
                 xr.ensure_quad(layout.canvas_width(), height)?;
                 // The new canvas is black and a Mac sends only the bands that change: ask every Mac for a keyframe.
                 info!("new canvas layout: asking every Mac for a keyframe");
@@ -2491,7 +2532,7 @@ mod tests {
 
     #[test]
     fn typing_target_is_named_with_two_macs_only() {
-        let line = |n: &str| MacLine { name: n.into(), state: String::new() };
+        let line = |n: &str| MacLine { name: n.into(), state: String::new(), warning: None };
         assert_eq!(typing_to(&[line("a")], 0), None);
         assert_eq!(typing_to(&[line("a"), line("studio")], 1), Some("Mac 2: studio".into()));
         assert_eq!(typing_to(&[line("a"), line("studio")], 5), Some("Mac 2: studio".into()), "focus clamped");
