@@ -54,12 +54,21 @@ pub fn rotate_y(v: Vec3, yaw: f32) -> Vec3 {
     Vec3 { x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c }
 }
 
+/// Rotates `v` about +X by `a` radians (right-handed: +Z turns toward +Y when `a` is negative).
+pub fn rotate_x(v: Vec3, a: f32) -> Vec3 {
+    let (s, c) = a.sin_cos();
+    Vec3 { x: v.x, y: v.y * c - v.z * s, z: v.y * s + v.z * c }
+}
+
 /// One flat panel: a rectangle centred at `center`, turned by `yaw` about +Y (yaw 0 faces +Z, toward a user at
 /// the origin looking down -Z). It shows the canvas columns `u_range` (fractions, 0..1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub center: Vec3,
     pub yaw: f32,
+    /// How far the top edge leans back (radians; 0 stands upright, 30 degrees is a keyboard on a desk). Turned
+    /// about the panel's own X axis, then by `yaw`.
+    pub pitch: f32,
     pub width_m: f32,
     pub height_m: f32,
     /// The part of the canvas this panel shows (0..1 across, 0..1 down). Two displays of different sizes leave
@@ -69,9 +78,17 @@ pub struct Screen {
 }
 
 impl Screen {
+    /// The panel's orientation: leaned back by `pitch`, then turned by `yaw` about +Y.
+    pub fn orientation(&self) -> Quat {
+        let (sy, cy) = (self.yaw / 2.0).sin_cos();
+        let (sx, cx) = (-self.pitch / 2.0).sin_cos();
+        // q = q_yaw * q_pitch
+        Quat { x: cy * sx, y: sy * cx, z: -sy * sx, w: cy * cx }
+    }
+
     /// Where the ray hits this panel: the point (in space) and the panel's own (u, v) in 0..1 (v grows down).
     pub fn hit_local(&self, ray: &Ray) -> Option<(Vec3, (f32, f32))> {
-        let to_local = |v: Vec3| rotate_y(v, -self.yaw);
+        let to_local = |v: Vec3| rotate_x(rotate_y(v, -self.yaw), self.pitch);
         let d = to_local(ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 }));
         let o = to_local(Vec3 { x: ray.position.x - self.center.x, y: ray.position.y - self.center.y,
             z: ray.position.z - self.center.z });
@@ -95,7 +112,8 @@ impl Screen {
 
     /// The point in space for this panel's own (u, v), lifted `lift_m` toward the user.
     pub fn point(&self, (u, v): (f32, f32), lift_m: f32) -> Vec3 {
-        let local = rotate_y(Vec3 { x: (u - 0.5) * self.width_m, y: (0.5 - v) * self.height_m, z: lift_m }, self.yaw);
+        let local = rotate_y(rotate_x(Vec3 { x: (u - 0.5) * self.width_m, y: (0.5 - v) * self.height_m, z: lift_m },
+            -self.pitch), self.yaw);
         Vec3 { x: self.center.x + local.x, y: self.center.y + local.y, z: self.center.z + local.z }
     }
 }
@@ -111,7 +129,8 @@ pub struct Surface {
 impl Surface {
     /// The whole canvas on one panel facing +Z, centred at `center`.
     pub fn single(center: Vec3, width_m: f32, height_m: f32, canvas: (u32, u32)) -> Self {
-        Self { panels: vec![Screen { center, yaw: 0.0, width_m, height_m, u_range: (0.0, 1.0), v_range: (0.0, 1.0) }],
+        Self { panels: vec![Screen { center, yaw: 0.0, pitch: 0.0, width_m, height_m, u_range: (0.0, 1.0),
+            v_range: (0.0, 1.0) }],
             canvas }
     }
 
@@ -248,7 +267,7 @@ impl Layout {
         let w = self.width_m / n as f32;
         let h = self.width_m * canvas.1 as f32 / canvas.0.max(1) as f32;
         let panels = self.poses(w).into_iter().enumerate().map(|(i, (c, yaw))| {
-            Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, width_m: w, height_m: h,
+            Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, pitch: 0.0, width_m: w, height_m: h,
                 u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32), v_range: (0.0, 1.0) }
         }).collect();
         Surface { panels, canvas }
@@ -731,6 +750,29 @@ mod tests {
     fn yaw(deg: f32) -> Quat {
         let h = deg.to_radians() / 2.0;
         Quat { x: 0.0, y: h.sin(), z: 0.0, w: h.cos() }
+    }
+
+    #[test]
+    fn a_leaned_back_panel_is_hit_where_point_says() {
+        // A keyboard on a desk: below and in front, its top edge leaning back by 30 degrees.
+        let p = Screen { center: Vec3 { x: 0.1, y: -0.5, z: -0.6 }, yaw: 0.3, pitch: 30f32.to_radians(), width_m: 0.6,
+            height_m: 0.3, u_range: (0.0, 1.0), v_range: (0.0, 1.0) };
+        for uv in [(0.5, 0.5), (0.1, 0.2), (0.9, 0.8)] {
+            let target = p.point(uv, 0.0);
+            let from = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            let (dx, dy, dz) = (target.x - from.x, target.y - from.y, target.z - from.z);
+            // The ray's -Z points at the target: yaw about Y, after a turn about X (negative looks down).
+            let flat = (dx * dx + dz * dz).sqrt();
+            let (yaw_a, down) = ((-dx).atan2(-dz), (dy).atan2(flat));
+            let (sy, cy) = (yaw_a / 2.0).sin_cos();
+            let (sx, cx) = (down / 2.0).sin_cos();
+            let q = Quat { x: cy * sx, y: sy * cx, z: -sy * sx, w: cy * cx };
+            let (_, (u, v)) = p.hit_local(&Ray { position: from, orientation: q }).expect("hit");
+            assert!((u - uv.0).abs() < 1e-3 && (v - uv.1).abs() < 1e-3, "{uv:?} gave {u},{v}");
+        }
+        // The panel's normal (+Z) leans up toward the user.
+        let n = p.orientation().rotate(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+        assert!(n.y > 0.45 && n.y < 0.55, "normal {n:?}");
     }
 
     #[test]

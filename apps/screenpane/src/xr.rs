@@ -23,6 +23,7 @@ use screenpane_input::{Layout as Arrangement, Mouse, Mover, Pointer, PointerConf
     Vec3, rotate_y};
 use screenpane_render::menu::MenuRenderer;
 use screenpane_hid::keymap::{LAYOUTS, layout_index};
+use screenpane_ui::keyboard::KeyboardView;
 use screenpane_ui::stats::StatsView;
 use screenpane_ui::{
     Action, ConnectOptions, ConnectState, Field, MacLine, Menu, MenuState, Opt, ProfileCard, TextKey,
@@ -145,6 +146,10 @@ pub struct XrArgs {
     /// Show the stats panel (network, decoding, CPU, audio graphs) next to the screens; the menu turns it on and off.
     #[arg(long)]
     pub stats_panel: bool,
+    /// Show the keyboard panel (keys typed into the Mac) below the screens; the menu's Keyboard button and the
+    /// panel's own hide key turn it on and off.
+    #[arg(long)]
+    pub keyboard_panel: bool,
     /// The attributes field of the virtual display asked for. 0 (as rootshell-vnc): the Mac keeps its own display.
     /// 4 (as Apple's Screen Sharing): may replace the Mac's own display (not verified).
     #[arg(long, default_value_t = 0)]
@@ -199,7 +204,7 @@ const MENU_WIDTH_M: f32 = 0.6;
 fn menu_panel(a: &Arrangement) -> Screen {
     let d = (a.distance_m - 0.3).clamp(0.45, 0.8);
     let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, a.yaw);
-    Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, width_m: MENU_WIDTH_M,
+    Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, pitch: 0.0, width_m: MENU_WIDTH_M,
         height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0), v_range: (0.0, 1.0) }
 }
 
@@ -220,6 +225,27 @@ fn stats_layout(a: &Arrangement) -> Arrangement {
 /// The stats panel where its layout puts it.
 fn stats_panel(l: &Arrangement) -> Screen {
     l.surface(STATS_PX).panels[0]
+}
+
+/// Size of the keyboard panel image (pixels), its width (metres) and how far its top leans back (a keyboard on a
+/// desk). The key rows are 15 key units wide.
+const KEYBOARD_PX: (u32, u32) = (1120, 500);
+const KEYBOARD_WIDTH_M: f32 = 0.6;
+const KEYBOARD_PITCH: f32 = 30.0 * std::f32::consts::PI / 180.0;
+
+/// Where the keyboard panel starts: in front of the user, below the bottom edge of the screens (a hand's width
+/// lower, at about desk height), a little closer than the screens. Then it moves on its own (grip, like a screen).
+fn keyboard_layout(a: &Arrangement) -> Arrangement {
+    let screen_h = a.width_m / a.panels.max(1) as f32 * 9.0 / 16.0;
+    let panel_h = KEYBOARD_WIDTH_M * KEYBOARD_PX.1 as f32 / KEYBOARD_PX.0 as f32;
+    let height = a.height_m - screen_h / 2.0 - 0.12 - panel_h / 2.0 * KEYBOARD_PITCH.cos();
+    Arrangement { yaw: a.yaw, height_m: height.max(-0.8), distance_m: (a.distance_m - 0.4).clamp(0.4, 0.7),
+        width_m: KEYBOARD_WIDTH_M, panels: 1, gap_m: 0.0, side_angle_deg: None }
+}
+
+/// The keyboard panel where its layout puts it, leaned back.
+fn keyboard_panel(l: &Arrangement) -> Screen {
+    Screen { pitch: KEYBOARD_PITCH, ..l.surface(KEYBOARD_PX).panels[0] }
 }
 
 /// Which cursor to draw.
@@ -783,6 +809,9 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("stats_panel") && let Some(v) = s.get::<bool>("stats_panel") {
         a.stats_panel = v;
     }
+    if !typed("keyboard_panel") && let Some(v) = s.get::<bool>("keyboard_panel") {
+        a.keyboard_panel = v;
+    }
     if !typed("full_canvas_copy") && let Some(v) = s.get::<bool>("full_canvas_copy") {
         a.full_canvas_copy = v;
     }
@@ -1088,6 +1117,18 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut log_choice: Option<bool> = None;
     let mut stats_view: Option<(StatsView, MenuRenderer)> = None;
     let mut stats_dirty = false;
+    // The keyboard panel (own layer): shown or not, its views, place (None: worked out when first shown), mover,
+    // and the ray on it, as for the menu.
+    let mut keyboard_on = args.keyboard_panel;
+    let mut keyboard_view: Option<(KeyboardView, MenuRenderer)> = None;
+    let mut keyboard_place: Option<Arrangement> = None;
+    let mut keyboard_mover = Mover::default();
+    let mut kb_pointer: Option<(f32, f32)> = None;
+    let mut kb_pressed = false;
+    let mut kb_ptr = Pointer::new(PointerConfig { scroll_clicks_per_s: args.scroll_speed, ..Default::default() });
+    let mut kb_ptr_at: Option<(u16, u16)> = None;
+    let mut kb_ptr_buttons = 0u8;
+    let mut kb_hand: Option<usize> = None;
 
     let mut feeds: Vec<Feed> = match &args.clip_dir {
         Some(dir) => {
@@ -1193,8 +1234,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut router = macs::Router::default();
     let mut held_keys = macs::HeldKeys::default();
     let mut routed_to: Option<usize> = None;
-    // The menu's Mac keyboard is shown.
-    let mut mac_keyboard = false;
     let mut last_hidden_why: Option<&str> = None;
     // The microphone to the Mac (ADR 0010): its pairing is saved next to the passwords.
     let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
@@ -1576,13 +1615,37 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     macs: mac_lines(&feeds, &servers),
                     can_add_mac: can_add_mac(feeds.len(), feeds.iter().filter(|f| f.is_live()).count(),
                         feeds.iter().any(|f| f.session().is_some()), form.is_some()),
-                    mac_keyboard,
-                    typing_to: typing_to(&mac_lines(&feeds, &servers), router.focus()),
+                    keyboard_panel: keyboard_on,
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
                 if let Err(e) = xr.draw_menu(&mut |i| r.draw(i, &f.primitives, &mut f.textures_delta, f.pixels_per_point)) {
                     warn!("menu: {e:#}");
+                }
+                f.discard();
+            }
+        }
+        // The keyboard panel: drawn while shown (it stays when the menu closes); its keys join the actions.
+        if keyboard_on {
+            if keyboard_view.is_none() {
+                match xr.ensure_panel(UiPanel::Keyboard, KEYBOARD_PX.0, KEYBOARD_PX.1).and_then(|(images, format, srgb)|
+                    MenuRenderer::new(xr.vk(), format, srgb, KEYBOARD_PX, &images))
+                {
+                    Ok(r) => keyboard_view = Some((KeyboardView::new(KEYBOARD_PX, 1.5), r)),
+                    Err(e) => {
+                        warn!("keyboard panel: {e:#}");
+                        keyboard_on = false;
+                    }
+                }
+            }
+            if let Some((v, r)) = keyboard_view.as_mut() {
+                let typing = typing_to(&mac_lines(&feeds, &servers), router.focus());
+                let (a, mut f) = v.frame(typing.as_deref(), kb_pointer, kb_pressed, last_dt);
+                actions.extend(a);
+                if let Err(e) = xr.draw_panel(UiPanel::Keyboard, &mut |i| r.draw(i, &f.primitives,
+                    &mut f.textures_delta, f.pixels_per_point))
+                {
+                    warn!("keyboard panel: {e:#}");
                 }
                 f.discard();
             }
@@ -1602,7 +1665,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         form.focus = f;
                     }
                 }
-                Action::MacKeyboard(on) => mac_keyboard = on,
+                Action::MacKeyboard(on) => keyboard_on = on,
                 // Complete presses, not through `held_keys`. Never logged (above).
                 Action::MacKey { keysym, mods } => {
                     if let Some(session) = feeds.get(router.focus()).and_then(Feed::session) {
@@ -1990,6 +2053,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             menu: menu_open.then(|| menu_panel(&arrangement)),
             stats: (stats_on && stats_view.is_some()).then(|| stats_panel(stats_place.get_or_insert_with(||
                 stats_layout(&arrangement)))),
+            keyboard: (keyboard_on && keyboard_view.is_some()).then(|| keyboard_panel(keyboard_place
+                .get_or_insert_with(|| keyboard_layout(&arrangement)))),
             panels: screen.as_ref().map(|s| s.panels.clone()).unwrap_or_default(),
             cursor,
             cursor_m: if menu_cursor.is_some() { 0.008 } else { 0.006 * cursor_scale * arrangement.distance_m / 1.5 },
@@ -2069,9 +2134,47 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 (menu_ptr_at, menu_ptr_buttons) = (None, 0);
             }
         }
+        // The ray on the keyboard panel (not while the menu has it): the keys get the pointer, the Mac does not.
+        let keyboard_shown = keyboard_on && keyboard_view.is_some();
+        let kb_surface = keyboard_place.as_ref()
+            .map(|p| Surface { panels: vec![keyboard_panel(p)], canvas: KEYBOARD_PX });
+        if kb_ptr_buttons == 0 {
+            kb_hand = kb_surface.as_ref().filter(|_| keyboard_shown && on_menu.is_none()
+                && keyboard_mover.grabbing().is_none()).and_then(|ks| [1, 0].into_iter()
+                .find(|&i| info.hands[i].ray.is_some_and(|r| ks.hit(&r).is_some())));
+        }
+        let on_keyboard = kb_hand.map(|i| (i, info.hands[i]));
+        match (on_keyboard, kb_surface.as_ref()) {
+            (Some((_, hand)), Some(ks)) => {
+                for ev in kb_ptr.update(ks, &hand, info.dt) {
+                    kb_ptr_at = Some((ev.x, ev.y));
+                    kb_ptr_buttons = ev.buttons & screenpane_input::BTN_LEFT;
+                }
+                kb_pointer = kb_ptr_at.map(|(x, y)| (x as f32 / KEYBOARD_PX.0 as f32, y as f32 / KEYBOARD_PX.1 as f32));
+                kb_pressed = kb_ptr_buttons != 0;
+            }
+            _ => {
+                (kb_pointer, kb_pressed) = (None, false);
+                kb_ptr = Pointer::new(pointer_config);
+                (kb_ptr_at, kb_ptr_buttons) = (None, 0);
+            }
+        }
+        // The keyboard panel moves with the grip like a screen (stick click: back below the screens).
+        if let Some(place) = keyboard_place.as_mut().filter(|_| keyboard_shown && mover.grabbing().is_none()
+            && stats_mover.grabbing().is_none())
+        {
+            let surface = Surface { panels: vec![keyboard_panel(place)], canvas: KEYBOARD_PX };
+            let reset = keyboard_mover.grabbing().is_some_and(|h| info.hands[h].stick_click);
+            keyboard_mover.update(place, &surface, &info.hands, None, info.dt);
+            if reset {
+                *place = keyboard_layout(&arrangement);
+            }
+        }
         // The stats panel moves with the grip like a screen; it comes first, as it is in front of the screens.
         let stats_shown = stats_on && stats_view.is_some();
-        if let Some(place) = stats_place.as_mut().filter(|_| stats_shown && mover.grabbing().is_none()) {
+        if let Some(place) = stats_place.as_mut().filter(|_| stats_shown && mover.grabbing().is_none()
+            && keyboard_mover.grabbing().is_none())
+        {
             let surface = place.surface(STATS_PX);
             // A stick click on it puts it back next to the screens.
             let reset = stats_mover.grabbing().is_some_and(|h| info.hands[h].stick_click);
@@ -2080,7 +2183,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 *place = stats_layout(&arrangement);
             }
         }
-        if let Some(s) = screen.as_ref().filter(|_| stats_mover.grabbing().is_none()) {
+        if let Some(s) = screen.as_ref().filter(|_| stats_mover.grabbing().is_none()
+            && keyboard_mover.grabbing().is_none())
+        {
             last_hands = info.hands;
             let before = arrangement;
             if mover.update(&mut arrangement, s, &info.hands, info.head.as_ref(), info.dt)
@@ -2104,7 +2209,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
         if let Some(s) = screen.as_ref().filter(|_| mover.grabbing().is_none() && stats_mover.grabbing().is_none()
-            && on_menu.is_none())
+            && keyboard_mover.grabbing().is_none() && on_menu.is_none() && on_keyboard.is_none())
         {
             let active = if info.hands[1].ray.is_some_and(|r| s.hit(&r).is_some()) { 1 } else { 0 };
             let mut hand = info.hands[active];
@@ -2264,6 +2369,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
         s.set("reverse_scroll", scroll_reverse);
         s.set("stats_panel", stats_on);
+        s.set("keyboard_panel", keyboard_on);
         s.set("mic", mic.enabled);
         s.set("full_canvas_copy", args.full_canvas_copy);
         s.set("smear_after_loss", args.smear_after_loss);
@@ -2295,6 +2401,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     }
     drop(menu);
     drop(stats_view);
+    drop(keyboard_view);
     drop(converter);
     for feed in feeds {
         if let Source::Live(live) = feed.source
@@ -2366,6 +2473,21 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_starts_below_the_screens_leaning_back() {
+        let a = Arrangement { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8, panels: 1, gap_m: 0.0,
+            side_angle_deg: None };
+        let k = keyboard_panel(&keyboard_layout(&a));
+        let screen_bottom = -a.width_m * 9.0 / 16.0 / 2.0;
+        assert!(k.pitch > 0.4 && k.pitch < 0.6, "about 30 degrees");
+        // The keyboard's highest point is below the screens' bottom edge, and in front of the screens.
+        let top = k.point((0.5, 0.0), 0.0);
+        assert!(top.y < screen_bottom, "top {top:?} under {screen_bottom}");
+        assert!(k.center.z > -1.5 && (0.55..=0.65).contains(&k.width_m));
+        // It is a keyboard on a desk: the front edge is nearer to the user than the back edge.
+        assert!(k.point((0.5, 1.0), 0.0).z > top.z);
+    }
 
     #[test]
     fn typing_target_is_named_with_two_macs_only() {

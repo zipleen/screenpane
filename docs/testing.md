@@ -215,8 +215,13 @@ print SKIPPED there).
   ends: screen size, distance and height, layout, resolution, background, curtain, keyboard layout, and the
   Mac's host and account name (never the password). Options you type win. So after one run,
   `tools/frame.sh run xr` alone connects to the same Mac with the same setup.
-- Menu, bottom bar "Keyboard" (no physical keyboard): keys for the Mac the pointer was last on (Esc, Tab, arrows,
-  Shift, Ctrl, Option and Cmd for the next key only). A tab hides it. Test it: type, then Cmd + a letter.
+- Menu, bottom bar "Keyboard" (no physical keyboard): shows or hides the keyboard panel, its own layer below the
+  screens (a Mac US keyboard, leaned back 30 degrees like a keyboard on a desk, 0.6 m wide). Aim at a key with the
+  ray and pull the trigger; the keys go to the Mac the pointer was last on (the panel names it with 2 Macs). Shift,
+  control, option and cmd are for the next key only; caps lock stays on until pressed again. The panel has its own
+  "hide" key and stays when the menu closes; grip moves it like the stats panel, stick click puts it back. The
+  setting is saved as `keyboard_panel` (`--keyboard-panel` starts with it shown). Test it: type, then cmd + a
+  letter.
 - In XR: the left controller's menu button opens the menu (`--menu-open` starts with it open);
   grip on a screen moves it; grip + stick up/down: farther/closer; grip + stick left/right: smaller/bigger;
   grip + stick click: back in front of you.

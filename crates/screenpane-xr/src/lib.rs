@@ -43,6 +43,8 @@ pub struct FrameInput {
     pub menu: Option<Screen>,
     /// The stats panel (`UiPanel::Stats`); None hides it.
     pub stats: Option<Screen>,
+    /// The keyboard panel (`UiPanel::Keyboard`); None hides it. The panel's `pitch` leans it back like a keyboard.
+    pub keyboard: Option<Screen>,
     /// Cursor diameter in metres.
     pub cursor_m: f32,
     /// Draw even when the runtime does not want a frame (debug: GPU path with the headset off).
@@ -66,6 +68,7 @@ pub struct CursorDraw {
 pub enum UiPanel {
     Menu = 0,
     Stats = 1,
+    Keyboard = 2,
 }
 
 /// A UI panel's swapchain.
@@ -242,7 +245,7 @@ pub struct Xr {
     last_time: Option<xr::Time>,
     cursor: Option<xr::Swapchain<xr::Vulkan>>,
     /// UI panels' swapchains, by `UiPanel`.
-    ui: [Option<MenuQuad>; 2],
+    ui: [Option<MenuQuad>; 3],
     /// The Mac's cursor shapes by id.
     shapes: std::collections::HashMap<u32, Shape>,
     /// A small fully transparent image: the projection layer that lets passthrough show (see `frame`).
@@ -346,7 +349,8 @@ impl Xr {
         Ok(Self {
             instance, session, waiter, stream, space, view_space, blend_modes, vk: vk_ctx, running: false, exiting: false,
             events: xr::EventDataBuffer::new(), quad: None, formats, controls, focused: false, last_time: None,
-            cursor: None, ui: [None, None], shapes: Default::default(), clear: None, last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
+            cursor: None, ui: [None, None, None], shapes: Default::default(), clear: None,
+            last_blend: xr::EnvironmentBlendMode::from_raw(0), profiles: Default::default(),
         })
     }
 
@@ -712,8 +716,10 @@ impl Xr {
         };
         let shown = state.should_render;
         let stats = ui_quad(&self.space, input.stats.as_ref(), self.ui[UiPanel::Stats as usize].as_ref(), shown);
+        let keyboard = ui_quad(&self.space, input.keyboard.as_ref(),
+            self.ui[UiPanel::Keyboard as usize].as_ref(), shown);
         let menu = ui_quad(&self.space, input.menu.as_ref(), self.ui[UiPanel::Menu as usize].as_ref(), shown);
-        // Bottom to top: passthrough hole, screens, stats, menu, cursor.
+        // Bottom to top: passthrough hole, screens, stats, keyboard, menu, cursor.
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
         if let Some(l) = &projection {
             layers.push(l);
@@ -722,6 +728,9 @@ impl Xr {
             layers.push(l);
         }
         if let Some(l) = &stats {
+            layers.push(l);
+        }
+        if let Some(l) = &keyboard {
             layers.push(l);
         }
         if let Some(l) = &menu {
@@ -756,7 +765,10 @@ fn ui_quad<'a>(space: &'a xr::Space, place: Option<&Screen>, quad: Option<&'a Me
             .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 },
                 extent: xr::Extent2Di { width: m.width as i32, height: m.height as i32 } }))
         .pose(xr::Posef {
-            orientation: xr::Quaternionf { x: 0.0, y: (p.yaw / 2.0).sin(), z: 0.0, w: (p.yaw / 2.0).cos() },
+            orientation: {
+                let q = p.orientation();
+                xr::Quaternionf { x: q.x, y: q.y, z: q.z, w: q.w }
+            },
             position: xr::Vector3f { x: p.center.x, y: p.center.y, z: p.center.z },
         })
         .size(xr::Extent2Df { width: p.width_m, height: p.height_m }))
@@ -770,7 +782,7 @@ impl Drop for Xr {
         // The swapchains and session must go before the Vulkan device.
         self.quad = None;
         self.cursor = None;
-        self.ui = [None, None];
+        self.ui = [None, None, None];
         self.shapes.clear();
         self.clear = None;
     }
