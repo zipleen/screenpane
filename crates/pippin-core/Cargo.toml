@@ -22,6 +22,7 @@ crossbeam-channel = "0.5.17"
 ctr = "0.9"
 flate2 = "1.1.10"
 hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 libc = "0.2.190"
 libloading = "0.8.9"
 num-bigint = "0.4"

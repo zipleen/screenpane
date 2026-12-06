@@ -6,7 +6,8 @@
 //! can use them without a fork. Do not edit files under `vendor/pippin`; changes go upstream as pull requests.
 //!
 //! Only `clipboard` is ours: pippin's version mirrors the desktop clipboard (arboard, Wayland), which a
-//! Frame XR app does not have. See `clipboard.rs`.
+//! Frame XR app does not have. Ours shares one clipboard between all Macs of the app (ADR 0011). See
+//! `clipboard.rs`.
 
 #[path = "../../../vendor/pippin/src/audio/mod.rs"]
 #[allow(dead_code, unused_imports)]

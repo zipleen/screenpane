@@ -60,6 +60,15 @@ Step 4 status (2026-12-05): built (`xr --second-host`, `--second-user`, `--clip-
 
 Step 6 status (2026-12-05): built (`xr_app_shows_two_feeds_side_by_side` in `core_xr.rs`), passed on the Frame (core suite, 2026-12-05).
 
+### Clipboard
+One hub for the whole app (`pippin-core` `clipboard.rs`). Each session is a member; the hub keeps the shared value.
+- The first message of a Mac (the prime): if other Macs are there and the hub has a value, the Mac gets the hub
+  value. Else the prime becomes the hub value. Nothing is sent to the others.
+- A later message with the hub fingerprint is ignored (echo or no change). Else it becomes the hub value and goes
+  to all other Macs, except those that already have it.
+- Text: CRLF becomes LF. Images: PNG as is, TIFF becomes PNG. Images are compared by pixels. Too large: not sent.
+- One Mac alone: nothing is sent. A Mac that ends leaves the hub. Logs show only kind and size.
+
 ## Consequences
 - Twice the decode work when both Macs change at the same time. Losses (the Mac does not resend video) happen on
   both streams.
