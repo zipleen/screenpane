@@ -20,7 +20,7 @@ Mac**. Only the optional microphone needs a small helper app.
 - Two Macs at the same time, side by side.
 - Flat, slightly curved, or curved all the way around you.
 - Grab a screen to move it, resize it, or push it away. "Put in front of me" brings it back.
-- "Follows size": make the screen bigger and the Mac shows more, with the same text size.
+- Choose the Mac's resolution, from 1280x720 (big text) to 2560x1440 (more space, softer text).
 
 **On top of SteamVR**
 - The screens stay visible over other VR apps and games.

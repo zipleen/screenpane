@@ -26,7 +26,7 @@ use screenpane_hid::keymap::{LAYOUTS, layout_index};
 use screenpane_ui::keyboard::KeyboardView;
 use screenpane_ui::stats::StatsView;
 use screenpane_ui::{
-    Action, ConnectOptions, ConnectState, Field, MacLine, Menu, MenuState, Opt, ProfileCard, TextKey,
+    Action, ConnectOptions, ConnectState, Field, MacLine, Menu, MenuState, Opt, ProfileCard, Resolution, TextKey,
 };
 
 use crate::macs;
@@ -65,20 +65,14 @@ pub struct XrArgs {
     pub user: Option<String>,
     #[arg(long, default_value_t = 5900)]
     pub port: u16,
-    /// Virtual display size in backing pixels, WIDTHxHEIGHT (default: 3840x2160). With `--resolution dynamic`: the
-    /// largest size asked for. Not with `--layout dual`: each display is 3840x2160 (change it on the Mac).
-    #[arg(long, value_parser = crate::parse_size)]
-    pub pixels: Option<(u32, u32)>,
-    /// fixed: ask for `--pixels` once. dynamic: the virtual display follows the screen size (resize it with
-    /// grip + stick left/right): a bigger screen shows more of the desktop, at the same text size.
-    #[arg(long, value_enum, default_value_t = Resolution::Fixed)]
+    /// Size of the Mac's virtual display in points: 1280x720, 1440x900, 1920x1080 or 2560x1440 (one pixel per
+    /// point, the others two). Not with `--layout dual`: each display is 1920x1080 (change it on the Mac).
+    #[arg(long, default_value_t = Resolution::P1080)]
     pub resolution: Resolution,
     /// single: one screen. dual: two Mac displays (Apple's "two virtual displays", High Performance: one video
     /// stream each, 3840x2160 each), shown as two screens side by side.
     #[arg(long, value_enum, default_value_t = LayoutKind::Single)]
     pub layout: LayoutKind,
-    #[arg(long, default_value_t = 2.0)]
-    pub scale: f64,
     #[arg(long, default_value_t = 4)]
     pub decode_threads: u32,
     #[command(flatten)]
@@ -134,7 +128,7 @@ pub struct XrArgs {
     /// Reverse the scroll direction (stick and mouse wheel), for example against macOS natural scrolling.
     #[arg(long)]
     pub reverse_scroll: bool,
-    /// Canvas pixels per mouse count (the 4K canvas has 2 pixels per Mac point).
+    /// Canvas pixels per mouse count with 2 pixels per Mac point (2 = one point per count); half with 1.
     #[arg(long, default_value_t = 2.0)]
     pub mouse_speed: f32,
     /// Saved settings file (default `~/.config/screenpane/settings.conf`). Options you do not type come from it;
@@ -320,7 +314,7 @@ impl ConnectForm {
         self.host = sv.host.clone();
         self.user = sv.user.clone();
         self.options = ConnectOptions { separate: sv.separate, dual: sv.dual,
-            dynamic_resolution: sv.dynamic_resolution, audio: sv.audio, mic: sv.mic,
+            resolution: sv.resolution, audio: sv.audio, mic: sv.mic,
             side_angle_deg: sv.side_angle_deg, save_password: false };
         self.profile = profile;
         wipe(&mut self.password);
@@ -334,11 +328,11 @@ impl ConnectForm {
         let o = self.options;
         Server { name: self.name.trim().to_owned(), host: self.host.trim().to_owned(),
             user: self.user.trim().to_owned(), separate: o.separate, dual: o.dual,
-            dynamic_resolution: o.dynamic_resolution, audio: o.audio, mic: o.mic, side_angle_deg: o.side_angle_deg }
+            resolution: o.resolution, audio: o.audio, mic: o.mic, side_angle_deg: o.side_angle_deg }
     }
 
     /// A Connect page for the Mac and options in `args`, with an optional reason (why we are back here).
-    fn new(args: &XrArgs, dual: bool, dynamic: bool, error: Option<String>) -> Self {
+    fn new(args: &XrArgs, dual: bool, resolution: Resolution, error: Option<String>) -> Self {
         ConnectForm {
             name: String::new(),
             profile: None,
@@ -355,7 +349,7 @@ impl ConnectForm {
             options: ConnectOptions {
                 separate: args.session.kind == crate::SessionKind::Separate,
                 dual,
-                dynamic_resolution: dynamic,
+                resolution,
                 audio: args.session.audio == crate::Toggle::On,
                 mic: false,
                 side_angle_deg: args.side_angle_deg,
@@ -398,41 +392,28 @@ fn wheel_clicks(base: u32, factor: f32) -> u32 {
     ((base as f32 * factor).round() as u32).max(1)
 }
 
-/// Pixels of each of two Mac displays: Apple's default (1920x1080 points at 2x). The Mac does not resize two
-/// virtual displays; change their size on the Mac (System Settings > Displays).
-const TWO_DISPLAY_PIXELS: (u32, u32) = (3840, 2160);
-
-/// The size of each Mac display to ask for: fixed (`max`) or following the size of one screen panel. Two displays
-/// per Mac (`displays`): always [`TWO_DISPLAY_PIXELS`]. `a.panels` is the number of screens on the canvas (all
-/// Macs), only its width per panel matters here.
-fn wanted_pixels(a: &Arrangement, displays: u32, r: Resolution, max: (u32, u32), scale: f32) -> (u32, u32) {
-    if displays > 1 {
-        return TWO_DISPLAY_PIXELS;
-    }
-    match r {
-        Resolution::Fixed => max,
-        Resolution::Dynamic => {
-            let one = Arrangement { panels: 1, width_m: a.width_m / a.panels.max(1) as f32, ..*a };
-            let d = one.dynamic_pixels(scale);
-            (d.0.min(max.0), d.1.min(max.1))
-        }
-    }
+/// The size of each Mac display to ask for. Two displays per Mac: Apple's default (1920x1080 points at 2x). The Mac
+/// does not resize two virtual displays; change their size on the Mac (System Settings > Displays).
+fn wanted_display(displays: u32, r: Resolution) -> DisplayRequest {
+    let r = if displays > 1 { Resolution::P1080 } else { r };
+    let (width, height) = r.points();
+    DisplayRequest { width, height, scale: r.scale() as f64 }
 }
 
-/// Asks every live Mac for `displays` displays of `pixels` each (see `ask_displays`). True if any took it.
-fn ask_all(feeds: &mut [Feed], pixels: (u32, u32), displays: u32, scale: f64) -> bool {
+/// Asks every live Mac for `displays` displays of `req` each (see `ask_displays`). True if any took it.
+fn ask_all(feeds: &mut [Feed], req: DisplayRequest, displays: u32) -> bool {
     let mut any = false;
     for live in feeds.iter_mut().filter_map(Feed::live_mut) {
-        any |= ask_displays(live, pixels, displays, scale);
+        any |= ask_displays(live, req, displays);
     }
     any
 }
 
-/// Asks the live session for `displays` Mac displays of `pixels` each (side by side), now and after reconnects.
+/// Asks the live session for `displays` Mac displays of `req` each (side by side), now and after reconnects.
 /// One display is resized in the session. The number of displays is asked for at login (two displays: one video
 /// stream each), so a change from one to two or back starts a new session.
-fn ask_displays(live: &mut Live, pixels: (u32, u32), displays: u32, scale: f64) -> bool {
-    let req = DisplayRequest::for_pixels(pixels.0, pixels.1, scale);
+fn ask_displays(live: &mut Live, req: DisplayRequest, displays: u32) -> bool {
+    let pixels = req.backing();
     info!("asking for {displays} display(s) of {}x{} points ({}x{} pixels)", req.width, req.height, pixels.0,
         pixels.1);
     let restart = displays != live.displays;
@@ -455,12 +436,6 @@ fn wipe(s: &mut String) {
     // SAFETY: zero bytes are valid UTF-8.
     unsafe { s.as_mut_vec().fill(0) };
     s.clear();
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Fixed,
-    Dynamic,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -694,7 +669,7 @@ impl Live {
             macs::CapStep::Nothing => {}
             macs::CapStep::Ask((pw, ph)) => {
                 info!("Mac {}: mode {w}x{h} is above 4K; asking for {pw}x{ph}", self.host);
-                let req = DisplayRequest::for_pixels(pw, ph, self.request.scale);
+                let req = DisplayRequest::for_pixels(pw, ph, 2.0);
                 if let Some(s) = &self.session {
                     s.resize(req);
                 }
@@ -842,7 +817,7 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if !typed("layout") && let Some(v) = pick(s, "layout") {
         a.layout = v;
     }
-    if !typed("resolution") && let Some(v) = pick(s, "resolution") {
+    if !typed("resolution") && let Some(v) = s.get_str("resolution").and_then(|v| v.parse().ok()) {
         a.resolution = v;
     }
     for (key, field) in [("keyboard_layout", &mut a.keyboard_layout), ("keyboard_variant", &mut a.keyboard_variant)] {
@@ -861,8 +836,8 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
 }
 
 /// The Mac's address and options for a session.
-fn mac_args(a: &XrArgs, host: String, user: String, pixels: (u32, u32)) -> crate::MacArgs {
-    crate::MacArgs { host, user, port: a.port, share_ports: true, pixels, scale: a.scale,
+fn mac_args(a: &XrArgs, host: String, user: String, req: DisplayRequest) -> crate::MacArgs {
+    crate::MacArgs { host, user, port: a.port, share_ports: true, pixels: req.backing(), scale: req.scale,
         decode_threads: a.decode_threads, session: a.session.clone() }
 }
 
@@ -874,7 +849,7 @@ fn summary(s: &Server) -> String {
 
 /// A profile with the default options.
 fn new_profile(name: String, host: String) -> Server {
-    Server { name, host, user: String::new(), separate: false, dual: false, dynamic_resolution: false,
+    Server { name, host, user: String::new(), separate: false, dual: false, resolution: Resolution::default(),
         audio: true, mic: false, side_angle_deg: None }
 }
 
@@ -900,14 +875,14 @@ fn update_active(servers: &mut [Server], saved: &mut Option<(PathBuf, Settings)>
 
 /// Connect from the Connect page: the session starts with the typed password, which is then wiped from the form.
 /// While adding, the new feed is pushed after the running ones; else it replaces them.
-fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrArgs, pixels: (u32, u32),
+fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrArgs, req: DisplayRequest,
     displays: u32) {
     let Some(f) = form.as_mut().filter(|f| !f.busy) else { return };
     if f.host.trim().is_empty() || f.user.trim().is_empty() || f.password.is_empty() {
         f.error = Some("Type the Mac, the account and the password.".into());
         return;
     }
-    let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), pixels);
+    let mac = mac_args(args, f.host.trim().to_owned(), f.user.trim().to_owned(), req);
     // Each Mac has its own metrics file: the first free slot (a Mac that left frees its slot).
     let slot = if f.adding { free_stats_slot(feeds) } else { 1 };
     let stats = args.stats_json.as_deref().map(|p| stats_path(p, slot));
@@ -1061,7 +1036,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut vault_list: Vec<(String, String)> = vault_path.as_deref().map(|p| Vault::load(p).list()).unwrap_or_default();
     // A password to seal once the Mac accepts it (host, account, PIN, password), and a PIN being checked.
     let mut pending_save: Option<(String, String, Zeroizing<String>, Zeroizing<String>)> = None;
-    let mut unlock: Option<(Unlock, (u32, u32))> = None;
+    let mut unlock: Option<(Unlock, DisplayRequest)> = None;
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -1089,10 +1064,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
         width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg,
         curve: crate::steamvr::curve(args.curve) };
-    // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K. 4K is also the most.
-    let (cap_w, cap_h) = DisplayRequest::MAX_BACKING;
-    let max_pixels = args.pixels.map_or((cap_w, cap_h), |(w, h)| (w.min(cap_w), h.min(cap_h)));
-    let first_pixels = wanted_pixels(&arrangement, displays_per_mac, args.resolution, max_pixels, args.scale as f32);
+    let first_request = wanted_display(displays_per_mac, args.resolution);
     // pippin's per-second metrics go to a file the stats panel reads: --stats-json, else one in the runtime folder
     // (memory), removed at the end.
     let own_stats = args.stats_json.is_none();
@@ -1162,7 +1134,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             };
             if terminal {
                 let mac = mac_args(&args, args.host.clone().context("give a Mac host, or --clip-dir")?,
-                    args.user.clone().context("give --user")?, first_pixels);
+                    args.user.clone().context("give --user")?, first_request);
                 let mut macs = vec![(mac.clone(), args.stats_json.clone())];
                 if let Some(host) = args.second_host.clone() {
                     // Two Macs (ADR 0011): both share the media ports (`mac_args` sets that).
@@ -1196,7 +1168,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     };
     // The Connect page, while there is no Mac (password typed in XR).
     let mut form = feeds.is_empty()
-        .then(|| ConnectForm::new(&args, displays_per_mac == 2, args.resolution == Resolution::Dynamic, None));
+        .then(|| ConnectForm::new(&args, displays_per_mac == 2, args.resolution, None));
     let mut cursor_scale = args.cursor_scale;
     // Scrolling: a factor on the stick speed and the wheel clicks (menu Input tab), and the direction.
     let mut scroll_factor = 1.0f32;
@@ -1249,9 +1221,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // The microphone to the Mac (ADR 0010): its pairing is saved next to the passwords.
     let mic_saved = saved.as_ref().and_then(|(_, s)| s.get::<bool>("mic")).unwrap_or(false);
     let mut mic = Mic::new(mic_saved, vault_path.clone());
-    // Dynamic resolution: the size last asked for, and when the screen size last changed.
-    let mut asked = (first_pixels, displays_per_mac);
-    let mut resized_at: Option<Instant> = None;
+    // The display size last asked for, and how many displays.
+    let mut asked = (first_request, displays_per_mac);
     let start = Instant::now();
     // Where each feed is on the canvas (ADR 0011); kept across frames.
     let mut mac_layout: Option<macs::MacLayout> = None;
@@ -1318,7 +1289,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     // Not connected yet (a wrong password, the Mac is not there): the reason goes to the page. The
                     // other Macs keep running.
                     let f = form.get_or_insert_with(|| ConnectForm::new(&args, displays_per_mac == 2,
-                        resolution == Resolution::Dynamic, None));
+                        resolution, None));
                     wipe(&mut f.password);
                     wipe(&mut f.pin);
                     pending_save = None;
@@ -1369,7 +1340,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     if args.password_prompt == PasswordPrompt::Xr || from_page {
                         // Back to the Connect page with the reason (a wrong password, the Mac went away).
                         let f = form.get_or_insert_with(|| ConnectForm::new(&args, displays_per_mac == 2,
-                            resolution == Resolution::Dynamic, None));
+                            resolution, None));
                         wipe(&mut f.password);
                         wipe(&mut f.pin);
                         pending_save = None;
@@ -1504,7 +1475,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         }
                     }
                     (HidEvent::Motion { dx, dy }, Some(s)) => {
-                        pointer_ev.extend(mouse.motion(s.canvas, dx, dy, args.mouse_speed, pointer.buttons()));
+                        let mouse_px = args.mouse_speed * asked.0.scale as f32 / 2.0;
+                        pointer_ev.extend(mouse.motion(s.canvas, dx, dy, mouse_px, pointer.buttons()));
                     }
                     (HidEvent::Button { button, down }, Some(s)) => {
                         pointer_ev.extend(mouse.button(s.canvas, button, down, pointer.buttons()));
@@ -1614,7 +1586,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 let state = MenuState {
                     status,
                     dual: displays_per_mac == 2,
-                    dynamic_resolution: resolution == Resolution::Dynamic,
+                    resolution,
                     width_m: arrangement.width_m / arrangement.panels as f32,
                     distance_m: arrangement.distance_m,
                     height_m: arrangement.height_m,
@@ -1851,7 +1823,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         match o {
                             Opt::Separate => opts.separate = v,
                             Opt::Dual => opts.dual = v,
-                            Opt::DynamicResolution => opts.dynamic_resolution = v,
                             Opt::Audio => opts.audio = v,
                             Opt::Mic => opts.mic = v,
                             Opt::SavePassword => opts.save_password = v,
@@ -1932,7 +1903,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         }
                         pending_save = None;
                         unlock = None;
-                        form = Some(ConnectForm::new(&args, displays_per_mac == 2, resolution == Resolution::Dynamic,
+                        form = Some(ConnectForm::new(&args, displays_per_mac == 2, resolution,
                             None));
                         from_page = true;
                     }
@@ -1941,7 +1912,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     let live = feeds.iter().filter(|f| f.is_live()).count();
                     if can_add_mac(feeds.len(), live, feeds.iter().any(|f| f.session().is_some()), form.is_some()) {
                         info!("adding a Mac");
-                        let mut f = ConnectForm::new(&args, displays_per_mac == 2, resolution == Resolution::Dynamic,
+                        let mut f = ConnectForm::new(&args, displays_per_mac == 2, resolution,
                             None);
                         // Mac 1 is in the session already: the host is for the new Mac.
                         f.host.clear();
@@ -1978,14 +1949,18 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     new_pixels = true;
                     update_active(&mut servers, &mut saved, &args, |sv| sv.dual = on);
                 }
-                Action::DynamicResolution(on) => {
-                    resolution = if on { Resolution::Dynamic } else { Resolution::Fixed };
+                Action::ResolutionOption(r) => {
+                    if let Some(f) = form.as_mut() {
+                        f.options.resolution = r;
+                    }
+                }
+                Action::Resolution(r) => {
+                    resolution = r;
                     new_pixels = true;
-                    update_active(&mut servers, &mut saved, &args, |sv| sv.dynamic_resolution = on);
+                    update_active(&mut servers, &mut saved, &args, |sv| sv.resolution = r);
                 }
                 Action::Width(w) => {
                     arrangement.width_m = w * arrangement.panels as f32;
-                    resized_at = Some(Instant::now());
                 }
                 Action::Distance(d) => arrangement.distance_m = d,
                 Action::Height(h) => arrangement.height_m = h,
@@ -2048,9 +2023,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 mic.switch(o.mic);
                 displays_per_mac = if o.dual { 2 } else { 1 };
                 sizes.switch(&mut arrangement, displays_per_mac);
-                resolution = if o.dynamic_resolution { Resolution::Dynamic } else { Resolution::Fixed };
+                resolution = o.resolution;
             }
-            let want = wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32);
+            let want = wanted_display(displays_per_mac, resolution);
             let f = form.as_mut().expect("form");
             let key = (f.host.trim().to_owned(), f.user.trim().to_owned());
             if f.password.is_empty() && vault_list.contains(&key) {
@@ -2119,11 +2094,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
             }
         }
-        // A new layout or resolution mode: ask the Mac for the matching display size now.
+        // A new layout or resolution: ask the Mac for the matching display size now.
         if new_pixels {
-            let want = (wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32),
-                displays_per_mac);
-            if want != asked && ask_all(&mut feeds, want.0, want.1, args.scale) {
+            let want = (wanted_display(displays_per_mac, resolution), displays_per_mac);
+            if want != asked && ask_all(&mut feeds, want.0, want.1) {
                 asked = want;
             }
         }
@@ -2272,24 +2246,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if mover.update(&mut arrangement, s, &info.hands, info.head.as_ref(), info.dt)
                 && arrangement.width_m != before.width_m
             {
-                resized_at = Some(Instant::now());
             }
             if mover.grabbing() != held {
                 info!("screens {} (width {:.2} m, distance {:.2} m)", if held.is_none() { "grabbed" } else { "let go" },
                     arrangement.width_m, arrangement.distance_m);
-            }
-        }
-        // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
-        if resolution == Resolution::Dynamic
-            && let Some(t) = resized_at
-            && t.elapsed() >= Duration::from_millis(700)
-            && mover.grabbing().is_none()
-        {
-            resized_at = None;
-            let want = (wanted_pixels(&arrangement, displays_per_mac, resolution, max_pixels, args.scale as f32),
-                displays_per_mac);
-            if want != asked && ask_all(&mut feeds, want.0, want.1, args.scale) {
-                asked = want;
             }
         }
         // Pointer: the right hand when it points at the screen, else the left one; none while a screen is held.
@@ -2400,8 +2360,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             if let Some((v, r)) = stats_view.as_mut() {
                 let canvas = converter.as_ref().map(|c| c.layout());
                 let mut summary = vec![match canvas {
-                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{}", l.canvas_width(), l.height(),
-                        l.tiles(), asked.1, asked.0.0, asked.0.1),
+                    Some(l) => format!("Canvas {}x{} in {} tiles; asked for {} display(s) of {}x{} points", l.canvas_width(), l.height(),
+                        l.tiles(), asked.1, asked.0.width, asked.0.height),
                     None => "No picture yet".to_owned(),
                 }];
                 if let Some(w) = wifi.as_ref().and_then(WifiWatch::latest) {
@@ -2457,7 +2417,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         s.set_servers(&servers);
         s.set("layout", value_name(if displays_per_mac == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
-        s.set("resolution", value_name(resolution));
+        s.set("resolution", resolution);
         s.set("keyboard_layout", &args.keyboard_layout);
         s.set("keyboard_variant", &args.keyboard_variant);
         if feeds.iter().any(Feed::is_live) {

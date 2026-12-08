@@ -28,6 +28,6 @@ The user asked for commits that are ready for upstream, on a new branch, on the 
 - `upstream-ready`: upstream `4902bcf` + 8 commits, made again by upstream's rules. See `docs/upstream/pull-requests.md`.
   `vendor/pippin` follows this branch. Before a rebase of it, push a branch or tag for the commit that ScreenPane uses.
 - `screenpane` (a5d62bd) stays as it is: old ScreenPane commits point to it. Commit numbers in older docs are from it.
-- Gone: `set_max_backing` (4K is the most the Frame can decode, ADR 0011; `--pixels` is now limited to 4K),
+- Gone: `set_max_backing` (4K is the most the Frame can decode, ADR 0011),
   curtain mode and `set_display_attributes` (ADR 0014), `start_displays` (now `Config::two_displays`), `resize_displays`, and the log of undecryptable packets.
 - The per-tile fault lines are now at debug level only (menu: "Log: Detailed").

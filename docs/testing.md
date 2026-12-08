@@ -216,7 +216,8 @@ print SKIPPED there).
 - Undecryptable video packets: the detailed log counts them. They are RTCP sender reports on the video port, not
   resends (ADR 0009, fourth live test).
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
-- `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
+- `--resolution 1280x720|1440x900|1920x1080|2560x1440` (points, default 1920x1080; also in the menu and in each
+  profile). 2560x1440 has one pixel per point, the others two. One screen only (ADR 0014).
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
 - `--stats-panel` (or menu Mac tab): graphs of the last minute next to the screens.
 - Two screens: the log shows `encoder canvas 3840x2160 in 4 tiles`, `display 2 encoder canvas ...` (the Mac accepted

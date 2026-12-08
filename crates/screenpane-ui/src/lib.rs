@@ -13,13 +13,59 @@ pub mod stats;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
+/// Size of the Mac's virtual display, in points. Two pixels per point while that fits 3840x2160 (the most the
+/// Frame can decode), else one. The same list as in bismon (`shellhop` ADR 0065).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resolution {
+    P720,
+    P900,
+    /// Apple's size.
+    #[default]
+    P1080,
+    P1440,
+}
+
+impl Resolution {
+    pub const ALL: [Self; 4] = [Self::P720, Self::P900, Self::P1080, Self::P1440];
+
+    pub fn points(self) -> (u32, u32) {
+        match self {
+            Self::P720 => (1280, 720),
+            Self::P900 => (1440, 900),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+        }
+    }
+
+    /// Pixels per point.
+    pub fn scale(self) -> u32 {
+        if self.points().0 * 2 <= 3840 { 2 } else { 1 }
+    }
+}
+
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (w, h) = self.points();
+        write!(f, "{w}x{h}")
+    }
+}
+
+impl std::str::FromStr for Resolution {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|r| r.to_string() == s)
+            .ok_or_else(|| format!("expected one of {}", Self::ALL.map(|r| r.to_string()).join(", ")))
+    }
+}
+
 /// What the menu shows: the current settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuState {
     /// One line about the connection (host, pictures per second).
     pub status: String,
     pub dual: bool,
-    pub dynamic_resolution: bool,
+    pub resolution: Resolution,
     /// Width of one screen, distance and height, metres.
     pub width_m: f32,
     pub distance_m: f32,
@@ -139,7 +185,7 @@ pub struct ConnectOptions {
     /// Log in to a session of your own (else: share the screen of the user at the Mac).
     pub separate: bool,
     pub dual: bool,
-    pub dynamic_resolution: bool,
+    pub resolution: Resolution,
     pub audio: bool,
     /// The microphone goes to the Mac (needs the Remote Mic app there).
     pub mic: bool,
@@ -154,7 +200,6 @@ pub struct ConnectOptions {
 pub enum Opt {
     Separate,
     Dual,
-    DynamicResolution,
     Audio,
     Mic,
     SavePassword,
@@ -249,7 +294,9 @@ impl Field {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Dual(bool),
-    DynamicResolution(bool),
+    Resolution(Resolution),
+    /// The resolution on the Options page of a profile.
+    ResolutionOption(Resolution),
     Width(f32),
     Distance(f32),
     Height(f32),
@@ -652,6 +699,30 @@ fn side_angle(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, a
     });
 }
 
+/// The Mac's resolution, for one screen. The Mac does not resize two virtual displays.
+fn resolution_choice(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, now: Resolution, dual: bool,
+    make: fn(Resolution) -> Action) {
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 34.0], egui::Label::new("Resolution"));
+        if dual {
+            help(ui, "Two screens: change it in the Mac's Displays settings.");
+            return;
+        }
+        for r in Resolution::ALL {
+            if button(ui, rects, &format!("Resolution: {r}"), &r.to_string(), r == now, Some([120.0, 34.0])) && r != now {
+                actions.push(make(r));
+            }
+        }
+    });
+    if !dual {
+        ui.add_space(-6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(210.0);
+            help(ui, "A higher number shows more of the Mac. 2560x1440 has softer text.");
+        });
+    }
+}
+
 /// The curve of the screens: Flat, Slight, Around me.
 fn curve_choice(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, curve: f32) {
     ui.horizontal(|ui| {
@@ -793,10 +864,7 @@ fn draw_screens(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rec
     if s.dual {
         side_angle(ui, rects, actions, s.side_angle_deg, s.arc_angle_deg);
     }
-    if let Some(v) = choice(ui, rects, "Resolution", ["Follows size", "Fixed"], s.dynamic_resolution,
-        "Follows size: a bigger screen shows more of the Mac, with the same text size.") {
-        actions.push(Action::DynamicResolution(v));
-    }
+    resolution_choice(ui, rects, actions, s.resolution, s.dual, Action::Resolution);
     let mut slider = |ui: &mut egui::Ui, name: &str, value: f32, range: (f32, f32), steps: Option<[&str; 2]>,
         make: fn(f32) -> Action| {
         ui.horizontal(|ui| {
@@ -1121,8 +1189,7 @@ fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiStat
             if o.dual {
                 side_angle(ui, rects, actions, o.side_angle_deg, s.arc_angle_deg);
             }
-            opt(ui, rects, actions, "Resolution", ["Follows size", "Fixed"], o.dynamic_resolution, false,
-                Opt::DynamicResolution, "Follows size: a bigger screen shows more of the Mac.");
+            resolution_choice(ui, rects, actions, o.resolution, o.dual, Action::ResolutionOption);
             opt(ui, rects, actions, "Sound", ["On", "Off"], o.audio, false, Opt::Audio, "The Mac's sound plays in the headset.");
             opt(ui, rects, actions, "Microphone", ["On", "Off"], o.mic, false, Opt::Mic,
                 "Your voice goes to the Mac. Needs the Remote Mic app on the Mac.");
@@ -1356,7 +1423,7 @@ mod tests {
 
     fn state() -> MenuState {
         MenuState { status: "test".into(), dual: false,
-            dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
+            resolution: Resolution::P1080, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
             arc_angle_deg: 62.5, curve: 0.0, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
             smear_after_loss: false,
@@ -1365,7 +1432,7 @@ mod tests {
     }
 
     fn options() -> ConnectOptions {
-        ConnectOptions { separate: false, dual: false, dynamic_resolution: false, audio: true,
+        ConnectOptions { separate: false, dual: false, resolution: Resolution::P1080, audio: true,
             mic: false, side_angle_deg: None, save_password: true }
     }
 
@@ -1615,6 +1682,26 @@ mod tests {
     }
 
     #[test]
+    fn resolution_list() {
+        for r in Resolution::ALL {
+            let ((w, h), s) = (r.points(), r.scale());
+            assert!(w * s <= 3840 && h * s <= 2160, "{r}");
+            assert_eq!(r.to_string().parse(), Ok(r));
+        }
+        assert_eq!((Resolution::P1080.scale(), Resolution::P1440.scale()), (2, 1));
+        assert!("dynamic".parse::<Resolution>().is_err(), "the old setting");
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = state();
+        run(&mut m, &s, None, false);
+        assert_eq!(click(&mut m, &s, "Resolution: 2560x1440"), vec![Action::Resolution(Resolution::P1440)]);
+        assert_eq!(click(&mut m, &s, "Resolution: 1920x1080"), vec![], "already chosen");
+        fits(&m);
+        let mut m = Menu::new(SIZE, 1.5);
+        run(&mut m, &MenuState { dual: true, ..state() }, None, false);
+        assert!(!m.rects.contains_key("Resolution: 2560x1440"), "two screens: changed on the Mac");
+    }
+
+    #[test]
     fn dragging_the_size_slider_changes_the_size() {
         let mut m = Menu::new(SIZE, 1.5);
         let s = state();
@@ -1741,6 +1828,7 @@ mod tests {
         fits(&m);
         assert_eq!(click(&mut m, &s, "Session: Log in as me"), vec![Action::Option(Opt::Separate, true)]);
         assert_eq!(click(&mut m, &s, "Screens: Two"), vec![Action::Option(Opt::Dual, true)]);
+        assert_eq!(click(&mut m, &s, "Resolution: 2560x1440"), vec![Action::ResolutionOption(Resolution::P1440)]);
         assert_eq!(click(&mut m, &s, "Sound: Off"), vec![Action::Option(Opt::Audio, false)]);
         assert_eq!(click(&mut m, &s, "Microphone: On"), vec![Action::Option(Opt::Mic, true)]);
         let two = with(&s, |c| c.options.dual = true);

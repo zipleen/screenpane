@@ -266,20 +266,6 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Mac points per metre of screen width for dynamic resolution: 1920 points on the default 1.8 m screen.
-    pub const POINTS_PER_M: f32 = 1920.0 / 1.8;
-
-    /// Dynamic resolution: the virtual display size in backing pixels for this layout. The text keeps its size
-    /// in metres, so a bigger screen shows more of the desktop. Each panel is 16:9. The caller fits it into the
-    /// host's cap (pippin `DisplayRequest::for_pixels`).
-    pub fn dynamic_pixels(&self, scale: f32) -> (u32, u32) {
-        let n = self.panels.max(1) as f32;
-        let w = self.width_m * Self::POINTS_PER_M * scale;
-        let h = w / n * 9.0 / 16.0;
-        let even = |v: f32| ((v / 2.0).round() as u32 * 2).max(2);
-        (even(w), even(h))
-    }
-
     pub const MIN_DISTANCE_M: f32 = 0.4;
     pub const MAX_DISTANCE_M: f32 = 6.0;
     pub const MIN_WIDTH_M: f32 = 0.3;
@@ -1514,14 +1500,5 @@ mod tests {
         let click = Hand { stick_click: true, ..grip(ray_yaw(0.0), 1.0) };
         assert!(m.update(&mut l, &s, &[Hand::default(), click], Some(&head), DT));
         assert!((deg(l.yaw) - 40.0).abs() < 0.1 && (l.height_m - 0.3).abs() < 1e-5);
-    }
-
-    #[test]
-    fn dynamic_resolution_follows_the_screen_width() {
-        assert_eq!(layout(1).dynamic_pixels(2.0), (3840, 2160), "default screen: 1920x1080 points at 2x");
-        let mut l = layout(1);
-        l.width_m = 0.9;
-        assert_eq!(l.dynamic_pixels(2.0), (1920, 1080), "half as wide: half the points");
-        assert_eq!(layout(2).dynamic_pixels(2.0), (7680, 2160), "two 16:9 panels");
     }
 }

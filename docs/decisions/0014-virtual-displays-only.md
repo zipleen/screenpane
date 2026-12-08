@@ -14,6 +14,14 @@ not complicate our life."
   saved values are ignored.
 - pippin needs no ScreenPane-only commits: `vendor/pippin` follows the clean branch `upstream-ready` (ADR 0007).
 
+## Update 2026-12-08: choose the resolution
+User: "we might want to not have dynamic resolution but instead select which resolution we want."
+- "Follows size" (`--resolution dynamic`), `--pixels` and `--scale` are gone from `xr`. The choice is 1280x720, 1440x900,
+  1920x1080 (default) or 2560x1440 points, the same list as bismon (`shellhop` ADR 0065).
+- Two pixels per point while that fits 3840x2160. 2560x1440 gets one: 5120x2880 is more than the Frame can decode.
+- One screen only. The Mac does not resize two virtual displays: change them in its Displays settings.
+- A fixed 2560x1440 works in bismon (user). Not tried in ScreenPane with a Mac yet.
+
 ## Consequences
 - The Mac's own display goes dark during a session, also with one screen.
 - The Mac's real screen cannot be shown.

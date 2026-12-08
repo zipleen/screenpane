@@ -25,7 +25,7 @@ pub struct Server {
     pub user: String,
     pub separate: bool,
     pub dual: bool,
-    pub dynamic_resolution: bool,
+    pub resolution: screenpane_ui::Resolution,
     pub audio: bool,
     pub mic: bool,
     /// Angle of the side screen in degrees; None is the arc.
@@ -115,7 +115,7 @@ impl Settings {
             let side_angle_deg = self.get_str(&format!("server.{n}.side_angle_deg"))
                 .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
             Some(Server { name, host, user, separate: flag(n, "separate", false),
-                dual: flag(n, "dual", false), dynamic_resolution: flag(n, "dynamic_resolution", false),
+                dual: flag(n, "dual", false), resolution: self.get(&format!("server.{n}.resolution")).unwrap_or_default(),
                 audio: flag(n, "audio", true), mic: flag(n, "mic", false), side_angle_deg })
         }).collect()
     }
@@ -128,7 +128,7 @@ impl Settings {
             self.set(&format!("server.{n}.user"), &s.user);
             self.set(&format!("server.{n}.separate"), s.separate);
             self.set(&format!("server.{n}.dual"), s.dual);
-            self.set(&format!("server.{n}.dynamic_resolution"), s.dynamic_resolution);
+            self.set(&format!("server.{n}.resolution"), s.resolution);
             self.set(&format!("server.{n}.audio"), s.audio);
             self.set(&format!("server.{n}.name"), &s.name);
             self.set(&format!("server.{n}.mic"), s.mic);
@@ -192,7 +192,7 @@ mod tests {
     fn saved_macs_newest_first() {
         let mac = |host: &str| Server { name: format!("Mac {host}"), mic: true, side_angle_deg: Some(30.0),
             host: host.into(), user: "me".into(), separate: false,
-            dual: true, dynamic_resolution: false, audio: true };
+            dual: true, resolution: screenpane_ui::Resolution::P1440, audio: true };
         let mut s = Settings::default();
         s.set_servers(&[mac("a.local"), mac("b.local")]);
         let back = Settings::parse(&s.to_text());

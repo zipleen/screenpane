@@ -4,15 +4,14 @@ Status: the curtain is removed from ScreenPane and is not in our pippin commits 
 keeps what we know, in case we want it back.
 
 ## The short version
-"Curtain" was the wrong name. The real question is which screen the Mac sends:
-- **Virtual screen** (Apple's normal way in High Performance mode): the Mac makes a new display for the viewer. The
-  Mac's own display goes dark. One or two virtual displays work.
-- **Real screen**: the Mac sends its own desktop. Its display stays visible, because it is the display that we see. The
-  Mac's own modes work (for example 2560x1440 points). With two real displays it is a mess: High Performance mode did
-  not give us the second one (user, tests in bismon).
+"Curtain" was the wrong name. The real question is whether the viewer asks for a virtual display (the Mac's log and the
+user's tests in bismon, 2026-12-08, macOS 27; `shellhop` ADR 0065):
+- **Virtual display asked for** (always, in Apple's viewer in High Performance mode): the Mac makes a new display for the
+  viewer and turns its own monitors off. One or two virtual displays work.
+- **No display request:** the Mac sends its real main screen, also in High Performance. Its monitors stay on. Only the
+  main screen can be shown: the Mac chooses the screen of the video itself, and SetDisplay moves only the pointer.
 
-This is the user's explanation, from tests in bismon (`shellhop`): Dynamic Resolution off = no virtual display is asked
-for = the real screens; on = a virtual screen. Our logs agree with it, but do not prove it (below).
+ScreenPane and pippin always sent a display request, so they never asked for the real screen.
 
 ## What ScreenPane did until 2026-12-08
 Two different things had the name "curtain":
@@ -31,12 +30,13 @@ Two different things had the name "curtain":
 | 2 displays, attribute 0 | "curtain on", can be changed | Two streams of 3840x2160 |
 | 1 display, attribute 4 | not recorded (the flags were not logged then) | The Mac's own display was black |
 
-Two answers with attribute 0 fit a real screen (`run-20261206-003719.log`):
+Two answers with attribute 0 were strange (`run-20261206-003719.log`):
 - 192.168.2.87: asked for 3840x2160, got 2384x1456 (1192x728 points). That size is not in our request.
 - 192.168.2.190: 3840x2160, and 0.3 s later 5120x2880 (2560x1440 points). That is above the maximum in our request.
 
-Not proven: we always sent a display request, also with attribute 0. The second answer can also be a virtual display
-that goes back to a mode it remembers.
+Not explained. Attribute 0 alone does not give the real screen: bismon sends 0 too, and the Mac's log then says
+`virtualDisplayCount 1`. The second answer can be a virtual display that goes back to a mode it remembers. Also not
+explained: the Mac told us "curtain off" with one display and attribute 0.
 
 The flags are in the Mac's DisplayInfo2 message (0x02: the curtain can be changed, 0x04: the session is on the Mac's
 own display; as rootshell-vnc reads them).
