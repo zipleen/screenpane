@@ -1,90 +1,153 @@
-# ScreenPane
+<p align="center">
+  <img src="assets/icon.svg" width="160" alt="ScreenPane icon: a smiling VR headset">
+</p>
 
-ScreenPane shows your Mac's screen in the Steam Frame headset. It uses the Mac's own Screen Sharing
-(High Performance mode), so you do not install anything on the Mac. It is built on
-[pippin](https://github.com/zipleen/pippin) (ADR 0003).
+<h1 align="center">ScreenPane</h1>
 
-For developers: start with `AGENTS.md`. Build and test: `docs/testing.md`. Why things are as they are:
-`docs/decisions/`.
+<p align="center"><b>Your Mac's screen, floating in your Steam Frame.</b></p>
 
-## Install and start
-1. On the Mac: turn on Screen Sharing (System Settings > General > Sharing).
-2. On a computer that can reach the Frame: `tools/install-frame.sh`. It builds ScreenPane on the Frame and adds it
-   to the Steam library.
-3. In the headset: start "ScreenPane" from the library. Type the Mac's address, your account and your password on
-   the Connect page.
+ScreenPane turns the Steam Frame into a big, sharp screen for your Mac. Put the headset on, choose your Mac, and work
+on one or two 4K screens, flat or curved around you. It is a SteamVR overlay, so the screens also stay visible over
+your VR games.
 
-## Two ways to connect
+It uses the Screen Sharing that is already in macOS (High Performance mode), so there is **nothing to install on the
+Mac**. Only the optional microphone needs a small helper app.
 
-### Wi-Fi
-This works everywhere, but Wi-Fi loses packets in bursts. The Mac does not send lost video again (pippin's
-README; we checked it with packet captures, ADR 0009). So after a loss, part of the screen freezes or smears
-until the Mac sends a full new picture (a keyframe). Usually this takes about 30 ms, sometimes up to 1.5 s.
+## What it does
 
-### USB cable (best)
-Connect the Frame's USB-C port to the Mac with a cable. The Frame then acts as a network card for the Mac, and
-no packets are lost. In our test: 60 pictures per second, no lost packets, 90 frames per second in the headset.
+**Screens**
+- One or two Mac displays, up to 3840x2160 each, with full colour (4:4:4), so small text stays sharp.
+- Two Macs at the same time, side by side.
+- Flat, slightly curved, or curved all the way around you.
+- Grab a screen to move it, resize it, or push it away. "Put in front of me" brings it back.
+- "Follows size": make the screen bigger and the Mac shows more, with the same text size.
 
-- This needs devkit mode on the Frame. SteamOS then gives the Frame 10.86.200.233 and the Mac 10.86.200.234
-  (by DHCP; you do not set anything on the Mac).
-- On the Connect page, ScreenPane shows "Use the Mac on the cable (10.86.200.234)" while the cable link is up.
-- The Mac on the cable must be a real Mac. A macOS virtual machine does not see the host's USB.
-- **SteamOS bug:** the ADB service on the same USB port crashes when the computer does not speak ADB, and it
-  takes the USB network down with it. After a few crashes, the USB network stays off.
-  - For this session only (until the next reboot):
-    `ssh -t steamos@frame.local "sudo systemctl mask --runtime adbd.service adbd-pre.service && sudo systemctl reset-failed && sudo systemctl restart usb-gadget-init usb-ncm-gadget@usb0 usb-gadget"`
-  - For good: `tools/frame-usb-network.sh` turns ADB off and keeps it off after reboots;
-    `tools/frame-usb-network.sh undo` turns it on again. This changes the Frame's system settings, so run it
-    only if you do not need ADB.
+**On top of SteamVR**
+- The screens stay visible over other VR apps and games.
+- A ScreenPane tab in the SteamVR dashboard: hide or show the screens, recentre, quit.
+
+**Control**
+- Point and click with the controllers. The pointer is steadied, so your hand can shake a little.
+- A floating Mac keyboard with cmd, control, option, esc and the F keys.
+- A Bluetooth or USB keyboard and mouse on the Frame, with the layout of your choice.
+
+**Sound and clipboard**
+- The Mac's sound plays in the headset.
+- The headset's microphone works on the Mac, with the
+  [Remote Mic helper](https://github.com/zipleen/network-microphone).
+- With two Macs: copy on one, paste on the other.
+
+**Privacy**
+- Curtain: the Mac's own display stays dark and locked while you work.
+- Passwords stay in memory. You can save one, encrypted with a PIN.
+
+**Connection**
+- Wi-Fi, or a USB cable for the best picture.
+- Reconnects by itself, and has a stats panel with live charts.
+
+## What you need
+- A Steam Frame that you can reach with ssh (`steamos@frame.local`), with the build tools on it: Rust, clang, and the
+  FFmpeg and ALSA headers.
+- A Mac with Apple silicon and macOS 14 or later.
+- A fast network. Wi-Fi on 6 GHz or a USB cable is best.
+
+ScreenPane is made for the Steam Frame. Steam on a Windows PC is a goal, but it does not work there yet.
+
+## Install
+1. On the Mac, turn on **System Settings > General > Sharing > Screen Sharing**.
+2. On a computer that can reach the Frame, get the code with its submodule:
+
+   ```sh
+   git clone --recurse-submodules git@github.com:zipleen/screenpane.git
+   ```
+
+3. With Steam running on the Frame, run this in the `screenpane` folder. It builds ScreenPane on the Frame and adds it
+   to the Steam library:
+
+   ```sh
+   tools/install-frame.sh
+   ```
+
+4. In the headset, start **ScreenPane** from the library. Choose "New Mac", type its address and your account, and
+   connect.
+
+Run `tools/install-frame.sh` again after a SteamOS update, because the update can change the video libraries.
+
+## Controls
+
+| To do this | Left controller | Right controller |
+|---|---|---|
+| Click, drag | Trigger or bumper | Trigger or bumper |
+| Right click | D-pad left or up | B or Y |
+| Scroll | Stick | Stick |
+| Open or close the menu | View button | Menu button |
+| Show or hide the keyboard | D-pad right | X |
+| Move a screen | Hold the grip | Hold the grip |
+| Change its size | Grip + stick left/right | Grip + stick left/right |
+| Change its distance | Grip + stick up/down | Grip + stick up/down |
+| Put it back in front of you | Grip + stick click | Grip + stick click |
+
+- The keyboard and the stats panel move with the grip too.
+- With a keyboard connected to the Frame, Ctrl+Alt+Super+Escape gives the keyboard and mouse back to SteamOS.
+- To use ScreenPane while a game runs, turn on "Experimental overlay input overrides" in SteamVR's developer settings.
+  Without it, the game gets your clicks too.
 
 ## Menu
-Press the menu button on the left controller to open or close the menu.
 
-A white dot on the menu shows where your controller points. It gets bigger while you hold the trigger.
+**Before you connect**
+- **Your Macs:** one card for each saved Mac. A Mac on the USB cable gets its own card.
+- **Login:** type the password, or only the PIN if you saved it. Use a long PIN: a short one is easy to guess for
+  someone who has a copy of the file.
+- **Edit:** name, address, account, and the options that are kept for this Mac.
 
-**Before a session**
-- Your Macs: one card for each saved Mac (profile). Choose a card to log in. "Edit" changes it. "+ New Mac" adds
-  one. If the Frame has a USB cable link to a Mac, a card for it offers a new profile with that address.
-  "App settings" has View, Input and Debug (see below).
-- Login: type the password. "Show" puts the password on the menu panel so you can check it. It stays in memory
-  only: it is never saved or logged. Choose "Save it: With a PIN" to keep the password, encrypted with the PIN.
-  When the PIN field has focus, a big number pad shows. "abc" switches to letters. For a Mac with a saved
-  password, type the PIN only.
-- Edit Mac: the tab Mac has Name, Address and Account, with an on-screen keyboard. The tab Options is kept with
-  the profile: session, curtain, screens, side angle, resolution, sound and microphone. Each option has a help
-  line. Save keeps the profile. Delete removes it, and its saved password.
+**While you are connected**
+- **Screens:** one or two, resolution, size, distance, height, curve, and the angle of the second screen.
+- **Mac:** curtain, and "Add a Mac" for a second one. A change of the curtain can need a new connection.
+- **Mic:** switch the microphone on, and pair it with the helper on the Mac.
+- **App:** pointer size, stats panel, scrolling, keyboard layout, and debug options.
 
-**During a session** (tabs)
-- Screens: One or Two. Two asks the Mac for two virtual displays. Resolution: "Follows size" changes the Mac's
-  display size when you make the screen bigger or smaller. "Fixed" keeps it. Size, Distance, Height. Recentre
-  puts the screens in front of you. Side angle (two screens): "Around me" puts both screens on a curve around
-  you. "Flatter" and "Turn in" keep the first screen in front of you, and turn the second one toward you by 10
-  degrees for each press (0 is flat, 90 is a right angle). You can also grab a screen with the grip button and
-  move it. The profile keeps Screens, Resolution and Side angle.
-- Mac: Mac's own display. Curtain hides the picture on the Mac's own display. It works when you connect;
-  changing it during a session may do nothing until you reconnect.
-- Mic: switch the microphone, pair with the Remote Mic app on the Mac, unlock or forget the pairing.
-- App: View (background, pointer size, stats panel), Input (scrolling, keyboard layout) and Debug.
-- The bar at the bottom is always there: Disconnect (back to your Macs), Show/Hide stats (charts about the
-  stream, see below), Close menu and Quit ScreenPane.
+## Wi-Fi or USB cable
 
-**Debug**
-- Log: Detailed writes what each tile did every second, and the Wi-Fi link, to `~/.local/state/screenpane/`.
-- Picture copy: "Whole canvas" uses more GPU time. Use it only if parts of a screen flicker with old pictures.
-- After a loss: "Freeze" stops the damaged strip until a keyframe arrives. "Smear" keeps it moving, with damaged
-  parts until the keyframe. While it smears, ScreenPane asks the Mac for a keyframe again every 0.5 s.
+**Wi-Fi** works everywhere, but it can lose packets, and the Mac does not send lost video again. Part of the screen
+then freezes or smears until the Mac sends a full new picture. Usually this takes about 30 ms, sometimes up to 1.5 s.
+You choose "Freeze" or "Smear" in App > Debug.
 
-## Stats panel
-- Yellow means a value is above a warning line: packet loss above 1%, decode time above 16.7 ms, CPU above 90%,
-  or packets dropped on the Frame.
-- Bandwidth goes up and down: the Mac sends only the parts of the screen that change.
-- CPU: all lines are a share of the whole Frame (100% = every core busy), except "busiest fast core".
-- On the USB cable, the Wi-Fi charts say "not used". The Frame still uses Wi-Fi for other things, so the Wi-Fi
-  driver line is not about the stream there.
+**A USB cable** from the Frame's USB-C port to the Mac lost no packets in our test: 60 pictures per second for 6
+minutes. The Frame must be in devkit mode. The Mac needs no setup, and must be a real Mac, not a virtual machine.
 
-## Known problems
-- With two displays, the Mac can keep a display mode you chose before for display 1 (for example 2624x1696). The
-  Mac does not take a new size from ScreenPane during a session with two displays. Choose the size again in the
-  Mac's Displays settings.
-- With two displays, the Mac sends at most about 30 pictures per second for each display.
-- On Wi-Fi: see "Two ways to connect".
+<details>
+<summary>The USB network stops after a while (a SteamOS bug)</summary>
+
+The ADB service on the same USB port crashes when the computer does not speak ADB, and it takes the USB network down
+with it. Turn ADB off only if you do not need it:
+- Until the next reboot:
+
+  ```sh
+  ssh -t steamos@frame.local "sudo systemctl mask --runtime adbd.service adbd-pre.service && sudo systemctl reset-failed && sudo systemctl restart usb-gadget-init usb-ncm-gadget@usb0 usb-gadget"
+  ```
+
+- For good: `tools/frame-usb-network.sh`. To go back: `tools/frame-usb-network.sh undo`.
+
+</details>
+
+## Good to know
+- The Frame cannot decode a display above 3840x2160. ScreenPane asks the Mac for a smaller size, and warns you if the
+  Mac refuses.
+- With two displays on one Mac, the Mac sends about 30 pictures per second for each. Change their size in the Mac's
+  Displays settings, not in ScreenPane.
+- The room or the SteamVR background behind the screens is a setting of the Frame, not of ScreenPane.
+- In the stats panel, yellow means trouble: more than 1% lost packets, slow decoding, a busy CPU, or packets dropped on
+  the Frame.
+- Logs are in `~/.local/state/screenpane/` on the Frame. They never hold passwords or typed keys.
+
+## For developers
+ScreenPane is written in Rust. Start with [AGENTS.md](AGENTS.md), then [build and test](docs/testing.md) and
+[why things are as they are](docs/decisions/README.md).
+
+## Thanks and license
+ScreenPane is built on [pippin](https://github.com/jonesy827/pippin), which speaks Apple's High Performance Screen
+Sharing on Linux, and uses Valve's [OpenVR SDK](https://github.com/ValveSoftware/openvr).
+
+License: AGPL-3.0-or-later. The OpenVR SDK files keep [their own license](crates/screenpane-openvr/openvr/LICENSE).
+
+ScreenPane is not made or supported by Apple or Valve.

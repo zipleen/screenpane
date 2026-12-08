@@ -1945,6 +1945,7 @@ dependencies = [
  "ash",
  "bindgen 0.73.2",
  "cc",
+ "png",
  "screenpane-input",
  "screenpane-render",
  "serde_json",

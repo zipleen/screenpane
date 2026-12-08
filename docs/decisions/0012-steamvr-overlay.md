@@ -161,7 +161,7 @@ screens, our keyboard, 6 GHz Wi-Fi, loop median 81 turns/s):
 
 ## Step 6 (dashboard tab, built 2026-12-08, not tested in XR)
 - `extras.rs`: `create_dashboard` calls `CreateDashboardOverlay` (main and thumbnail handle). The thumbnail is an
-  icon drawn in code (`thumbnail_rgba`). The page has `VROverlayInputMethod_Mouse` and a mouse scale equal to its
+  icon from `assets/icon-128.png` (`thumbnail_rgba`). The page has `VROverlayInputMethod_Mouse` and a mouse scale equal to its
   pixel size (1000x600). `dashboard_pointer` polls the page's events (mouse move, left button down and up, focus
   leave). OpenVR's mouse Y starts at the bottom (`VREvent_Mouse_t`): `mouse_y_from_top` converts it.
 - The page is `screenpane-ui/src/dashboard.rs` (egui): "Hide screens" / "Show screens", "Recentre", "Quit ScreenPane".

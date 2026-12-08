@@ -97,19 +97,15 @@ impl DashPointer {
     }
 }
 
-/// The tab icon: a dark square with a lighter screen in it, as RGBA bytes (all opaque).
-pub fn thumbnail_rgba(size: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    let (lo, hi) = (size / 6, size - size / 6);
-    for y in 0..size {
-        for x in 0..size {
-            let on_screen = x >= lo && x < hi && y >= lo + size / 12 && y < hi - size / 12;
-            let rim = on_screen && (x < lo + 4 || x >= hi - 4 || y < lo + size / 12 + 4 || y >= hi - size / 12 - 4);
-            let c: [u8; 3] = if rim { [96, 165, 250] } else if on_screen { [52, 58, 70] } else { [24, 26, 31] };
-            out.extend_from_slice(&[c[0], c[1], c[2], 255]);
-        }
-    }
-    out
+/// The tab icon (`assets/icon.svg`, `THUMB_PX` square) as RGBA bytes with straight alpha.
+fn thumbnail_rgba() -> Result<Vec<u8>> {
+    let file = std::io::Cursor::new(include_bytes!("../../../assets/icon-128.png"));
+    let mut reader = png::Decoder::new(file).read_info().context("icon")?;
+    let mut out = vec![0; reader.output_buffer_size().context("icon size")?];
+    let info = reader.next_frame(&mut out).context("icon")?;
+    anyhow::ensure!((info.width, info.height, info.color_type, info.bit_depth)
+        == (THUMB_PX, THUMB_PX, png::ColorType::Rgba, png::BitDepth::Eight), "icon: {info:?}");
+    Ok(out)
 }
 
 /// The dashboard tab: the page overlay (main), its icon (thumbnail) and the page's image.
@@ -141,7 +137,7 @@ impl Xr {
         let mut scale = sys::HmdVector2_t { v: [size.0 as f32, size.1 as f32] };
         let e = call!(self.rt.overlay, SetOverlayMouseScale(main.handle, &mut scale));
         self.rt.check(e, "SetOverlayMouseScale")?;
-        let thumb_image = self.static_image(THUMB_PX, THUMB_PX, &thumbnail_rgba(THUMB_PX))?;
+        let thumb_image = self.static_image(THUMB_PX, THUMB_PX, &thumbnail_rgba()?)?;
         thumb.set_vulkan_texture(&self.dev.vk, thumb_image.image, THUMB_PX, THUMB_PX, OverlayImage::FORMAT,
             ColorSpace::Gamma)?;
         let image = OverlayImage::new(&self.dev.vk, size.0, size.1).context("creating the dashboard image")?;
@@ -342,11 +338,11 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_is_opaque_rgba() {
-        let t = thumbnail_rgba(THUMB_PX);
+    fn thumbnail_is_the_icon() {
+        let t = thumbnail_rgba().unwrap();
         assert_eq!(t.len(), (THUMB_PX * THUMB_PX * 4) as usize);
-        assert!(t.chunks(4).all(|p| p[3] == 255));
-        assert_ne!(&t[..3], &t[(THUMB_PX as usize * 64 + 64) * 4..][..3], "the screen differs from the corner");
+        assert_eq!(t[3], 0, "round corners");
+        assert_eq!(t[(THUMB_PX as usize * 64 + 64) * 4 + 3], 255, "the middle is opaque");
     }
 
     #[test]

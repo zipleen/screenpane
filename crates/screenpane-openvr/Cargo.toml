@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 ash = "0.38"
+png = "0.18"
 screenpane-input = { path = "../screenpane-input" }
 screenpane-render = { path = "../screenpane-render" }
 tracing = "0.1.44"
