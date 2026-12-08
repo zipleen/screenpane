@@ -14,21 +14,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cmd=${1:-build}; [ $# -gt 0 ] && shift
 
 ssh "$FRAME" "mkdir -p ~/$DIR"
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude .DS_Store .) |
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude '^./dist' --exclude .DS_Store .) |
   ssh "$FRAME" "cd ~/$DIR && tar xf -"
-# A SteamOS update can bring a new FFmpeg. Cargo does not see that (the headers have old dates) and keeps the old
-# bindings: the app then reads FFmpeg's structs at wrong offsets. So make pippin-core again when the version changes.
-ssh "$FRAME" "bash -s" <<EOF
-set -eo pipefail
-cd ~/$DIR
-now=\$(pkg-config --modversion libavcodec libavutil | tr '\n' ' ')
-if [ "\$now" != "\$(cat target/ffmpeg-version 2>/dev/null)" ]; then
-  echo "FFmpeg is now \$now: building pippin-core again"
-  ~/.cargo/bin/cargo clean --release -p pippin-core
-fi
-~/.cargo/bin/cargo build --release 2>&1 | tail -20
-echo "\$now" > target/ffmpeg-version
-EOF
+ssh "$FRAME" "cd ~/$DIR && tools/ffmpeg.sh && set -o pipefail && ~/.cargo/bin/cargo build --release 2>&1 | tail -20"
 case $cmd in
   build) ;;
   run) ssh -t "$FRAME" "cd ~/$DIR && taskset -c 2-7 target/release/screenpane $*" ;;

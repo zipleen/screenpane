@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# FFmpeg is part of the app (ADR 0013): pippin's build script finds our static copy here in place of the system's.
+# Run tools/ffmpeg.sh before cargo (the scripts in tools/ do). It takes the version from this path. "-1" is our build
+# number: add one when the options in tools/ffmpeg.sh change, so that cargo links the new build.
+[env]
+PKG_CONFIG_PATH = { value = "target/ffmpeg-8.1.4-1/lib/pkgconfig", relative = true, force = true }
+LIBAVCODEC_STATIC = { value = "1", force = true }
+LIBAVUTIL_STATIC = { value = "1", force = true }

@@ -85,8 +85,8 @@ Headset checks after steps 1, 3, 4, 5 and 6 (the Frame was off on 2026-12-07).
   of 2026-11-23 (FFmpeg 7), so `decode_error_flags` was read at a wrong offset: 100% of the pictures counted as damaged
   (0% in all logs before), also in seconds with no packet loss, and the app asked for a keyframe again and again (about
   4 per second arrived). The user saw compression artifacts and low fps.
-- `tools/frame.sh` now builds `pippin-core` again when the FFmpeg version on the Frame changes
-  (`target/ffmpeg-version`). Not yet checked with a Mac.
+- First fix: `tools/frame.sh` built `pippin-core` again when the FFmpeg version on the Frame changed. Now FFmpeg is in
+  the app, so this cannot happen again (ADR 0013).
 
 ## Full test on the Frame (2026-12-08, after OpenXR was removed)
 

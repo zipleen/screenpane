@@ -46,8 +46,7 @@ Mac**. Only the optional microphone needs a small helper app.
 - Reconnects by itself, and has a stats panel with live charts.
 
 ## What you need
-- A Steam Frame that you can reach with ssh (`steamos@frame.local`), with the build tools on it: Rust, clang, and the
-  FFmpeg and ALSA headers.
+- A Steam Frame in Developer Mode.
 - A Mac with Apple silicon and macOS 14 or later.
 - A fast network. Wi-Fi on 6 GHz or a USB cable is best.
 
@@ -55,23 +54,41 @@ ScreenPane is made for the Steam Frame. Steam on a Windows PC is a goal, but it 
 
 ## Install
 1. On the Mac, turn on **System Settings > General > Sharing > Screen Sharing**.
-2. On a computer that can reach the Frame, get the code with its submodule:
+2. Download ScreenPane from the [releases page](https://github.com/zipleen/screenpane/releases).
+3. Put it on the Frame, in one of these ways:
+   - **With an app:** give the `.zip` to [Frameloader](https://www.frameloader.com/) or
+     [Frame Control](https://github.com/saphid/frame-control). The start command is `launch.sh`.
+   - **With ssh,** while Steam runs on the Frame:
 
-   ```sh
-   git clone --recurse-submodules git@github.com:zipleen/screenpane.git
-   ```
+     ```sh
+     scp ScreenPane-*-steam-frame.tar.gz steamos@frame.local:
+     ```
 
-3. With Steam running on the Frame, run this in the `screenpane` folder. It builds ScreenPane on the Frame and adds it
-   to the Steam library:
-
-   ```sh
-   tools/install-frame.sh
-   ```
+     ```sh
+     ssh steamos@frame.local 'tar xzf ScreenPane-*-steam-frame.tar.gz && steamos-add-to-steam ~/ScreenPane/ScreenPane'
+     ```
 
 4. In the headset, start **ScreenPane** from the library. Choose "New Mac", type its address and your account, and
    connect.
 
-Run `tools/install-frame.sh` again after a SteamOS update, because the update can change the video libraries.
+To update, install the new version in the same way (with ssh, leave out `steamos-add-to-steam`). Your settings stay.
+A SteamOS update needs nothing from you: ScreenPane brings its own video decoder.
+
+<details>
+<summary>Build it yourself on the Frame</summary>
+
+The Frame needs Rust, clang, make and the ALSA headers. With Steam running on the Frame, run this on a computer that
+can reach it with ssh:
+
+```sh
+git clone --recurse-submodules https://github.com/zipleen/screenpane.git
+```
+
+```sh
+cd screenpane && tools/install-frame.sh
+```
+
+</details>
 
 ## Controls
 
@@ -146,8 +163,9 @@ ScreenPane is written in Rust. Start with [AGENTS.md](AGENTS.md), then [build an
 
 ## Thanks and license
 ScreenPane is built on [pippin](https://github.com/jonesy827/pippin), which speaks Apple's High Performance Screen
-Sharing on Linux, and uses Valve's [OpenVR SDK](https://github.com/ValveSoftware/openvr).
+Sharing on Linux, and uses Valve's [OpenVR SDK](https://github.com/ValveSoftware/openvr) and
+[FFmpeg](https://ffmpeg.org/).
 
-License: AGPL-3.0-or-later. The OpenVR SDK files keep [their own license](crates/screenpane-openvr/openvr/LICENSE).
+License: [AGPL-3.0-or-later](LICENSE). The OpenVR SDK files keep [their own license](crates/screenpane-openvr/openvr/LICENSE).
 
 ScreenPane is not made or supported by Apple or Valve.

@@ -35,7 +35,7 @@ Open:
 - Curved screen: the Frame's SteamVR has no cylinder layer; would need our own rendering.
 - Loss: test `--after-loss conceal`, Wi-Fi 6E/7 close to the router.
 - Packaging: done as a non-Steam shortcut (`tools/install-frame.sh`, 2026-11-24): password on the Connect page in
-  XR. Flatpak not tried.
+  XR. A package to download, with its own FFmpeg, built by GitHub: ADR 0013 (2026-12-08). Flatpak not tried.
 
 ## XR stack and fallback
 - Default: all Rust, `openxr` + `ash` (+ maybe `egui` for menus), as in ADR 0002.

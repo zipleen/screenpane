@@ -1,4 +1,4 @@
 [submodule "vendor/pippin"]
 	path = vendor/pippin
-	url = git@github.com:zipleen/pippin.git
+	url = https://github.com/zipleen/pippin.git
 	branch = screenpane

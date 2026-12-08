@@ -4,8 +4,11 @@
 - **Mac (VM, shared folder):** edit code here. `cargo build` stops in `pippin-core`: pippin's session code calls
   `set_tcp_user_timeout`, which `socket2` has on Linux only (`vendor/pippin/src/session/mod.rs`). Everything else
   compiled on 2026-11-23 (FFmpeg 8 bindings included). A `cfg(target_os = "linux")` guard is a good upstream PR.
-- **Frame:** builds and runs everything. Rust is in `~/.cargo` (rustup, cargo 1.100.0); FFmpeg 7.0 headers, clang
-  and ALSA are installed.
+- **Frame:** builds and runs everything. Rust is in `~/.cargo` (rustup, cargo 1.100.0); clang, make
+  and the ALSA headers are installed.
+- **FFmpeg** is part of the app (ADR 0013). `tools/ffmpeg.sh` builds it one time in `target/ffmpeg-*`; the scripts in
+  `tools/` call it. If you run `cargo` by hand, run `tools/ffmpeg.sh` first: without it, cargo takes the system's
+  FFmpeg.
 
 ## Mac setup
 - Rust: rustup, `~/.cargo/bin` (minimal profile).
@@ -53,6 +56,14 @@ checkout) and runs `cargo build --release` there. Also `check`, `test`, `clippy`
 Checked 2026-11-23 (Raspberry Pi container, arm64): the release binary runs on the Frame as is. It needs at most
 `GLIBC_2.34` (Frame: glibc 2.39) and links `libavcodec.so.61` (container FFmpeg 7.1, Frame FFmpeg 7.0, same ABI
 major version). All libraries were found on the Frame (`ldd`).
+(Before ADR 0013: the app now has its own FFmpeg.)
+
+## The package for other people (ADR 0013)
+- `tools/container.sh package` builds it in the container and copies it to `dist/`: `.tar.gz`, `.zip`, `SHA256SUMS`.
+- GitHub: the workflow `Package` tests and builds it on each push to `main` and each pull request. Get it from the run
+  page, under Artifacts.
+- Release: set `version` in `apps/screenpane/Cargo.toml`, build once (for `Cargo.lock`), commit, then push the tag
+  `v<version>`.
 
 ## Build and run on the Frame
 `tools/frame.sh` copies the workspace with tar over ssh (not rsync: macOS openrsync misreads remote paths), then builds.
@@ -63,7 +74,6 @@ tools/frame.sh run <mac-host> -u <user> --seconds 60 --stats-json stats.jsonl
 ```
 
 `run` pins the app to the fast cores (`taskset -c 2-7`) and asks for the password on the terminal.
-After a SteamOS update run `tools/install-frame.sh` again: the update can change FFmpeg (ADR 0012).
 The Frame goes to sleep: wake it if ssh times out.
 
 ### Two Macs at the same time (ADR 0011)

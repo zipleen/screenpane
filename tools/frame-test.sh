@@ -14,10 +14,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ssh "$FRAME" "pgrep -x vrserver >/dev/null" || { echo "SteamVR (vrserver) is not running on $FRAME" >&2; exit 1; }
 ssh "$FRAME" "mkdir -p ~/$DIR"
 # Excludes with ^ match only at the top (bsdtar matches a plain pattern at any depth).
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' \
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude '^./dist' \
   --exclude .DS_Store .) 2>/dev/null | ssh "$FRAME" "cd ~/$DIR && tar xf - 2>/dev/null"
 # --test-threads=1: the GPU and XR tests must not run at the same time (one XR session at a time).
-if ssh "$FRAME" "cd ~/$DIR && SCREENPANE_REQUIRE_GPU=1 SCREENPANE_XR_TEST=1 taskset -c 2-7 \
+if ssh "$FRAME" "cd ~/$DIR && tools/ffmpeg.sh && SCREENPANE_REQUIRE_GPU=1 SCREENPANE_XR_TEST=1 taskset -c 2-7 \
     ~/.cargo/bin/cargo test --release --workspace $* -- --test-threads=1 2>&1"; then
   echo "frame-test: all tests passed"
 else

@@ -5,6 +5,7 @@
 # is never overwritten. Excludes with ^ match only at the top: bsdtar matches a plain pattern at any depth, which
 # would also drop crates/*/tests.
 #   tools/container.sh build | check | test | clippy | cargo <args...>
+#   tools/container.sh package   the package for the Frame (tools/package.sh), copied back to dist/
 # CONTAINER (default dev@192.168.2.55) and CONTAINER_PORT (default 2222) select the container.
 set -eu
 CONTAINER=${CONTAINER:-dev@192.168.2.55}
@@ -17,8 +18,14 @@ case $cmd in
   test) args="test -j 3" ;;
   clippy) args="clippy --all-targets -j 3" ;;
   cargo) args="$*" ;;
+  package) args= ;;
   *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude '^./.docker-data' \
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar cf - --exclude .git --exclude '^./target' --exclude '^./tests' --exclude '^./.docker-data' --exclude '^./dist' \
   --exclude .DS_Store .) | ssh -p "$PORT" "$CONTAINER" 'mkdir -p ~/src && cd ~/src && tar xf -'
-ssh -p "$PORT" "$CONTAINER" ". ~/.profile; cd ~/src && cargo $args"
+if [ "$cmd" = package ]; then
+  ssh -p "$PORT" "$CONTAINER" ". ~/.profile; cd ~/src && JOBS=3 tools/package.sh"
+  mkdir -p "$ROOT/dist"
+  exec scp -P "$PORT" "$CONTAINER:src/dist/ScreenPane-*" "$CONTAINER:src/dist/SHA256SUMS" "$ROOT/dist/"
+fi
+ssh -p "$PORT" "$CONTAINER" ". ~/.profile; cd ~/src && tools/ffmpeg.sh && cargo $args"

@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git openssh-server sudo less procps \
         build-essential pkg-config cmake clang libclang-dev \
-        libavcodec-dev libavformat-dev libavutil-dev ffmpeg \
+        ffmpeg xz-utils python3 \
         libasound2-dev \
         libvulkan-dev vulkan-tools glslang-tools glslc \
         mesa-vulkan-drivers libxkbcommon-dev \

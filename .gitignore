@@ -5,3 +5,6 @@
 
 # Build container data (docker-compose.yml): build output, cargo caches, ssh host key
 .docker-data/
+
+# The package (tools/package.sh)
+/dist/
