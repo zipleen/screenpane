@@ -118,8 +118,8 @@ screenpane xr --clip-dir clips --seconds 20 --always-draw --snapshot snap.ppm
 - Menu pages before a session (2026-11-28): Macs (profile cards, + New Mac, App settings, USB cable card), Login
   (password, Show/Hide, Save it with a PIN, number pad on the PIN field), Edit Mac (tabs Mac and Options: the
   options are saved with the profile), App settings (View, Input, Debug). Saved passwords: ADR 0008.
-- Menu tabs when connected: Screens (screens, resolution, size, distance, height, side angle), Mac (curtain,
-  stats, disconnect), Mic, App (View, Input, Debug). Changing Screens, Resolution, Side angle or Mic updates the
+- Menu tabs when connected: Screens (screens, resolution, size, distance, height, side angle), Mac (Add a Mac,
+  disconnect), Mic, App (View, Input, Debug). Changing Screens, Resolution, Side angle or Mic updates the
   profile in use. A white dot shows where the ray hits the menu.
 - "Show" sends the password to the menu panel (memory only, never saved or logged): do not use it with others
   watching. Tests: `screenpane-ui` tests click each widget by name ("Label: Option") and check that every widget
@@ -193,8 +193,8 @@ print SKIPPED there).
   syntax. `info,pippin_core::session::media=debug` adds, per display and per second, what each tile did:
   `in` access units, `out` pictures, `irap` keyframes, `lost` (incomplete), `skip` (dropped while waiting for a
   keyframe), `fail` (decoder rejected), `dmg` (damaged pictures, shown), `back` (a picture older than the last
-  one shown). The same line is at info by itself when any of those is not 0. Single events (lost packets,
-  keyframe after N ms, damaged or out-of-order picture) are warnings.
+  one shown). Single events (lost packets, keyframe after N ms, damaged or out-of-order
+  picture) are debug lines too.
 - `--dump-hevc FILE`: every access unit each decoder gets, with an index (`FILE`, `<name>-display2.<ext>`), to
   replay a glitch offline (`replays_local_recordings` in `crates/screenpane-render/tests/pipeline.rs`). Private
   screen content: never in git.
@@ -213,17 +213,16 @@ print SKIPPED there).
   does not resend lost video (ADR 0009, "Where video packets are lost").
 - Two screens, Display tab: "Side angle" (ADR 0009). Around me = the arc; Flatter / Turn in = first screen in
   front, the second at that angle (0 flat, 90 a right angle).
-- Undecryptable video packets: with the detailed log, the first 32 are logged with their RTP header. They are
-  RTCP sender reports on the video port, not resends (ADR 0009, fourth live test).
+- Undecryptable video packets: the detailed log counts them. They are RTCP sender reports on the video port, not
+  resends (ADR 0009, fourth live test).
 - The log says why the pointer is not drawn when that changes (`pointer not drawn: ...`).
 - `--resolution fixed|dynamic`: dynamic resizes the Mac's display when you resize the screen.
 - `--reconnect on|off` (default on), `--audio on|off` (default on).
 - `--stats-panel` (or menu Mac tab): graphs of the last minute next to the screens.
-- `--virtual-display-attributes N` (default 0, as rootshell-vnc; Screen Sharing.app sends 4).
-- Two screens: the log shows `asking for 2 virtual displays`, `video answers: ...` (two entries: the Mac accepted
-  both streams), `display 2: video stream on UDP port 5902` and a canvas of 7680x2160.
+- Two screens: the log shows `encoder canvas 3840x2160 in 4 tiles`, `display 2 encoder canvas ...` (the Mac accepted
+  both streams) and a canvas of 7680x2160. Lines of display 2's threads are marked `display2`.
 - Saved settings: `~/.config/screenpane/settings.conf` (`--settings PATH`, `--no-settings`). Written when the app
-  ends: screen size, distance and height, layout, resolution, curtain, keyboard layout, and the
+  ends: screen size, distance and height, layout, resolution, keyboard layout, and the
   Mac's host and account name (never the password). Options you type win. So after one run,
   `tools/frame.sh run xr` alone connects to the same Mac with the same setup.
 - Menu, bottom bar "Keyboard" (no physical keyboard): shows or hides the keyboard panel, its own layer below the
@@ -239,7 +238,6 @@ print SKIPPED there).
 
 ## Live options (2026-11-23)
 - `--session share|separate`: share the console user's screen, or log in to your own session (pippin `Alt`).
-- `--curtain on|off` (share only, default on) and `--curtain-note TEXT`.
 - `--keyboard auto|off`, `--keyboard-layout pt --keyboard-variant mac` (any xkb layout), `--mouse-speed 2`.
   Ctrl+Alt+Super+Escape gives keyboards and mice back to SteamOS. Pair a keyboard with `bluetoothctl` first.
 

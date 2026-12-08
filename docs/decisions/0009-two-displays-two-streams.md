@@ -20,7 +20,8 @@ screens". The user made two displays work in another project (shellhop, `../shel
 ## Decision
 - pippin (branch `screenpane`, three commits for upstream): display records as Apple's (bd4d54f), a second video
   offer (84621dd), and `Session::start_displays(cfg, display, 2, sink)` with a second stream on port + 2: its own
-  receive, decode and feedback threads and frame store (`Session::display_frames(1)`) (8b64bf8).
+  receive, decode and feedback threads and frame store (`Session::display_frames(1)`) (8b64bf8). Since 2026-12-08
+  one commit on branch `upstream-ready`, and `Config::two_displays` in place of `start_displays` (ADR 0007).
 - App: `--layout dual` starts the session with two displays of 3840x2160 (no dynamic resolution, no resize).
   Changing one/two screens starts a new session. Display 2's tiles go into a second column of the canvas
   (`CanvasLayout::columns`): the canvas is 7680x2160, the same as the Mac's framebuffer, so pointer positions need

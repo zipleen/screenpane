@@ -24,7 +24,6 @@ pub struct Server {
     pub host: String,
     pub user: String,
     pub separate: bool,
-    pub curtain: bool,
     pub dual: bool,
     pub dynamic_resolution: bool,
     pub audio: bool,
@@ -115,7 +114,7 @@ impl Settings {
             // "arc" (or missing) is None; get::<f32> would warn on "arc".
             let side_angle_deg = self.get_str(&format!("server.{n}.side_angle_deg"))
                 .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
-            Some(Server { name, host, user, separate: flag(n, "separate", false), curtain: flag(n, "curtain", true),
+            Some(Server { name, host, user, separate: flag(n, "separate", false),
                 dual: flag(n, "dual", false), dynamic_resolution: flag(n, "dynamic_resolution", false),
                 audio: flag(n, "audio", true), mic: flag(n, "mic", false), side_angle_deg })
         }).collect()
@@ -128,7 +127,6 @@ impl Settings {
             self.set(&format!("server.{n}.host"), &s.host);
             self.set(&format!("server.{n}.user"), &s.user);
             self.set(&format!("server.{n}.separate"), s.separate);
-            self.set(&format!("server.{n}.curtain"), s.curtain);
             self.set(&format!("server.{n}.dual"), s.dual);
             self.set(&format!("server.{n}.dynamic_resolution"), s.dynamic_resolution);
             self.set(&format!("server.{n}.audio"), s.audio);
@@ -193,7 +191,7 @@ mod tests {
     #[test]
     fn saved_macs_newest_first() {
         let mac = |host: &str| Server { name: format!("Mac {host}"), mic: true, side_angle_deg: Some(30.0),
-            host: host.into(), user: "me".into(), separate: false, curtain: false,
+            host: host.into(), user: "me".into(), separate: false,
             dual: true, dynamic_resolution: false, audio: true };
         let mut s = Settings::default();
         s.set_servers(&[mac("a.local"), mac("b.local")]);

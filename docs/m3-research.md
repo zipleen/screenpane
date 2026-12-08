@@ -264,3 +264,5 @@ to this Mac (macOS 27.0.1 VM) with `log stream` on the Mac.
   app with a HAL plugin, fed by ScreenPane over the network).
 - Built (2026-11-27): the helper (now <https://github.com/zipleen/network-microphone>) and the sender in ScreenPane.
   See ADR 0010.
+
+Curtain, real screen and virtual screen: all facts are now in `docs/curtain.md` (2026-12-08).

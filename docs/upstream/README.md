@@ -1,5 +1,7 @@
 # Patches for upstream pippin
 
+The commits for upstream and the pull request texts: `pull-requests.md` (2026-12-08). The rest of this file is history.
+
 Since ADR 0007, pippin changes are commits on branch `screenpane` of the fork. The patch below is also commit
 `bcaeb73` there; the curtain change is `284b3a8`. This folder keeps the history and the to-do list.
 

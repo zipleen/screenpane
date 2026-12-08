@@ -38,7 +38,7 @@ Mac**. Only the optional microphone needs a small helper app.
 - With two Macs: copy on one, paste on the other.
 
 **Privacy**
-- Curtain: the Mac's own display stays dark and locked while you work.
+- The Mac's own display goes dark while you work: the Mac makes a virtual display for the headset.
 - Passwords stay in memory. You can save one, encrypted with a PIN.
 
 **Connection**
@@ -119,7 +119,7 @@ cd screenpane && tools/install-frame.sh
 
 **While you are connected**
 - **Screens:** one or two, resolution, size, distance, height, curve, and the angle of the second screen.
-- **Mac:** curtain, and "Add a Mac" for a second one. A change of the curtain can need a new connection.
+- **Mac:** "Add a Mac" for a second one.
 - **Mic:** switch the microphone on, and pair it with the helper on the Mac.
 - **App:** pointer size, stats panel, scrolling, keyboard layout, and debug options.
 

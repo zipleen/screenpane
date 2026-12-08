@@ -47,7 +47,7 @@ impl EventSink for ChannelSink {
 pub fn main(args: StatsArgs) -> Result<()> {
     let Some(host) = args.second_host.clone() else {
         let (session, rx) = crate::connect(&args.mac, args.stats_json.clone())?;
-        let result = run(&session, &rx, args.seconds, &args.mac.session);
+        let result = run(&session, &rx, args.seconds);
         session.shutdown();
         return result;
     };
@@ -73,7 +73,7 @@ pub fn main(args: StatsArgs) -> Result<()> {
                 let seconds = args.seconds;
                 scope.spawn(move || {
                     let _span = tracing::info_span!("mac", n).entered();
-                    let result = run(&session, &rx, seconds, &mac.session);
+                    let result = run(&session, &rx, seconds);
                     session.shutdown();
                     result
                 })
@@ -90,22 +90,17 @@ pub fn main(args: StatsArgs) -> Result<()> {
     results.into_iter().collect()
 }
 
-
-fn run(session: &Session, rx: &crossbeam_channel::Receiver<Event>, seconds: u64, opts: &crate::SessionArgs)
-    -> Result<()> {
+fn run(session: &Session, rx: &crossbeam_channel::Receiver<Event>, seconds: u64) -> Result<()> {
     let start = Instant::now();
     let mut tick = Instant::now();
     let mut per_tile: Vec<u32> = Vec::new();
     let mut described: Vec<bool> = Vec::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Event::Connected) => {
-                info!("connected");
-                crate::on_connected(session, opts);
-            }
+            Ok(Event::Connected) => info!("connected"),
             Ok(Event::Canvas { width, height }) => info!("canvas {width}x{height}"),
             Ok(Event::Frame) => {
-                for (tile, pic) in session.frames().take() {
+                for (tile, pic) in session.display_frames(0).into_iter().flat_map(|f| f.take()) {
                     if per_tile.len() <= tile {
                         per_tile.resize(tile + 1, 0);
                         described.resize(tile + 1, false);

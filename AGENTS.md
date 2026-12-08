@@ -12,9 +12,9 @@ ScreenPane is a native Steam Frame XR app: Mac screen sharing (Apple High Perfor
 - Rust is the main language (user, 2026-11-23). Edition 2024, Rust >= 1.95. Workspace layout: ADR 0002.
 - Facts need a source. Mark unverified claims "unverified".
 - Do not change contract files (listed in docs/contracts.md) without an ADR.
-- `vendor/pippin` follows branch `screenpane` of the fork `zipleen/pippin` (ADR 0007). Change pippin only as small,
-  upstreamable commits on that branch (one change per commit, pippin's style, no ScreenPane code). Use it through
-  `crates/pippin-core`. The user opens the upstream pull requests.
+- `vendor/pippin` follows branch `upstream-ready` of the fork `zipleen/pippin` (ADR 0007): upstream's `main` plus our commits for
+  upstream. Change pippin only as small commits (one change per commit, upstream's rules:
+  `docs/upstream/pull-requests.md`, no ScreenPane code). Use it through `crates/pippin-core`. The user opens the upstream pull requests.
 - Licenses: MIT/Apache/BSD ok. MPL: keep header. GPL/AGPL: read only, except pippin (AGPL-3.0-or-later), which we build on (ADR 0003): keep its headers; our code is AGPL-3.0-or-later (`// SPDX-License-Identifier: AGPL-3.0-or-later` on top of each file).
 - Write docs in short, simple English (ASD-STE100 style).
 - Log with `tracing` (`info!`, `debug!`, ...). Never log secrets.

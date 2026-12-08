@@ -98,19 +98,12 @@ pub struct MacArgs {
     pub session: SessionArgs,
 }
 
-/// Which Mac session to use, and curtain mode.
+/// Which Mac session to use, and its sound.
 #[derive(clap::Args, Clone, Debug)]
 pub struct SessionArgs {
     /// share: the screen of the user logged in at the Mac. separate: log in to a session of your own as --user.
     #[arg(long = "session", value_enum, default_value_t = SessionKind::Share)]
     pub kind: SessionKind,
-    /// Shared session only. on: the Mac's own display shows a lock screen (Apple's default). off: the Mac's own
-    /// display shows the session too, so the Mac's keyboard and mouse can be used.
-    #[arg(long, value_enum, default_value_t = Curtain::On)]
-    pub curtain: Curtain,
-    /// Text on the Mac's lock screen while the curtain is on.
-    #[arg(long, default_value = "")]
-    pub curtain_note: String,
     /// The Mac's sound on the Frame's speakers (AAC-ELD through libfdk-aac). off: the Mac sends no sound.
     #[arg(long, value_enum, default_value_t = Toggle::On)]
     pub audio: Toggle,
@@ -126,21 +119,6 @@ pub enum Toggle {
 pub enum SessionKind {
     Share,
     Separate,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Curtain {
-    On,
-    Off,
-}
-
-/// Call when the session is connected: applies the curtain setting (shared sessions only).
-pub fn on_connected(session: &Session, args: &SessionArgs) {
-    if args.kind == SessionKind::Share {
-        let on = args.curtain == Curtain::On;
-        info!("curtain {}", if on { "on" } else { "off" });
-        session.set_curtain(on, &args.curtain_note);
-    }
 }
 
 /// `stats.jsonl` -> `stats-3.jsonl` for n = 3: the metrics file of the n-th Mac (n >= 2; Mac 1 has the plain name).
@@ -183,9 +161,10 @@ pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, R
 
 /// Starts a session (also for a reconnect, with `cfg.resumed` set) with `displays` Mac displays of `request` each
 /// (1, or 2 as Apple's "two virtual displays": one video stream per display). Events arrive on the returned channel.
-pub fn start_session(cfg: session::Config, request: DisplayRequest, displays: u32) -> (Session, Receiver<Event>) {
+pub fn start_session(mut cfg: session::Config, request: DisplayRequest, displays: u32) -> (Session, Receiver<Event>) {
     let (tx, rx) = unbounded();
-    let session = Session::start_displays(cfg, request, displays as usize, Arc::new(stats::ChannelSink(tx)));
+    cfg.two_displays = displays > 1;
+    let session = Session::start(cfg, request, Arc::new(stats::ChannelSink(tx)));
     (session, rx)
 }
 
@@ -231,6 +210,7 @@ fn config_with_password(mac: &MacArgs, host: Ipv4Addr, password: String, stats_j
         sync_tiles: true,
         warmup: true,
         on_auth: None,
+        two_displays: false, // set by start_session
         resumed: false,
         op: Arc::new(parking_lot::Mutex::new(op)),
         stats_json,

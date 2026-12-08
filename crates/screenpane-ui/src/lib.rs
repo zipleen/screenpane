@@ -18,8 +18,6 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 pub struct MenuState {
     /// One line about the connection (host, pictures per second).
     pub status: String,
-    /// Curtain of a shared session; None when it does not apply (a separate session, or clips).
-    pub curtain: Option<bool>,
     pub dual: bool,
     pub dynamic_resolution: bool,
     /// Width of one screen, distance and height, metres.
@@ -42,8 +40,6 @@ pub struct MenuState {
     pub full_canvas_copy: bool,
     /// After a lost packet: keep showing the damaged picture (smear) instead of freezing the tile.
     pub smear_after_loss: bool,
-    /// What the Mac reports about its own display (curtain state), if known.
-    pub mac_state: Option<String>,
     /// Scrolling (stick and mouse wheel): speed factor (1 = default) and reversed direction.
     pub scroll_speed: f32,
     pub scroll_reverse: bool,
@@ -142,7 +138,6 @@ pub enum Field {
 pub struct ConnectOptions {
     /// Log in to a session of your own (else: share the screen of the user at the Mac).
     pub separate: bool,
-    pub curtain: bool,
     pub dual: bool,
     pub dynamic_resolution: bool,
     pub audio: bool,
@@ -158,7 +153,6 @@ pub struct ConnectOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opt {
     Separate,
-    Curtain,
     Dual,
     DynamicResolution,
     Audio,
@@ -254,7 +248,6 @@ impl Field {
 /// What the user chose.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    Curtain(bool),
     Dual(bool),
     DynamicResolution(bool),
     Width(f32),
@@ -741,18 +734,6 @@ fn draw_tab(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Ve
     match st.tab {
         SettingsTab::Screens => draw_screens(ui, s, actions, rects),
         SettingsTab::Mac => {
-            match s.curtain {
-                Some(c) => {
-                    if let Some(v) = choice(ui, rects, "Mac's own display", ["Curtain", "Show"], c,
-                        "Curtain: the Mac's own display stays dark and locked while you work here.") {
-                        actions.push(Action::Curtain(v));
-                    }
-                    if let Some(m) = &s.mac_state {
-                        help(ui, &format!("The Mac says: {m}"));
-                    }
-                }
-                None => help(ui, "Curtain is only for a shared screen."),
-            }
             draw_macs_list(ui, s, actions, rects);
         }
         SettingsTab::Mic => draw_mic(ui, &s.mic, st, actions, rects),
@@ -1136,10 +1117,6 @@ fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiStat
             }
             opt(ui, rects, actions, "Session", ["Share screen", "Log in as me"], o.separate, true, Opt::Separate,
                 "Share: the screen of whoever is logged in at the Mac. Log in as me: your own session.");
-            if !o.separate {
-                opt(ui, rects, actions, "Mac's own display", ["Curtain", "Show"], o.curtain, false, Opt::Curtain,
-                    "Curtain: the Mac's display stays dark and locked while you work here.");
-            }
             opt(ui, rects, actions, "Screens", ["One", "Two"], o.dual, true, Opt::Dual, "Two: the Mac gets two displays.");
             if o.dual {
                 side_angle(ui, rects, actions, o.side_angle_deg, s.arc_angle_deg);
@@ -1378,17 +1355,17 @@ mod tests {
     const SIZE: (u32, u32) = (1200, 1260);
 
     fn state() -> MenuState {
-        MenuState { status: "test".into(), curtain: Some(true), dual: false,
+        MenuState { status: "test".into(), dual: false,
             dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
             arc_angle_deg: 62.5, curve: 0.0, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
-            smear_after_loss: false, mac_state: Some("curtain on, it can be changed".into()),
+            smear_after_loss: false,
             layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default(),
             macs: Vec::new(), can_add_mac: false, keyboard_panel: false }
     }
 
     fn options() -> ConnectOptions {
-        ConnectOptions { separate: false, curtain: true, dual: false, dynamic_resolution: false, audio: true,
+        ConnectOptions { separate: false, dual: false, dynamic_resolution: false, audio: true,
             mic: false, side_angle_deg: None, save_password: true }
     }
 
@@ -1484,7 +1461,6 @@ mod tests {
         run(&mut m, &s, None, false);
         click(&mut m, &s, "tab Mac");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Mac's own display: Show"), vec![Action::Curtain(false)]);
         assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect]);
         click(&mut m, &s, "tab App");
         fits(&m);
@@ -1639,15 +1615,6 @@ mod tests {
     }
 
     #[test]
-    fn no_curtain_choice_without_a_shared_session() {
-        let mut m = Menu::new(SIZE, 1.5);
-        let s = MenuState { curtain: None, ..state() };
-        run(&mut m, &s, None, false);
-        click(&mut m, &s, "tab Mac");
-        assert!(!m.rects.contains_key("Mac's own display: Show"));
-    }
-
-    #[test]
     fn dragging_the_size_slider_changes_the_size() {
         let mut m = Menu::new(SIZE, 1.5);
         let s = state();
@@ -1773,7 +1740,6 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Options"), vec![]);
         fits(&m);
         assert_eq!(click(&mut m, &s, "Session: Log in as me"), vec![Action::Option(Opt::Separate, true)]);
-        assert_eq!(click(&mut m, &s, "Mac's own display: Show"), vec![Action::Option(Opt::Curtain, false)]);
         assert_eq!(click(&mut m, &s, "Screens: Two"), vec![Action::Option(Opt::Dual, true)]);
         assert_eq!(click(&mut m, &s, "Sound: Off"), vec![Action::Option(Opt::Audio, false)]);
         assert_eq!(click(&mut m, &s, "Microphone: On"), vec![Action::Option(Opt::Mic, true)]);

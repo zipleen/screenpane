@@ -18,3 +18,4 @@ Each ADR has Status (with date and the user's words if the user decided), Contex
 | [0011](0011-two-macs.md) | Two Macs at the same time: shared media ports, one connected socket per Mac | accepted 2026-12-05 |
 | [0012](0012-steamvr-overlay.md) | ScreenPane as a SteamVR overlay (OpenVR); OpenXR removed 2026-12-08 | accepted 2026-12-07, built |
 | [0013](0013-package-own-ffmpeg.md) | A package to download, with our own FFmpeg in the app | accepted 2026-12-08 |
+| [0014](0014-virtual-displays-only.md) | Virtual displays only, no curtain | accepted 2026-12-08 |

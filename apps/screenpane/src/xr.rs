@@ -155,10 +155,6 @@ pub struct XrArgs {
     /// screens cannot be used, and it has no cmd, control or option keys. Not saved.
     #[arg(long)]
     pub steamvr_keyboard: bool,
-    /// The attributes field of the virtual display asked for. 0 (as rootshell-vnc): the Mac keeps its own display.
-    /// 4 (as Apple's Screen Sharing): may replace the Mac's own display (not verified).
-    #[arg(long, default_value_t = 0)]
-    pub virtual_display_attributes: u32,
     /// Start with the menu open (the left controller's menu button opens and closes it).
     #[arg(long)]
     pub menu_open: bool,
@@ -323,7 +319,7 @@ impl ConnectForm {
         self.name = sv.name.clone();
         self.host = sv.host.clone();
         self.user = sv.user.clone();
-        self.options = ConnectOptions { separate: sv.separate, curtain: sv.curtain, dual: sv.dual,
+        self.options = ConnectOptions { separate: sv.separate, dual: sv.dual,
             dynamic_resolution: sv.dynamic_resolution, audio: sv.audio, mic: sv.mic,
             side_angle_deg: sv.side_angle_deg, save_password: false };
         self.profile = profile;
@@ -337,7 +333,7 @@ impl ConnectForm {
     fn server(&self) -> Server {
         let o = self.options;
         Server { name: self.name.trim().to_owned(), host: self.host.trim().to_owned(),
-            user: self.user.trim().to_owned(), separate: o.separate, curtain: o.curtain, dual: o.dual,
+            user: self.user.trim().to_owned(), separate: o.separate, dual: o.dual,
             dynamic_resolution: o.dynamic_resolution, audio: o.audio, mic: o.mic, side_angle_deg: o.side_angle_deg }
     }
 
@@ -358,7 +354,6 @@ impl ConnectForm {
             busy: false,
             options: ConnectOptions {
                 separate: args.session.kind == crate::SessionKind::Separate,
-                curtain: args.session.curtain == crate::Curtain::On,
                 dual,
                 dynamic_resolution: dynamic,
                 audio: args.session.audio == crate::Toggle::On,
@@ -453,15 +448,6 @@ fn ask_displays(live: &mut Live, pixels: (u32, u32), displays: u32, scale: f64) 
     }
     let Some(s) = live.session.as_ref() else { return false };
     s.resize(req)
-}
-
-/// What the Mac reports about its own display (DisplayInfo2 flags), in words.
-fn mac_state(flags: Option<u32>) -> Option<String> {
-    use pippin_core::proto::messages::SessionFlags;
-    let f = flags?;
-    let curtain = if f & SessionFlags::ON_CONSOLE != 0 { "curtain off" } else { "curtain on" };
-    let can = if f & SessionFlags::CURTAIN_AVAILABLE != 0 { "it can be changed" } else { "it cannot be changed" };
-    Some(format!("{curtain}, {can}"))
 }
 
 /// Overwrites a password before it is dropped.
@@ -585,11 +571,6 @@ impl Feed {
     }
 }
 
-/// The session of the first feed (Mac 1: the Mac status line of the menu).
-fn first_session(feeds: &[Feed]) -> Option<&Session> {
-    feeds.first().and_then(Feed::session)
-}
-
 /// Sends a pointer event (canvas coordinates) to the Mac under it, with the Mac's own x and y. `last` is the Mac
 /// of the last event: a change is logged. Nothing is sent without a canvas layout (`spans` empty).
 fn send_pointer(feeds: &[Feed], router: &mut macs::Router, spans: &[macs::MacSpan], last: &mut Option<usize>,
@@ -653,7 +634,6 @@ struct Live {
     rx: Option<Receiver<Event>>,
     reconnector: Reconnector,
     retry_due: Option<Instant>,
-    session_args: crate::SessionArgs,
     /// The Mac's address as typed (a name or an IPv4 address), for the menu and the saved settings.
     host: String,
     /// The link is up now (a Connected event, and no drop since).
@@ -679,12 +659,11 @@ struct LiveNews {
 }
 
 impl Live {
-    fn start(cfg: session::Config, request: DisplayRequest, displays: u32, reconnect: bool,
-        session_args: crate::SessionArgs) -> Self {
+    fn start(cfg: session::Config, request: DisplayRequest, displays: u32, reconnect: bool) -> Self {
         let (session, rx) = crate::start_session(cfg.clone(), request, displays);
         let host = cfg.host.to_string();
         Self { cfg, request, displays, session: Some(session), rx: Some(rx), reconnector: Reconnector::new(reconnect),
-            retry_due: None, session_args, host, connected: false, was_connected: false, from_form: false,
+            retry_due: None, host, connected: false, was_connected: false, from_form: false,
             caps: Default::default() }
     }
 
@@ -783,9 +762,6 @@ impl Live {
                     self.reconnector.connected();
                     (self.connected, self.was_connected) = (true, true);
                     news.connected = true;
-                    if let Some(s) = &self.session {
-                        crate::on_connected(s, &self.session_args);
-                    }
                 }
                 Event::Cursor(c) => news.cursors.push(c),
                 Event::Reconfigure => {
@@ -860,9 +836,6 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if let Some(v) = s.get::<bool>("smear_after_loss") {
         a.smear_after_loss = v;
     }
-    if !typed("virtual_display_attributes") && let Some(v) = s.get::<u32>("virtual_display_attributes") {
-        a.virtual_display_attributes = v;
-    }
     if !typed("wheel_clicks") && let Some(v) = s.get::<u32>("wheel_clicks").filter(|v| (1..=50).contains(v)) {
         a.wheel_clicks = v;
     }
@@ -871,9 +844,6 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     }
     if !typed("resolution") && let Some(v) = pick(s, "resolution") {
         a.resolution = v;
-    }
-    if !typed("curtain") && let Some(v) = pick(s, "curtain") {
-        a.session.curtain = v;
     }
     for (key, field) in [("keyboard_layout", &mut a.keyboard_layout), ("keyboard_variant", &mut a.keyboard_variant)] {
         if !typed(key) && let Some(v) = s.get_str(key) {
@@ -904,7 +874,7 @@ fn summary(s: &Server) -> String {
 
 /// A profile with the default options.
 fn new_profile(name: String, host: String) -> Server {
-    Server { name, host, user: String::new(), separate: false, curtain: true, dual: false, dynamic_resolution: false,
+    Server { name, host, user: String::new(), separate: false, dual: false, dynamic_resolution: false,
         audio: true, mic: false, side_angle_deg: None }
 }
 
@@ -952,8 +922,8 @@ fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrA
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
-            let mut live = Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On,
-                args.session.clone()).with_host(&mac.host);
+            let mut live = Live::start(cfg, request, displays, args.reconnect == crate::Toggle::On)
+                .with_host(&mac.host);
             live.from_form = true;
             if f.adding {
                 feeds.push(Feed::live(live).with_stats(args.stats_json.as_deref(), slot));
@@ -974,12 +944,12 @@ fn can_add_mac(feeds: usize, live: usize, session_up: bool, form_open: bool) -> 
     feeds >= 1 && live == feeds && feeds < MAX_MACS && session_up && !form_open
 }
 
-/// The words after a Mac's name in the menu. `own` is the Mac's own state (from its session flags).
-fn mac_line_state(session_up: bool, connected: bool, was_connected: bool, own: Option<String>) -> String {
+/// The words after a Mac's name in the menu.
+fn mac_line_state(session_up: bool, connected: bool, was_connected: bool) -> &'static str {
     match (session_up, connected, was_connected) {
-        (true, true, _) => own.map_or_else(|| "connected".to_owned(), |o| format!("connected, {o}")),
-        (true, false, false) => "connecting".to_owned(),
-        _ => "reconnecting".to_owned(),
+        (true, true, _) => "connected",
+        (true, false, false) => "connecting",
+        _ => "reconnecting",
     }
 }
 
@@ -998,7 +968,7 @@ fn mac_lines(feeds: &[Feed], servers: &[Server]) -> Vec<MacLine> {
             MacLine { name: format!("Test clips {clips}"), state: "playing".into(), warning: None }
         }
         Source::Live(l) => MacLine { name: mac_name(servers, &l.host), state: mac_line_state(l.session.is_some(),
-            l.connected, l.was_connected, mac_state(l.session.as_ref().and_then(Session::session_flags))),
+            l.connected, l.was_connected).into(),
             warning: l.too_big() },
     }).collect()
 }
@@ -1119,12 +1089,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
         width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg,
         curve: crate::steamvr::curve(args.curve) };
-    // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
-    let max_pixels = args.pixels.unwrap_or((3840, 2160));
-    if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
-        DisplayRequest::set_max_backing(max_pixels.0, max_pixels.1);
-    }
-    DisplayRequest::set_display_attributes(args.virtual_display_attributes);
+    // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K. 4K is also the most.
+    let (cap_w, cap_h) = DisplayRequest::MAX_BACKING;
+    let max_pixels = args.pixels.map_or((cap_w, cap_h), |(w, h)| (w.min(cap_w), h.min(cap_h)));
     let first_pixels = wanted_pixels(&arrangement, displays_per_mac, args.resolution, max_pixels, args.scale as f32);
     // pippin's per-second metrics go to a file the stats panel reads: --stats-json, else one in the runtime folder
     // (memory), removed at the end.
@@ -1214,8 +1181,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     bail!("both Macs have the address {}: the shared media ports need two addresses", a.0.host);
                 }
                 configs.into_iter().zip(&macs).enumerate().map(|(i, ((cfg, request), (mac, _)))| {
-                    Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On,
-                        args.session.clone()).with_host(&mac.host)).with_stats(args.stats_json.as_deref(), i + 1)
+                    Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On)
+                        .with_host(&mac.host)).with_stats(args.stats_json.as_deref(), i + 1)
                 }).collect()
             } else {
                 if args.second_host.is_some() {
@@ -1254,7 +1221,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut stats_place: Option<Arrangement> = None;
     let mut stats_mover = Mover::default();
     let mut resolution = args.resolution;
-    let mut curtain_on = args.session.curtain == crate::Curtain::On;
     // The menu: open or not, the left menu button last frame, the pointer on it.
     let mut menu_open = args.menu_open;
     let mut menu_button = false;
@@ -1647,8 +1613,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 };
                 let state = MenuState {
                     status,
-                    curtain: (feeds.iter().any(Feed::is_live) && args.session.kind == crate::SessionKind::Share)
-                        .then_some(curtain_on),
                     dual: displays_per_mac == 2,
                     dynamic_resolution: resolution == Resolution::Dynamic,
                     width_m: arrangement.width_m / arrangement.panels as f32,
@@ -1662,7 +1626,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
                     full_canvas_copy: args.full_canvas_copy,
                     smear_after_loss: args.smear_after_loss,
-                    mac_state: mac_state(first_session(&feeds).and_then(Session::session_flags)),
                     scroll_speed: scroll_factor,
                     scroll_reverse,
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
@@ -1887,7 +1850,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         let opts = &mut f.options;
                         match o {
                             Opt::Separate => opts.separate = v,
-                            Opt::Curtain => opts.curtain = v,
                             Opt::Dual => opts.dual = v,
                             Opt::DynamicResolution => opts.dynamic_resolution = v,
                             Opt::Audio => opts.audio = v,
@@ -2008,16 +1970,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         }
                     }
                 }
-                Action::Curtain(on) => {
-                    curtain_on = on;
-                    // Every live Mac gets the curtain.
-                    for live in feeds.iter_mut().filter_map(Feed::live_mut) {
-                        live.session_args.curtain = if on { crate::Curtain::On } else { crate::Curtain::Off };
-                        if let Some(s) = &live.session {
-                            s.set_curtain(on, &args.session.curtain_note);
-                        }
-                    }
-                }
                 Action::Dual(on) => {
                     displays_per_mac = if on { 2 } else { 1 };
                     if converter.is_none() {
@@ -2087,12 +2039,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             let o = f.options;
             let adding = f.adding;
             if !adding {
-                // An added Mac gets the session's current options (screens, curtain, sound: they are for the
+                // An added Mac gets the session's current options (screens, sound: they are for the
                 // whole session), so the page's options are not applied.
                 args.session.kind = if o.separate { crate::SessionKind::Separate } else { crate::SessionKind::Share };
-                args.session.curtain = if o.curtain { crate::Curtain::On } else { crate::Curtain::Off };
                 args.session.audio = if o.audio { crate::Toggle::On } else { crate::Toggle::Off };
-                curtain_on = o.curtain;
                 arrangement.side_angle_deg = o.side_angle_deg;
                 args.side_angle_deg = o.side_angle_deg;
                 mic.switch(o.mic);
@@ -2454,15 +2404,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         l.tiles(), asked.1, asked.0.0, asked.0.1),
                     None => "No picture yet".to_owned(),
                 }];
-                let own: Vec<(usize, String)> = feeds.iter().enumerate()
-                    .filter_map(|(i, f)| Some((i, mac_state(f.session().and_then(Session::session_flags))?))).collect();
-                for (i, m) in &own {
-                    if feeds.len() > 1 {
-                        summary.push(format!("Mac {}'s own display: {m}", i + 1));
-                    } else {
-                        summary.push(format!("Mac's own display: {m}"));
-                    }
-                }
                 if let Some(w) = wifi.as_ref().and_then(WifiWatch::latest) {
                     summary.push(format!("Wi-Fi: {} ({:.0} MHz), signal {:.0} dBm, receive {:.0} Mbit/s ({})", w.band(),
                         w.freq_mhz, w.signal_dbm, w.rx_mbit, w.rx_detail));
@@ -2514,11 +2455,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         if let Some(on) = log_choice {
             s.set("log", if on { crate::DEBUG_LOG_FILTER } else { "" });
         }
-        s.set("virtual_display_attributes", args.virtual_display_attributes);
         s.set_servers(&servers);
         s.set("layout", value_name(if displays_per_mac == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
         s.set("resolution", value_name(resolution));
-        s.set("curtain", value_name(if curtain_on { crate::Curtain::On } else { crate::Curtain::Off }));
         s.set("keyboard_layout", &args.keyboard_layout);
         s.set("keyboard_variant", &args.keyboard_variant);
         if feeds.iter().any(Feed::is_live) {
@@ -2645,12 +2584,11 @@ mod tests {
 
     #[test]
     fn mac_line_words() {
-        assert_eq!(mac_line_state(true, false, false, None), "connecting");
-        assert_eq!(mac_line_state(true, true, true, None), "connected");
-        assert_eq!(mac_line_state(true, true, true, Some("curtain on".into())), "connected, curtain on");
-        assert_eq!(mac_line_state(false, false, true, None), "reconnecting");
-        assert_eq!(mac_line_state(true, false, true, Some("x".into())), "reconnecting", "new session, not up yet");
-        assert_eq!(mac_line_state(false, false, false, None), "reconnecting", "first try failed, retry pending");
+        assert_eq!(mac_line_state(true, false, false), "connecting");
+        assert_eq!(mac_line_state(true, true, true), "connected");
+        assert_eq!(mac_line_state(false, false, true), "reconnecting");
+        assert_eq!(mac_line_state(true, false, true), "reconnecting", "new session, not up yet");
+        assert_eq!(mac_line_state(false, false, false), "reconnecting", "first try failed, retry pending");
     }
 
     #[test]
