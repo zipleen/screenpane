@@ -24,10 +24,11 @@ glibc=$(readelf -V "$BIN" | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
 
 OUT=dist/ScreenPane
 rm -rf dist
-mkdir -p "$OUT/bin" "$OUT/licenses"
+mkdir -p "$OUT/bin" "$OUT/licenses" "$OUT/assets/steam"
 strip -o "$OUT/bin/screenpane" "$BIN"
 cp tools/ScreenPane tools/package/launch.sh tools/package/README.txt "$OUT/"
 cp assets/icon.png "$OUT/"
+cp assets/steam/*.png "$OUT/assets/steam/"
 chmod 755 "$OUT/ScreenPane" "$OUT/launch.sh" "$OUT/bin/screenpane"
 
 # Licenses: ours, FFmpeg, OpenVR, and each Rust crate in the app.

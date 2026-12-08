@@ -7,10 +7,29 @@
 # SCREENPANE_APP and SCREENPANE_LOG_DIR change the binary and the log folder (for tests).
 # Steam's overlay library is preloaded into games; f1frame (native/launcher/F1Frame) unsets it for its XR app too.
 unset LD_PRELOAD
-# The package (tools/package.sh) has the app next to this script; tools/install-frame.sh builds it in ~/screenpane.
-APP="$(dirname "$(readlink -f "$0")")/bin/screenpane"
-[ -x "$APP" ] || APP="$HOME/screenpane/target/release/screenpane"
+# tools/install-frame.sh builds the app in target/ next to this script, the package (tools/package.sh) has it in bin/.
+# target/ first: an old bin/ in a build folder must not win.
+HERE="$(dirname "$(readlink -f "$0")")"
+for APP in "$HERE/target/release/screenpane" "$HERE/bin/screenpane" "$HOME/screenpane/target/release/screenpane"; do
+  [ -x "$APP" ] && break
+done
 APP="${SCREENPANE_APP:-$APP}"
+
+# Steam has no pictures for an app that is not from its store: put ours in its folder for custom artwork, one time.
+# Never over the user's own pictures. Steam shows them after it restarts. SteamGameId is the library entry: the upper
+# 32 bits are its app id.
+id=$(echo "${SteamGameId:-0}" | awk '{ printf "%.0f", int($1 / 4294967296) }')
+if [ "$id" -gt 0 ] && [ -d "$HERE/assets/steam" ]; then
+  for config in "$HOME"/.steam/steam/userdata/[1-9]*/config; do
+    [ -f "$config/shortcuts.vdf" ] || continue
+    mkdir -p "$config/grid"
+    for name in p wide _hero _logo; do
+      to="$config/grid/$id${name#wide}"
+      [ -e "$to.png" ] || [ -e "$to.jpg" ] || cp "$HERE/assets/steam/$name.png" "$to.png"
+    done
+  done
+fi
+
 LOG="${SCREENPANE_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/screenpane}"
 mkdir -p "$LOG"
 ls -1t "$LOG"/run-*.log 2>/dev/null | tail -n +10 | xargs -r rm -f
