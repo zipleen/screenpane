@@ -21,11 +21,11 @@ fn menu_draws_on_the_gpu() {
     let mut r = MenuRenderer::new(&gpu.vk, ash::vk::Format::R8G8B8A8_UNORM, false, (w, h), &[target.image()])
         .expect("menu renderer");
     let mut menu = Menu::new((w, h), 1.5);
-    let state = MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
+    let state = MenuState { status: "test".into(), curtain: Some(true), dual: false,
         dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
         arc_angle_deg: 62.5, cursor_scale: 2.0,
         scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false, mac_state: None, layouts: vec!["US"], layout: Some(0), connect: None, mic: Default::default(),
-        macs: Vec::new(), can_add_mac: false, keyboard_panel: false };
+        macs: Vec::new(), can_add_mac: false, keyboard_panel: false, curve: 0.0 };
     // Two frames: the first one uploads the font texture.
     for _ in 0..2 {
         let (_, mut f) = menu.frame(&state, None, false, 0.016);

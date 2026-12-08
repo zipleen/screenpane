@@ -203,6 +203,11 @@ impl HeldKeys {
         self.down.retain(|_, m| *m != mac);
     }
 
+    /// Takes all held keys as (keysym, Mac), so their key-ups can be sent (the screens were hidden).
+    pub fn take_all(&mut self) -> Vec<(u32, usize)> {
+        self.down.drain().collect()
+    }
+
     /// Forget all keys (no Macs).
     pub fn clear(&mut self) {
         self.down.clear();
@@ -394,6 +399,17 @@ mod tests {
         k.target(true, 3, 0);
         k.clear();
         assert_eq!(k.target(false, 3, 1), 1);
+    }
+
+    #[test]
+    fn take_all_gives_every_held_key_once() {
+        let mut k = HeldKeys::default();
+        k.target(true, 1, 0);
+        k.target(true, 2, 1);
+        let mut all = k.take_all();
+        all.sort();
+        assert_eq!(all, vec![(1, 0), (2, 1)]);
+        assert!(k.take_all().is_empty());
     }
 
     #[test]

@@ -75,9 +75,27 @@ pub struct Screen {
     /// part of the canvas below the lower one unused.
     pub u_range: (f32, f32),
     pub v_range: (f32, f32),
+    /// None: flat. Some: a piece of a vertical cylinder with this radius (metres). The middle of the screen is at
+    /// `center`, the axis is `radius` in front of it (toward the viewer), so the left and right edges come toward
+    /// the viewer. `width_m` is the length along the arc. `pitch` is not used for a curved screen.
+    pub curve_radius_m: Option<f32>,
 }
 
 impl Screen {
+    /// The radius used for a curved screen: never so small that the arc is more than 180 degrees.
+    pub fn radius(&self) -> Option<f32> {
+        let r = self.curve_radius_m.filter(|r| r.is_finite() && *r > 0.0)?;
+        Some(r.max(self.width_m / std::f32::consts::PI))
+    }
+
+    /// The yaw of the surface at the panel's own `u` (0..1): the cursor lies on the curve. Flat: `yaw`.
+    pub fn yaw_at(&self, u: f32) -> f32 {
+        match self.radius() {
+            Some(r) => self.yaw - (u - 0.5) * self.width_m / r,
+            None => self.yaw,
+        }
+    }
+
     /// The panel's orientation: leaned back by `pitch`, then turned by `yaw` about +Y.
     pub fn orientation(&self) -> Quat {
         let (sy, cy) = (self.yaw / 2.0).sin_cos();
@@ -88,6 +106,9 @@ impl Screen {
 
     /// Where the ray hits this panel: the point (in space) and the panel's own (u, v) in 0..1 (v grows down).
     pub fn hit_local(&self, ray: &Ray) -> Option<(Vec3, (f32, f32))> {
+        if let Some(r) = self.radius() {
+            return self.hit_curved(ray, r);
+        }
         let to_local = |v: Vec3| rotate_x(rotate_y(v, -self.yaw), self.pitch);
         let d = to_local(ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 }));
         let o = to_local(Vec3 { x: ray.position.x - self.center.x, y: ray.position.y - self.center.y,
@@ -110,8 +131,50 @@ impl Screen {
         Some((p, (u, v)))
     }
 
+    /// `hit_local` for a curved screen: the ray against the inside of the cylinder.
+    fn hit_curved(&self, ray: &Ray, r: f32) -> Option<(Vec3, (f32, f32))> {
+        let to_local = |v: Vec3| rotate_y(v, -self.yaw);
+        let dw = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        let d = to_local(dw);
+        let o = to_local(Vec3 { x: ray.position.x - self.center.x, y: ray.position.y - self.center.y,
+            z: ray.position.z - self.center.z });
+        // The axis is at local (0, _, r). Solve |(o.x + t d.x, o.z - r + t d.z)| = r for t.
+        let a = d.x * d.x + d.z * d.z;
+        if a < 1e-9 {
+            return None; // straight up or down
+        }
+        let oz = o.z - r;
+        let b = 2.0 * (o.x * d.x + oz * d.z);
+        let c = o.x * o.x + oz * oz - r * r;
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t = (-b + disc.sqrt()) / (2.0 * a); // the far wall: the inside of the cylinder
+        if t <= 0.0 {
+            return None;
+        }
+        let (px, py, pz) = (o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
+        let theta = px.atan2(r - pz);
+        let u = theta * r / self.width_m + 0.5;
+        let v = 0.5 - py / self.height_m;
+        if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
+            return None;
+        }
+        let p = Vec3 { x: ray.position.x + dw.x * t, y: ray.position.y + dw.y * t, z: ray.position.z + dw.z * t };
+        Some((p, (u, v)))
+    }
+
     /// The point in space for this panel's own (u, v), lifted `lift_m` toward the user.
     pub fn point(&self, (u, v): (f32, f32), lift_m: f32) -> Vec3 {
+        if let Some(r) = self.radius() {
+            let theta = (u - 0.5) * self.width_m / r;
+            let (s, c) = theta.sin_cos();
+            // The lift goes along the surface normal, toward the axis.
+            let local = rotate_y(Vec3 { x: r * s - lift_m * s, y: (0.5 - v) * self.height_m,
+                z: r - r * c + lift_m * c }, self.yaw);
+            return Vec3 { x: self.center.x + local.x, y: self.center.y + local.y, z: self.center.z + local.z };
+        }
         let local = rotate_y(rotate_x(Vec3 { x: (u - 0.5) * self.width_m, y: (0.5 - v) * self.height_m, z: lift_m },
             -self.pitch), self.yaw);
         Vec3 { x: self.center.x + local.x, y: self.center.y + local.y, z: self.center.z + local.z }
@@ -130,7 +193,7 @@ impl Surface {
     /// The whole canvas on one panel facing +Z, centred at `center`.
     pub fn single(center: Vec3, width_m: f32, height_m: f32, canvas: (u32, u32)) -> Self {
         Self { panels: vec![Screen { center, yaw: 0.0, pitch: 0.0, width_m, height_m, u_range: (0.0, 1.0),
-            v_range: (0.0, 1.0) }],
+            v_range: (0.0, 1.0), curve_radius_m: None }],
             canvas }
     }
 
@@ -162,6 +225,12 @@ impl Surface {
         Some((i, p.point((lu, lv), lift_m)))
     }
 
+    /// The yaw of panel `i`'s surface at canvas column `u` (for the cursor on a curved screen).
+    pub fn yaw_at(&self, i: usize, u: f32) -> f32 {
+        let Some(p) = self.panels.get(i) else { return 0.0 };
+        p.yaw_at((u - p.u_range.0) / (p.u_range.1 - p.u_range.0).max(1e-6))
+    }
+
     /// Canvas pixel for (u, v).
     pub fn pixel(&self, (u, v): (f32, f32)) -> (u16, u16) {
         let (w, h) = self.canvas;
@@ -188,8 +257,12 @@ pub struct Layout {
     pub gap_m: f32,
     /// None: the panels are on an arc around the user, each facing them, the arc's middle at `yaw`. Some:
     /// the first panel faces the user at `yaw`, and each next one is joined at the right edge of the one before,
-    /// turned toward the user by this angle (degrees; 0 is flat, 90 a right angle).
+    /// turned toward the user by this angle (degrees; 0 is flat, 90 a right angle). Curved screens turn at least as
+    /// much as their curve, so the joint never bends away from the user.
     pub side_angle_deg: Option<f32>,
+    /// How much the screens curve, 0.0 (flat) to 1.0 (a circle around the user): the radius is
+    /// `distance_m / curve`.
+    pub curve: f32,
 }
 
 impl Layout {
@@ -213,9 +286,35 @@ impl Layout {
     pub const MAX_WIDTH_M: f32 = 8.0;
     pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
 
+    /// The cylinder radius of each screen, or None when flat.
+    pub fn curve_radius(&self) -> Option<f32> {
+        let c = if self.curve.is_finite() { self.curve.clamp(0.0, 1.0) } else { 0.0 };
+        if c < 0.01 {
+            return None;
+        }
+        let w = self.width_m / self.panels.max(1) as f32;
+        Some((self.distance_m / c).max(w / std::f32::consts::PI))
+    }
+
+    /// The angle from the middle of a panel to its edge, seen from the origin, radians.
+    fn half_angle(&self, w: f32) -> f32 {
+        match self.curve_radius() {
+            None => (w / 2.0 / self.distance_m).atan(),
+            Some(r) => {
+                // The edge is at (r sin p, r (1 - cos p)) from the middle, p = w / 2r; the viewer is `distance_m` away.
+                let p = w / 2.0 / r;
+                (r * p.sin()).atan2(self.distance_m - r * (1.0 - p.cos()))
+            }
+        }
+    }
+
     /// The angle between two neighbour panels on the arc (no `side_angle_deg`), degrees.
     pub fn arc_angle_deg(&self) -> f32 {
         let w = self.width_m / self.panels.max(1) as f32;
+        if self.curve_radius().is_some() {
+            // Curved: the edges are `gap_m` apart along the curve.
+            return (2.0 * self.half_angle(w) + self.gap_m / self.distance_m).to_degrees();
+        }
         (2.0 * ((w + self.gap_m) / 2.0 / self.distance_m).atan()).to_degrees()
     }
 
@@ -223,7 +322,7 @@ impl Layout {
     pub fn left_edge(&self) -> f32 {
         let n = self.panels.max(1) as f32;
         let w = self.width_m / n;
-        let half = (w / 2.0 / self.distance_m).atan();
+        let half = self.half_angle(w);
         match self.side_angle_deg {
             Some(_) => half,
             None => self.arc_angle_deg().to_radians() * (n - 1.0) / 2.0 + half,
@@ -244,17 +343,27 @@ impl Layout {
                 }).collect()
             }
             Some(deg) => {
-                let bend = deg.clamp(0.0, Self::MAX_SIDE_ANGLE_DEG).to_radians();
-                let along = |c: Vec3, yaw: f32, d: f32| {
-                    let o = rotate_y(Vec3 { x: d, y: 0.0, z: 0.0 }, yaw);
+                let add = |c: Vec3, yaw: f32, x: f32, z: f32| {
+                    let o = rotate_y(Vec3 { x, y: 0.0, z }, yaw);
                     Vec3 { x: c.x + o.x, y: c.y, z: c.z + o.z }
                 };
+                // A panel's right edge from its middle (sideways, toward the user) and the surface's turn there.
+                let (ex, ez, turn) = match self.curve_radius() {
+                    None => (w / 2.0, 0.0, 0.0),
+                    Some(r) => {
+                        let t = w / 2.0 / r;
+                        (r * t.sin(), r * (1.0 - t.cos()), t)
+                    }
+                };
+                let bend = deg.clamp(0.0, Self::MAX_SIDE_ANGLE_DEG).to_radians().max(2.0 * turn);
                 let mut out = vec![(ahead(self.yaw), self.yaw)];
                 for _ in 1..n {
                     let (c, yaw) = out[out.len() - 1];
-                    let edge = along(c, yaw, w / 2.0 + self.gap_m / 2.0);
                     let next = yaw - bend;
-                    out.push((along(edge, next, self.gap_m / 2.0 + w / 2.0), next));
+                    // The right edge, half the gap along each surface, then from the next panel's left edge to its middle.
+                    let joint = add(add(c, yaw, ex, ez), yaw - turn, self.gap_m / 2.0, 0.0);
+                    let left = add(joint, next + turn, self.gap_m / 2.0, 0.0);
+                    out.push((add(left, next, ex, -ez), next));
                 }
                 out
             }
@@ -266,9 +375,11 @@ impl Layout {
         let n = self.panels.max(1);
         let w = self.width_m / n as f32;
         let h = self.width_m * canvas.1 as f32 / canvas.0.max(1) as f32;
+        let radius = self.curve_radius();
         let panels = self.poses(w).into_iter().enumerate().map(|(i, (c, yaw))| {
             Screen { center: Vec3 { x: c.x, y: self.height_m, z: c.z }, yaw, pitch: 0.0, width_m: w, height_m: h,
-                u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32), v_range: (0.0, 1.0) }
+                u_range: (i as f32 / n as f32, (i + 1) as f32 / n as f32), v_range: (0.0, 1.0),
+                curve_radius_m: radius }
         }).collect();
         Surface { panels, canvas }
     }
@@ -297,6 +408,8 @@ impl Layout {
 #[derive(Debug, Default)]
 pub struct Mover {
     grab: Option<Grab>,
+    /// Steadies the screens while held: (yaw, height / ray length), radians.
+    steady: Option<OneEuro>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +447,9 @@ impl Mover {
             self.grab = None;
         }
         if self.grab.is_none() {
+            self.steady = None;
+        }
+        if self.grab.is_none() {
             for (i, h) in hands.iter().enumerate() {
                 if h.squeeze >= GRIP_ON
                     && let Some(ray) = h.ray
@@ -360,13 +476,15 @@ impl Mover {
             return *layout != before;
         }
         let stick = |v: f32| if v.abs() > STICK_DEAD { (v.abs() - STICK_DEAD) / (1.0 - STICK_DEAD) * v.signum() } else { 0.0 };
-        let push = stick(hand.scroll) * PUSH_M_PER_S * dt;
+        // One thing at a time: the stick's bigger direction counts.
+        let (sx, sy) = if hand.stick_x.abs() > hand.scroll.abs() { (hand.stick_x, 0.0) } else { (0.0, hand.scroll) };
+        let push = stick(sy) * PUSH_M_PER_S * dt;
         if push != 0.0 {
             let d = (layout.distance_m + push).clamp(Layout::MIN_DISTANCE_M, Layout::MAX_DISTANCE_M);
             g.ray_m = (g.ray_m + d - layout.distance_m).max(0.1);
             layout.distance_m = d;
         }
-        let grow = stick(hand.stick_x) * GROW_PER_S * dt;
+        let grow = stick(sx) * GROW_PER_S * dt;
         if grow != 0.0 {
             layout.width_m = (layout.width_m * (1.0 + grow)).clamp(Layout::MIN_WIDTH_M, Layout::MAX_WIDTH_M);
         }
@@ -374,8 +492,15 @@ impl Mover {
             let dir = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
             let t = Vec3 { x: ray.position.x + dir.x * g.ray_m, y: ray.position.y + dir.y * g.ray_m,
                 z: ray.position.z + dir.z * g.ray_m };
-            layout.yaw = (-t.x).atan2(-t.z) + g.dyaw;
-            layout.height_m = t.y + g.dy;
+            // The yaw near the last one, so the filter never sees a jump of a full turn.
+            let tau = std::f32::consts::TAU;
+            let mut yaw = (-t.x).atan2(-t.z) + g.dyaw;
+            if let Some(s) = &self.steady {
+                yaw += ((s.pos.0 - yaw) / tau).round() * tau;
+            }
+            let (yaw, height) = OneEuro::step(&mut self.steady, &STEADY, (yaw, (t.y + g.dy) / g.ray_m), 1.0, dt);
+            layout.yaw = yaw;
+            layout.height_m = height * g.ray_m;
         }
         self.grab = Some(g);
         *layout != before
@@ -403,6 +528,8 @@ pub struct Hand {
     pub squeeze: f32,
     /// The menu button.
     pub menu: bool,
+    /// The keyboard button (shows or hides the keyboard).
+    pub keyboard: bool,
 }
 
 /// A pointer event for the Mac: Apple button mask and canvas pixel.
@@ -419,11 +546,15 @@ pub struct PointerEvent {
 pub struct OneEuroConfig {
     /// Cutoff frequency at rest, Hz. Lower: steadier, but more lag on slow moves.
     pub min_cutoff_hz: f32,
-    /// How much the cutoff grows with speed, per m/s on the screen. Higher: less lag on fast moves.
+    /// How much the cutoff grows with speed, per rad/s seen from the hand. Higher: less lag on fast moves.
     pub beta: f32,
     /// Cutoff for the speed estimate, Hz.
     pub d_cutoff_hz: f32,
 }
+
+/// The steadying of the pointer and of a held screen. Found with a simulation of a 9 Hz tremor, a quick flick and a
+/// slow move; the user likes it in the headset (2026-12-08).
+const STEADY: OneEuroConfig = OneEuroConfig { min_cutoff_hz: 0.7, beta: 35.0, d_cutoff_hz: 1.0 };
 
 /// Tuning.
 #[derive(Clone, Copy, Debug)]
@@ -440,9 +571,11 @@ pub struct PointerConfig {
     pub freeze_at: f32,
     /// A freeze puts the pointer where it was this long ago (before the hand started to move with the finger).
     pub lookback_s: f32,
-    /// A frozen pointer follows the ray again when the ray is this far from the frozen point, in metres on the
-    /// screen. With a button held this starts a drag.
-    pub unfreeze_m: f32,
+    /// Trigger part pulled, no button down yet: the pointer follows the ray again when the ray is this far from the
+    /// frozen point (radians, seen from the hand: the same hand movement at every distance).
+    pub unfreeze_rad: f32,
+    /// The same with a button held, or just after a release: this starts a drag.
+    pub drag_rad: f32,
     /// After a release the pointer stays frozen this long, so a second click lands on the same point.
     pub hold_after_release_s: f32,
 }
@@ -453,10 +586,11 @@ impl Default for PointerConfig {
         Self {
             dead_zone: 0.2,
             scroll_clicks_per_s: 60.0,
-            filter: Some(OneEuroConfig { min_cutoff_hz: 1.0, beta: 4.0, d_cutoff_hz: 1.0 }),
+            filter: Some(STEADY),
             freeze_at: 0.15,
             lookback_s: 0.1,
-            unfreeze_m: 0.03,
+            unfreeze_rad: 0.035,
+            drag_rad: 0.022,
             hold_after_release_s: 0.3,
         }
     }
@@ -465,16 +599,19 @@ impl Default for PointerConfig {
 impl PointerConfig {
     /// No filter and no freezing: events go exactly where the ray points (for tests and debugging).
     pub fn raw() -> Self {
-        Self { filter: None, freeze_at: 2.0, lookback_s: 0.0, unfreeze_m: 0.0, hold_after_release_s: 0.0,
+        Self { filter: None, freeze_at: 2.0, lookback_s: 0.0, unfreeze_rad: 0.0, drag_rad: 0.0, hold_after_release_s: 0.0,
             ..Default::default() }
     }
 }
 
-/// One Euro filter state for a 2D point (metres on the screen).
+/// One Euro filter state for a 2D point.
 #[derive(Clone, Copy, Debug)]
 struct OneEuro {
+    /// The last point that came in, and the filtered one.
+    raw: (f32, f32),
     pos: (f32, f32),
-    speed: f32,
+    /// Filtered velocity. It has a direction, so a tremor (back and forth) averages out.
+    vel: (f32, f32),
 }
 
 impl OneEuro {
@@ -483,18 +620,20 @@ impl OneEuro {
         1.0 / (1.0 + tau / dt)
     }
 
-    fn step(state: &mut Option<Self>, cfg: &OneEuroConfig, x: (f32, f32), dt: f32) -> (f32, f32) {
+    /// `scale`: radians per unit of `x` (a point on a screen in metres: 1 / distance).
+    fn step(state: &mut Option<Self>, cfg: &OneEuroConfig, x: (f32, f32), scale: f32, dt: f32) -> (f32, f32) {
         let Some(s) = state.as_mut() else {
-            *state = Some(Self { pos: x, speed: 0.0 });
+            *state = Some(Self { raw: x, pos: x, vel: (0.0, 0.0) });
             return x;
         };
         if dt <= 0.0 {
             return s.pos;
         }
-        let raw_speed = ((x.0 - s.pos.0).powi(2) + (x.1 - s.pos.1).powi(2)).sqrt() / dt;
         let ad = Self::alpha(cfg.d_cutoff_hz, dt);
-        s.speed += ad * (raw_speed - s.speed);
-        let a = Self::alpha(cfg.min_cutoff_hz + cfg.beta * s.speed, dt);
+        s.vel.0 += ad * ((x.0 - s.raw.0) / dt - s.vel.0);
+        s.vel.1 += ad * ((x.1 - s.raw.1) / dt - s.vel.1);
+        s.raw = x;
+        let a = Self::alpha(cfg.min_cutoff_hz + cfg.beta * s.vel.0.hypot(s.vel.1) * scale, dt);
         s.pos = (s.pos.0 + a * (x.0 - s.pos.0), s.pos.1 + a * (x.1 - s.pos.1));
         s.pos
     }
@@ -520,6 +659,9 @@ pub struct Pointer {
     frozen: Option<(f32, f32)>,
     /// After a release: the freeze ends at this time.
     frozen_until: Option<f32>,
+    /// This pull of the trigger already froze the pointer once. A finger that rests on the trigger must not freeze
+    /// it again and again: the trigger has to be let go first.
+    pull_used: bool,
     /// Last position the controller itself sent.
     own: Option<(u16, u16)>,
     /// Something else (the mouse) moved the pointer: the controller takes it back only when it moves.
@@ -549,13 +691,18 @@ impl Pointer {
     pub fn update(&mut self, screen: &Surface, hand: &Hand, dt: f32) -> Vec<PointerEvent> {
         let mut out = Vec::new();
         self.time += dt.max(0.0);
-        let hit = hand.ray.as_ref().and_then(|r| screen.hit(r));
+        let hit_at = hand.ray.as_ref().and_then(|r| Some((r.position, screen.hit_point(r)?)));
+        let hit = hit_at.map(|(_, (_, _, uv))| uv);
+        // Metres from the hand to the screen: angles are seen from the hand.
+        let reach = hit_at.map_or(1.0, |(o, (p, _, _))| {
+            ((p.x - o.x).powi(2) + (p.y - o.y).powi(2) + (p.z - o.z).powi(2)).sqrt().max(0.1)
+        });
         let (w, h) = screen.size_m();
         let filtered = match hit {
             Some((u, v)) => {
                 let p = match &self.cfg.filter {
                     Some(f) => {
-                        let m = OneEuro::step(&mut self.filter, f, (u * w, v * h), dt);
+                        let m = OneEuro::step(&mut self.filter, f, (u * w, v * h), 1.0 / reach, dt);
                         (m.0 / w, m.1 / h)
                     }
                     None => (u, v),
@@ -581,14 +728,21 @@ impl Pointer {
             self.frozen_until = None;
         }
         // The finger starts to pull the trigger: hold the pointer where it was just before.
-        if !held && pulling && self.frozen.is_none()
+        if !pulling {
+            self.pull_used = false;
+        }
+        if !held && pulling && !self.pull_used
             && let Some(f) = filtered
         {
-            self.frozen = Some(self.looked_back(f));
+            self.pull_used = true;
+            if self.frozen.is_none() {
+                self.frozen = Some(self.looked_back(f));
+            }
         }
         // The ray moved far from the frozen point: follow it again (a drag, if a button is held).
+        let limit = if held || self.frozen_until.is_some() { self.cfg.drag_rad } else { self.cfg.unfreeze_rad };
         if let (Some(fz), Some(f)) = (self.frozen, filtered)
-            && ((f.0 - fz.0) * w).hypot((f.1 - fz.1) * h) > self.cfg.unfreeze_m
+            && ((f.0 - fz.0) * w).hypot((f.1 - fz.1) * h) > limit * reach
         {
             self.frozen = None;
             self.frozen_until = None;
@@ -603,6 +757,9 @@ impl Pointer {
         } else {
             0
         };
+        if want & !self.buttons != 0 {
+            self.frozen_until = None; // a second click: hold the pointer as long as the button is down
+        }
         if want & !self.buttons != 0 && self.frozen.is_none()
             && let Some(f) = filtered
         {
@@ -756,7 +913,7 @@ mod tests {
     fn a_leaned_back_panel_is_hit_where_point_says() {
         // A keyboard on a desk: below and in front, its top edge leaning back by 30 degrees.
         let p = Screen { center: Vec3 { x: 0.1, y: -0.5, z: -0.6 }, yaw: 0.3, pitch: 30f32.to_radians(), width_m: 0.6,
-            height_m: 0.3, u_range: (0.0, 1.0), v_range: (0.0, 1.0) };
+            height_m: 0.3, u_range: (0.0, 1.0), v_range: (0.0, 1.0), curve_radius_m: None };
         for uv in [(0.5, 0.5), (0.1, 0.2), (0.9, 0.8)] {
             let target = p.point(uv, 0.0);
             let from = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
@@ -916,6 +1073,51 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_resting_on_the_trigger_does_not_hold_the_pointer_back() {
+        let s = screen();
+        let mut p = Pointer::new(PointerConfig { filter: None, ..Default::default() });
+        for _ in 0..20 {
+            p.update(&s, &aim(0.0, 0.0), DT);
+        }
+        // The trigger rests at 0.3. The hand moves 20 cm: after the first freeze the pointer follows every frame.
+        let mut last = 1920;
+        for k in 1..=40 {
+            let x = 0.005 * k as f32;
+            p.update(&s, &aim(x, 0.3), DT);
+            let now = p.position().unwrap().0;
+            assert!(now >= last, "the pointer never jumps back: {now} after {last}");
+            if x > 0.06 {
+                assert!((now as f32 - (1920.0 + x / 1.6 * 3840.0)).abs() < 2.0, "follows at {x} m: {now}");
+            }
+            last = now;
+        }
+        // A click from there still lands where the hand was just before.
+        for _ in 0..20 {
+            p.update(&s, &aim(0.2, 0.3), DT);
+        }
+        let ev = p.update(&s, &aim(0.21, 1.0), DT);
+        assert_eq!(ev, vec![PointerEvent { buttons: BTN_LEFT, x: 2400, y: 1080 }]);
+    }
+
+    #[test]
+    fn the_hand_may_move_as_much_far_away_as_near() {
+        // The same hand turn while the finger pulls (1.5 degrees) on a screen at 0.8 m and one at 3 m.
+        for d in [0.8, 3.0] {
+            let s = Surface::single(Vec3 { x: 0.0, y: 0.0, z: -d }, 1.6, 0.9, (3840, 2160));
+            let mut p = Pointer::new(PointerConfig { filter: None, ..Default::default() });
+            let hand = |deg: f32, v: f32| Hand { ray: Some(Ray { position: Vec3::default(), orientation: yaw(deg) }),
+                select: v >= 0.7, select_value: v, ..Default::default() };
+            for _ in 0..20 {
+                p.update(&s, &hand(0.0, 0.0), DT);
+            }
+            p.update(&s, &hand(0.5, 0.3), DT);
+            p.update(&s, &hand(1.5, 0.6), DT);
+            let ev = p.update(&s, &hand(1.2, 0.8), DT);
+            assert_eq!(ev, vec![PointerEvent { buttons: BTN_LEFT, x: 1920, y: 1080 }], "at {d} m");
+        }
+    }
+
+    #[test]
     fn second_click_soon_after_lands_on_the_same_point() {
         let s = screen();
         let mut p = Pointer::new(PointerConfig { filter: None, ..Default::default() });
@@ -1020,7 +1222,141 @@ mod tests {
 
     fn layout(panels: u32) -> Layout {
         Layout { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8 * panels as f32, panels, gap_m: 0.02,
-            side_angle_deg: None }
+            side_angle_deg: None, curve: 0.0 }
+    }
+
+    fn ray_at(from: Vec3, to: Vec3) -> Ray {
+        let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
+        let flat = (dx * dx + dz * dz).sqrt();
+        let (yaw, down) = ((-dx).atan2(-dz), dy.atan2(flat));
+        let (sy, cy) = (yaw / 2.0).sin_cos();
+        let (sx, cx) = (down / 2.0).sin_cos();
+        Ray { position: from, orientation: Quat { x: cy * sx, y: sy * cx, z: -sy * sx, w: cy * cx } }
+    }
+
+    fn curved(r: f32) -> Screen {
+        Screen { center: Vec3 { x: 0.2, y: 0.1, z: -1.5 }, yaw: 0.0, pitch: 0.0, width_m: 1.8, height_m: 1.0,
+            u_range: (0.0, 1.0), v_range: (0.0, 1.0), curve_radius_m: Some(r) }
+    }
+
+    #[test]
+    fn curved_hits_centre_and_edges() {
+        let s = curved(1.5);
+        let o = Vec3 { x: 0.2, y: 0.1, z: -1.5 + 1.5 }; // on the axis: sees the screen at a constant distance
+        let at = |u: f32, v: f32| s.hit_local(&ray_at(o, s.point((u, v), 0.0))).map(|(_, uv)| uv);
+        for (u, v) in [(0.5, 0.5), (0.02, 0.5), (0.98, 0.5), (0.1, 0.1), (0.9, 0.9)] {
+            let (hu, hv) = at(u, v).expect("hit");
+            assert!((hu - u).abs() < 1e-3 && (hv - v).abs() < 1e-3, "{u},{v} -> {hu},{hv}");
+        }
+        // The middle is at `center`, the edges are nearer to the viewer.
+        let m = s.point((0.5, 0.5), 0.0);
+        assert!((m.x - 0.2).abs() < 1e-5 && (m.z + 1.5).abs() < 1e-5);
+        assert!(s.point((0.0, 0.5), 0.0).z > m.z && s.point((1.0, 0.5), 0.0).z > m.z);
+    }
+
+    #[test]
+    fn curved_point_and_hit_agree_from_off_axis() {
+        let s = curved(2.0);
+        let from = Vec3 { x: -0.3, y: 0.4, z: -0.2 };
+        for uv in [(0.5, 0.5), (0.05, 0.3), (0.95, 0.7)] {
+            let lifted = s.point(uv, 0.0);
+            let (p, (u, v)) = s.hit_local(&ray_at(from, lifted)).expect("hit");
+            assert!((u - uv.0).abs() < 1e-3 && (v - uv.1).abs() < 1e-3);
+            assert!((p.x - lifted.x).abs() < 1e-3 && (p.z - lifted.z).abs() < 1e-3);
+        }
+        // A lift of 1 cm moves the point 1 cm toward the axis.
+        let (a, b) = (s.point((0.1, 0.5), 0.0), s.point((0.1, 0.5), 0.01));
+        let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
+        assert!((d - 0.01).abs() < 1e-5);
+    }
+
+    #[test]
+    fn huge_radius_is_flat() {
+        let (c, f) = (curved(1e5), Screen { curve_radius_m: None, ..curved(1.0) });
+        let from = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        for uv in [(0.5, 0.5), (0.2, 0.3), (0.9, 0.8)] {
+            let (pc, pf) = (c.point(uv, 0.0), f.point(uv, 0.0));
+            assert!((pc.x - pf.x).abs() < 2e-3 && (pc.z - pf.z).abs() < 2e-3);
+            let (_, a) = c.hit_local(&ray_at(from, pf)).unwrap();
+            let (_, b) = f.hit_local(&ray_at(from, pf)).unwrap();
+            assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn curved_miss_is_none() {
+        let s = curved(1.5);
+        let o = Vec3 { x: 0.2, y: 0.1, z: 0.0 };
+        let right = ray_at(o, Vec3 { x: 3.0, y: 0.1, z: -1.5 }); // far to the right of the edge
+        let up = ray_at(o, Vec3 { x: 0.2, y: 3.0, z: -1.5 });
+        let back = ray_at(o, Vec3 { x: 0.2, y: 0.1, z: 1.5 });
+        assert!(s.hit_local(&right).is_none() && s.hit_local(&up).is_none() && s.hit_local(&back).is_none());
+    }
+
+    #[test]
+    fn arc_is_never_more_than_180_degrees_and_yaw_follows_the_surface() {
+        let s = curved(0.1); // too small: raised to width / PI
+        assert!((s.radius().unwrap() - 1.8 / std::f32::consts::PI).abs() < 1e-6);
+        assert!((s.yaw_at(0.0) - s.yaw_at(1.0) - std::f32::consts::PI).abs() < 1e-4);
+        assert!((s.yaw_at(0.5) - s.yaw).abs() < 1e-6);
+        assert_eq!(Screen { curve_radius_m: None, ..s }.yaw_at(0.0), 0.0);
+    }
+
+    #[test]
+    fn two_screens_with_full_curve_meet_with_only_the_gap() {
+        let mut l = layout(2);
+        l.curve = 1.0;
+        let s = l.surface((3840, 1080));
+        let r = s.panels[0].radius().unwrap();
+        assert!((r - 1.5).abs() < 1e-4, "a circle around the user");
+        // Right edge of the left screen and left edge of the right screen.
+        let a = s.panels[0].point((1.0, 0.5), 0.0);
+        let b = s.panels[1].point((0.0, 0.5), 0.0);
+        let gap = ((a.x - b.x).powi(2) + (a.z - b.z).powi(2)).sqrt();
+        // Both edges are on the circle round the origin, 2 cm of arc apart (the chord is a little shorter).
+        assert!((gap - 0.02).abs() < 1e-4, "gap {gap}");
+        for p in [a, b] {
+            assert!(((p.x * p.x + p.z * p.z).sqrt() - 1.5).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn two_curved_screens_with_an_angle_meet_with_only_the_gap() {
+        for curve in [0.5, 1.0] {
+            for side in [0.0, 40.0, 70.0, 90.0] {
+                let mut l = layout(2);
+                (l.curve, l.side_angle_deg) = (curve, Some(side));
+                let s = l.surface((7680, 2160));
+                let a = s.panels[0].point((1.0, 0.5), 0.0);
+                let b = s.panels[1].point((0.0, 0.5), 0.0);
+                let gap = ((a.x - b.x).powi(2) + (a.z - b.z).powi(2)).sqrt();
+                assert!(gap > 0.013 && gap < 0.0201, "curve {curve}, {side} degrees: gap {gap}");
+                // No part of the second screen is in front of or behind the first one, seen from the user.
+                let angle = |p: Vec3| (-p.x).atan2(-p.z);
+                let edge = angle(a);
+                for k in 1..=20 {
+                    let p = s.panels[1].point((k as f32 / 20.0, 0.5), 0.0);
+                    assert!(angle(p) < edge || p.z > 0.0, "curve {curve}, {side} degrees, at {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_screen_does_not_shake_with_the_hand() {
+        let mut l = layout(1);
+        let mut m = Mover::default();
+        let s = l.surface((3840, 2160));
+        let (mut min, mut max) = (f32::MAX, f32::MIN);
+        for k in 0..144 {
+            // A 9 Hz tremor of +-0.2 degrees.
+            let a = 0.2 * (k as f32 * DT * 9.0 * std::f32::consts::TAU).sin();
+            m.update(&mut l, &s, &[Hand::default(), grip(ray_yaw(a), 1.0)], None, DT);
+            if k > 36 {
+                (min, max) = (min.min(deg(l.yaw)), max.max(deg(l.yaw)));
+            }
+        }
+        assert!(max - min < 0.1, "0.4 degrees of tremor became {}", max - min);
     }
 
     fn ray_yaw(deg: f32) -> Ray {
@@ -1142,7 +1478,9 @@ mod tests {
         let s = l.surface((3840, 2160));
         assert!(!m.update(&mut l, &s, &[idle, grip(ray_yaw(0.0), 1.0)], None, DT));
         assert_eq!(m.grabbing(), Some(1));
-        assert!(m.update(&mut l, &s, &[idle, grip(ray_yaw(20.0), 1.0)], None, DT));
+        for _ in 0..72 {
+            m.update(&mut l, &s, &[idle, grip(ray_yaw(20.0), 1.0)], None, DT);
+        }
         assert!((deg(l.yaw) - 20.0).abs() < 0.1, "yaw {}", deg(l.yaw));
         assert!((l.distance_m - 1.5).abs() < 1e-5, "distance kept");
         // Let go: no more changes.

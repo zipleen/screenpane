@@ -2,7 +2,7 @@
 
 Goal: an app that is easy to install on the Steam Frame and gives Apple High Performance screen sharing in XR,
 like visionOS Mac Virtual Display. Base: pippin (ADR 0003). Layout: ADR 0002.
-It is a **Frame-native XR app** (OpenXR on SteamVR, started from the Frame's library), not a Linux desktop window
+It is a **Frame-native XR app** (a SteamVR overlay since ADR 0012, before that OpenXR; started from the Frame's library), not a Linux desktop window
 (user, 2026-11-23: "I would not like this to run on the linux desktop - it has to be a frame native app").
 
 ## M0 — workspace (done 2026-11-23)

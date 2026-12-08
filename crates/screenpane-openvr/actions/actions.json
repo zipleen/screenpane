@@ -1,0 +1,33 @@
+{
+	"default_bindings": [
+		{ "controller_type": "frame_controller", "binding_url": "bindings_frame_controller.json" },
+		{ "controller_type": "oculus_touch", "binding_url": "bindings_oculus_touch.json" },
+		{ "controller_type": "knuckles", "binding_url": "bindings_knuckles.json" }
+	],
+	"actions": [
+		{ "name": "/actions/screenpane/in/aim", "type": "pose" },
+		{ "name": "/actions/screenpane/in/click", "type": "boolean" },
+		{ "name": "/actions/screenpane/in/click_value", "type": "vector1" },
+		{ "name": "/actions/screenpane/in/right_click", "type": "boolean" },
+		{ "name": "/actions/screenpane/in/scroll", "type": "vector2" },
+		{ "name": "/actions/screenpane/in/grip", "type": "vector1" },
+		{ "name": "/actions/screenpane/in/recentre", "type": "boolean" },
+		{ "name": "/actions/screenpane/in/menu", "type": "boolean" },
+		{ "name": "/actions/screenpane/in/keyboard", "type": "boolean" }
+	],
+	"localization": [
+		{
+			"language_tag": "en_US",
+			"/actions/screenpane": "ScreenPane",
+			"/actions/screenpane/in/aim": "Aim",
+			"/actions/screenpane/in/click": "Click",
+			"/actions/screenpane/in/click_value": "Click pressure",
+			"/actions/screenpane/in/right_click": "Right click",
+			"/actions/screenpane/in/scroll": "Scroll",
+			"/actions/screenpane/in/grip": "Move the screen",
+			"/actions/screenpane/in/recentre": "Recentre",
+			"/actions/screenpane/in/menu": "Menu",
+			"/actions/screenpane/in/keyboard": "Keyboard"
+		}
+	]
+}

@@ -6,9 +6,9 @@ members = [
     "crates/screenpane-hid",
     "crates/screenpane-input",
     "crates/screenpane-mic",
+    "crates/screenpane-openvr",
     "crates/screenpane-render",
     "crates/screenpane-ui",
-    "crates/screenpane-xr",
     "apps/screenpane",
 ]
 exclude = ["vendor/pippin"]

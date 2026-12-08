@@ -7,6 +7,7 @@
 //! PIN), the profile editor (the Mac, and the options kept with it), and the app settings. During a session: tabs
 //! Screens, Mac, Mic and App. Every choice has a line of help under it.
 
+pub mod dashboard;
 pub mod keyboard;
 pub mod stats;
 
@@ -17,7 +18,6 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 pub struct MenuState {
     /// One line about the connection (host, pictures per second).
     pub status: String,
-    pub passthrough: bool,
     /// Curtain of a shared session; None when it does not apply (a separate session, or clips).
     pub curtain: Option<bool>,
     pub dual: bool,
@@ -30,6 +30,8 @@ pub struct MenuState {
     /// the arc's angle, shown while on the arc.
     pub side_angle_deg: Option<f32>,
     pub arc_angle_deg: f32,
+    /// How much the screens curve, 0 (flat) to 1 (a circle around the user).
+    pub curve: f32,
     /// Size of the pointer (the Mac's cursor), 1 = its own size.
     pub cursor_scale: f32,
     /// The stats panel is shown.
@@ -252,7 +254,6 @@ impl Field {
 /// What the user chose.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    Passthrough(bool),
     Curtain(bool),
     Dual(bool),
     DynamicResolution(bool),
@@ -261,6 +262,8 @@ pub enum Action {
     Height(f32),
     /// The second screen's angle to the first (degrees), or None for the arc. Before a session: the profile's.
     SideAngle(Option<f32>),
+    /// How much the screens curve: 0 (flat), 0.5 (slight) or 1 (around me).
+    Curve(f32),
     CursorScale(f32),
     StatsPanel(bool),
     DebugLog(bool),
@@ -656,6 +659,20 @@ fn side_angle(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, a
     });
 }
 
+/// The curve of the screens: Flat, Slight, Around me.
+fn curve_choice(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, curve: f32) {
+    ui.horizontal(|ui| {
+        ui.add_sized([200.0, 36.0], egui::Label::new("Curve"));
+        for (name, value) in [("Flat", 0.0), ("Slight", 0.5), ("Around me", 1.0)] {
+            // The choice nearest to the saved value is the chosen one.
+            let chosen = [0.0f32, 0.5, 1.0].iter().all(|o| (value - curve).abs() <= (o - curve).abs());
+            if button(ui, rects, &format!("Curve: {name}"), name, chosen, Some([130.0, 36.0])) && !chosen {
+                actions.push(Action::Curve(value));
+            }
+        }
+    });
+}
+
 /// The keyboard layouts as a grid of buttons.
 fn layout_grid(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mut Vec<Action>) {
     for row in s.layouts.chunks(4).enumerate() {
@@ -677,6 +694,9 @@ fn bottom_bar(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, l
     // (The ui's own max_rect grows when a widget is too wide, so the page rect is kept in the context.)
     let page = ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::new("page_rect"))).unwrap_or(ui.max_rect());
     let strip = Rect::from_min_max(Pos2::new(page.left(), page.bottom() - 42.0), page.max);
+    // Where the page's content ends (for the tests: it must not run into the bar).
+    rects.insert("content end".into(), Rect::from_min_size(Pos2::new(page.left(), ui.min_rect().bottom()), egui::Vec2::ZERO));
+    rects.insert("bar".into(), strip);
     ui.painter().hline(page.x_range(), strip.top() - 5.0, ui.visuals().widgets.noninteractive.bg_stroke);
     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| left(ui, rects, actions));
@@ -803,7 +823,8 @@ fn draw_screens(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rec
             let mut v = value;
             let r = ui.add(egui::Slider::new(&mut v, range.0..=range.1).suffix(" m").fixed_decimals(2));
             rects.insert(name.to_owned(), r.rect);
-            if r.changed() {
+            // The slider also "changes" a value when it rounds it to 2 decimals for display: not the user.
+            if r.changed() && (v - value).abs() > 0.0051 {
                 actions.push(make(v));
             }
             if let Some([less, more]) = steps {
@@ -819,6 +840,7 @@ fn draw_screens(ui: &mut egui::Ui, s: &MenuState, actions: &mut Vec<Action>, rec
     slider(ui, "Size", s.width_m, WIDTH_M, Some(["Smaller", "Bigger"]), Action::Width);
     slider(ui, "Distance", s.distance_m, DISTANCE_M, Some(["Closer", "Farther"]), Action::Distance);
     slider(ui, "Height", s.height_m, HEIGHT_M, None, Action::Height);
+    curve_choice(ui, rects, actions, s.curve);
     ui.horizontal(|ui| {
         ui.add_sized([200.0, 36.0], egui::Label::new(""));
         if button(ui, rects, "Recentre", "Put in front of me", false, Some([240.0, 40.0])) {
@@ -841,10 +863,6 @@ fn draw_app(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Ve
     ui.add_space(4.0);
     match st.app_tab {
         AppTab::View => {
-            if let Some(v) = choice(ui, rects, "Background", ["Room", "Black"], s.passthrough,
-                "Room: you see your room around the screens (the cameras).") {
-                actions.push(Action::Passthrough(v));
-            }
             let c = s.cursor_scale;
             let (less, more) = stepper(ui, rects, "Mac pointer size", &format!("x{c:.2}"),
                 ("Pointer smaller", "Smaller"), ("Pointer bigger", "Bigger"));
@@ -1357,12 +1375,12 @@ mod tests {
 
     const LAYOUTS: [&str; 6] = ["US", "US (Mac)", "Portugal", "Portugal (Mac)", "UK", "UK (Mac)"];
     /// The app's menu size (apps/screenpane/src/xr.rs, MENU_PX).
-    const SIZE: (u32, u32) = (1200, 1080);
+    const SIZE: (u32, u32) = (1200, 1260);
 
     fn state() -> MenuState {
-        MenuState { status: "test".into(), passthrough: true, curtain: Some(true), dual: false,
+        MenuState { status: "test".into(), curtain: Some(true), dual: false,
             dynamic_resolution: false, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
-            arc_angle_deg: 62.5, cursor_scale: 2.0,
+            arc_angle_deg: 62.5, curve: 0.0, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
             smear_after_loss: false, mac_state: Some("curtain on, it can be changed".into()),
             layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default(),
@@ -1420,6 +1438,10 @@ mod tests {
         for (name, r) in &m.rects {
             assert!(r.max.x <= size.x + 0.5 && r.max.y <= size.y + 0.5, "{name} fits in the menu: {r:?}");
         }
+        if let (Some(end), Some(bar)) = (m.rects.get("content end"), m.rects.get("bar")) {
+            assert!(end.max.y <= bar.min.y - 5.0, "the page ends at {} and runs into the bottom bar at {}", end.max.y,
+                bar.min.y);
+        }
     }
 
     #[test]
@@ -1437,6 +1459,9 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Bigger"), vec![Action::Width(1.8 * STEP)]);
         assert_eq!(click(&mut m, &s, "Closer"), vec![Action::Distance(1.5 / STEP)]);
         assert_eq!(click(&mut m, &s, "Recentre"), vec![Action::Recentre]);
+        assert_eq!(click(&mut m, &s, "Curve: Slight"), vec![Action::Curve(0.5)]);
+        assert_eq!(click(&mut m, &s, "Curve: Around me"), vec![Action::Curve(1.0)]);
+        assert_eq!(click(&mut m, &s, "Curve: Flat"), vec![], "already chosen: no action");
         let mut two = state();
         two.dual = true;
         run(&mut m, &two, None, false);
@@ -1463,7 +1488,6 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Disconnect"), vec![Action::Disconnect]);
         click(&mut m, &s, "tab App");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Background: Black"), vec![Action::Passthrough(false)]);
         assert_eq!(click(&mut m, &s, "Pointer bigger"), vec![Action::CursorScale(2.5)]);
         assert_eq!(click(&mut m, &s, "Stats panel: On"), vec![Action::StatsPanel(true)]);
         click(&mut m, &s, "app Input");
@@ -1656,7 +1680,6 @@ mod tests {
         click(&mut m, &s, "Back");
         click(&mut m, &s, "App settings");
         fits(&m);
-        assert_eq!(click(&mut m, &s, "Background: Black"), vec![Action::Passthrough(false)]);
         click(&mut m, &s, "Back");
         assert!(m.rects.contains_key("New Mac"));
         // Many profiles: six cards, and they still fit.

@@ -35,7 +35,7 @@ use crate::netstats::{Cpu, History, Rates, Sample, StatsFile, WifiWatch, parse_l
 use crate::settings::{MAX_SERVERS, Server, Settings};
 use crate::vault::{MIN_PIN, Vault};
 use zeroize::Zeroizing;
-use screenpane_xr::{CursorDraw, FrameInput, Status, UiPanel, Xr};
+use screenpane_openvr::{CursorDraw, FrameInput, Status, UiPanel, Xr};
 use tracing::{debug, info, warn};
 
 #[derive(clap::Args)]
@@ -121,6 +121,10 @@ pub struct XrArgs {
     /// Size of the Mac's pointer: 1 = its shapes' own pixels on the canvas; the menu changes it.
     #[arg(long, default_value_t = 2.0)]
     pub cursor_scale: f32,
+    /// How much the screens curve: 0 (flat) to 1 (a circle around the user). Only with the `steamvr` feature; the
+    /// menu changes it.
+    #[arg(long, default_value_t = 0.0)]
+    pub curve: f32,
     /// Wheel clicks per second with the controller stick fully tilted (curved: half a tilt is a quarter).
     #[arg(long, default_value_t = 60.0)]
     pub scroll_speed: f32,
@@ -133,9 +137,6 @@ pub struct XrArgs {
     /// Canvas pixels per mouse count (the 4K canvas has 2 pixels per Mac point).
     #[arg(long, default_value_t = 2.0)]
     pub mouse_speed: f32,
-    /// Background behind the screen: the room (passthrough, if SteamVR offers it) or black.
-    #[arg(long, value_enum, default_value_t = Background::Passthrough)]
-    pub background: Background,
     /// Saved settings file (default `~/.config/screenpane/settings.conf`). Options you do not type come from it;
     /// it is written when the app ends. It never holds the password.
     #[arg(long)]
@@ -150,6 +151,10 @@ pub struct XrArgs {
     /// panel's own hide key turn it on and off.
     #[arg(long)]
     pub keyboard_panel: bool,
+    /// Use the SteamVR keyboard in place of our own panel. While it is open SteamVR takes the controllers, so the
+    /// screens cannot be used, and it has no cmd, control or option keys. Not saved.
+    #[arg(long)]
+    pub steamvr_keyboard: bool,
     /// The attributes field of the virtual display asked for. 0 (as rootshell-vnc): the Mac keeps its own display.
     /// 4 (as Apple's Screen Sharing): may replace the Mac's own display (not verified).
     #[arg(long, default_value_t = 0)]
@@ -197,7 +202,7 @@ pub struct XrArgs {
 
 /// Size of the menu image (pixels) and panel width (metres).
 /// Keep in step with the tests in `screenpane-ui` (SIZE): they check that every widget fits.
-const MENU_PX: (u32, u32) = (1200, 1080);
+const MENU_PX: (u32, u32) = (1200, 1260);
 const MENU_WIDTH_M: f32 = 0.6;
 
 /// The menu panel: in front of the user, below the middle of the screens, facing them.
@@ -205,7 +210,8 @@ fn menu_panel(a: &Arrangement) -> Screen {
     let d = (a.distance_m - 0.3).clamp(0.45, 0.8);
     let c = rotate_y(Vec3 { x: 0.0, y: 0.0, z: -d }, a.yaw);
     Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, pitch: 0.0, width_m: MENU_WIDTH_M,
-        height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0), v_range: (0.0, 1.0) }
+        height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0), v_range: (0.0, 1.0),
+        curve_radius_m: None }
 }
 
 /// Size of the stats panel image (pixels) and its width (metres).
@@ -219,7 +225,7 @@ fn stats_layout(a: &Arrangement) -> Arrangement {
     let d = a.distance_m.min(1.4);
     let yaw = a.yaw + edge + 0.12 + (STATS_WIDTH_M / 2.0 / d).atan();
     Arrangement { yaw, height_m: a.height_m, distance_m: d, width_m: STATS_WIDTH_M, panels: 1, gap_m: 0.0,
-        side_angle_deg: None }
+        side_angle_deg: None, curve: 0.0 }
 }
 
 /// The stats panel where its layout puts it.
@@ -240,7 +246,8 @@ fn keyboard_layout(a: &Arrangement) -> Arrangement {
     let panel_h = KEYBOARD_WIDTH_M * KEYBOARD_PX.1 as f32 / KEYBOARD_PX.0 as f32;
     let height = a.height_m - screen_h / 2.0 - 0.12 - panel_h / 2.0 * KEYBOARD_PITCH.cos();
     Arrangement { yaw: a.yaw, height_m: height.max(-0.8), distance_m: (a.distance_m - 0.4).clamp(0.4, 0.7),
-        width_m: KEYBOARD_WIDTH_M, panels: 1, gap_m: 0.0, side_angle_deg: None }
+        width_m: KEYBOARD_WIDTH_M, panels: 1, gap_m: 0.0, side_angle_deg: None,
+        curve: 0.0 }
 }
 
 /// The keyboard panel where its layout puts it, leaned back.
@@ -480,12 +487,6 @@ pub enum LayoutKind {
 pub enum Devices {
     Auto,
     Off,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Background {
-    Passthrough,
-    Black,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -767,7 +768,10 @@ impl Live {
                 Event::Canvas { width, height } => {
                     info!("canvas {width}x{height}");
                     store.set_canvas(width, height);
-                    self.check_cap(0, width, height);
+                    // With two displays the canvas is both side by side: check each display alone.
+                    let (w, h) = self.session.as_ref().filter(|_| self.displays > 1)
+                        .and_then(|s| s.display_canvas(0)).map_or((width, height), |(w, h, _)| (w, h));
+                    self.check_cap(0, w, h);
                     if self.displays > 1
                         && let Some((w, h, _)) = self.session.as_ref().and_then(|s| s.display_canvas(1))
                     {
@@ -836,6 +840,8 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     num("dual_distance_m", &mut a.dual_distance_m);
     num("height_m", &mut a.height_m);
     num("cursor_scale", &mut a.cursor_scale);
+    num("curve", &mut a.curve);
+    a.curve = crate::steamvr::curve(a.curve);
     num("scroll_speed", &mut a.scroll_speed);
     if !typed("reverse_scroll") && let Some(v) = s.get::<bool>("reverse_scroll") {
         a.reverse_scroll = v;
@@ -865,9 +871,6 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     }
     if !typed("resolution") && let Some(v) = pick(s, "resolution") {
         a.resolution = v;
-    }
-    if !typed("background") && let Some(v) = pick(s, "background") {
-        a.background = v;
     }
     if !typed("curtain") && let Some(v) = pick(s, "curtain") {
         a.session.curtain = v;
@@ -1054,7 +1057,7 @@ fn after_loss(smear: bool) -> pippin_core::session::AfterLoss {
     if smear { pippin_core::session::AfterLoss::Conceal } else { pippin_core::session::AfterLoss::Idr }
 }
 
-/// The name clap uses for a value (`dual`, `passthrough`, ...).
+/// The name clap uses for a value (`dual`, `fixed`, ...).
 fn value_name<T: clap::ValueEnum>(v: T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
 }
@@ -1102,9 +1105,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
 
     // The XR session first: if SteamVR is not there, fail before asking for a password.
     let mut xr = Xr::new("ScreenPane")?;
-    if args.background == Background::Passthrough && !xr.passthrough_available() {
-        warn!("passthrough: the runtime has no ALPHA_BLEND blend mode; the background stays black");
-    }
     let mut converter: Option<Converter> = None;
     let panels = match args.layout {
         LayoutKind::Single => 1,
@@ -1117,7 +1117,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // column of all Macs together (ADR 0011).
     let mut displays_per_mac = panels;
     let mut arrangement = Arrangement { yaw: 0.0, height_m: args.height_m, distance_m: d,
-        width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg };
+        width_m: w * panels as f32, panels, gap_m: 0.02, side_angle_deg: args.side_angle_deg,
+        curve: crate::steamvr::curve(args.curve) };
     // Each Mac display (one per screen panel since 2026-11-24): --pixels, else 4K.
     let max_pixels = args.pixels.unwrap_or((3840, 2160));
     if max_pixels.0 > DisplayRequest::MAX_BACKING.0 || max_pixels.1 > DisplayRequest::MAX_BACKING.1 {
@@ -1155,7 +1156,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // The keyboard panel (own layer): shown or not, its views, place (None: worked out when first shown), mover,
     // and the ray on it, as for the menu.
     let mut keyboard_on = args.keyboard_panel;
+    // With `--steamvr-keyboard` the SteamVR keyboard (ADR 0012) takes the place of our panel. Its on/off state is
+    // `sv_keyboard_on`; the menu's Keyboard button shows either state.
+    let sv_keyboard = args.steamvr_keyboard;
+    let mut sv_keyboard_on = false;
     let mut keyboard_view: Option<(KeyboardView, MenuRenderer)> = None;
+    // The dashboard tab (ADR 0012, step 6). `screens_hidden` is never saved: we always start with the screens shown.
+    let mut tab = crate::steamvr::Tab::new(&mut xr);
+    let mut screens_hidden = false;
     let mut keyboard_place: Option<Arrangement> = None;
     let mut keyboard_mover = Mover::default();
     let mut kb_pointer: Option<(f32, f32)> = None;
@@ -1245,12 +1253,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // The stats panel's place (None: next to the screens, worked out when it is shown) and its own mover.
     let mut stats_place: Option<Arrangement> = None;
     let mut stats_mover = Mover::default();
-    let mut background = args.background;
     let mut resolution = args.resolution;
     let mut curtain_on = args.session.curtain == crate::Curtain::On;
     // The menu: open or not, the left menu button last frame, the pointer on it.
     let mut menu_open = args.menu_open;
     let mut menu_button = false;
+    // The controller's keyboard button: its state, and a press that the next loop turn handles as the menu's button.
+    let mut keyboard_button = false;
+    let mut keyboard_pressed = false;
     let mut menu: Option<(Menu, MenuRenderer)> = None;
     let pointer_config = PointerConfig { scroll_clicks_per_s: args.scroll_speed, ..Default::default() };
     let mut menu_pointer: Option<(f32, f32)> = None;
@@ -1511,6 +1521,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             for ev in hid.events().try_iter() {
                 let mut pointer_ev: Vec<PointerEvent> = Vec::new();
                 match (ev, screen.as_ref()) {
+                    // Hidden screens: the Mac gets nothing (held keys and buttons were let go when they went).
+                    _ if screens_hidden => {}
                     (HidEvent::Key { down: true, keysym }, _) if form.is_some() || mic_typing => {
                         if let Some(k) = screenpane_ui::text_key(keysym) {
                             typed.push(k);
@@ -1591,7 +1603,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 CursorKind::Mac(id) => Some((id, m_per_px * cursor_scale)),
                 _ => None,
             };
-            Some(CursorDraw { at, yaw: panel.yaw, shape })
+            // On a curved screen the cursor turns with the surface at that point.
+            Some(CursorDraw { at, yaw: s.yaw_at(i, uv.0), shape })
         }));
         if hidden_why != last_hidden_why {
             match hidden_why {
@@ -1610,7 +1623,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
         // The menu: draw it while open, then act on what was chosen.
         let mut actions = Vec::new();
-        if menu_open {
+        if std::mem::take(&mut keyboard_pressed) {
+            actions.push(Action::MacKeyboard(!(keyboard_on || sv_keyboard_on)));
+        }
+        if menu_open && !screens_hidden {
             if menu.is_none() {
                 match xr.ensure_menu(MENU_PX.0, MENU_PX.1).and_then(|(images, format, srgb)|
                     MenuRenderer::new(xr.vk(), format, srgb, MENU_PX, &images))
@@ -1631,7 +1647,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 };
                 let state = MenuState {
                     status,
-                    passthrough: background == Background::Passthrough,
                     curtain: (feeds.iter().any(Feed::is_live) && args.session.kind == crate::SessionKind::Share)
                         .then_some(curtain_on),
                     dual: displays_per_mac == 2,
@@ -1641,6 +1656,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     height_m: arrangement.height_m,
                     side_angle_deg: arrangement.side_angle_deg,
                     arc_angle_deg: arrangement.arc_angle_deg(),
+                    curve: arrangement.curve,
                     cursor_scale,
                     stats_panel: stats_on,
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
@@ -1656,7 +1672,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     macs: mac_lines(&feeds, &servers),
                     can_add_mac: can_add_mac(feeds.len(), feeds.iter().filter(|f| f.is_live()).count(),
                         feeds.iter().any(|f| f.session().is_some()), form.is_some()),
-                    keyboard_panel: keyboard_on,
+                    keyboard_panel: keyboard_on || sv_keyboard_on,
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
@@ -1667,7 +1683,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
         }
         // The keyboard panel: drawn while shown (it stays when the menu closes); its keys join the actions.
-        if keyboard_on {
+        if keyboard_on && !screens_hidden {
             if keyboard_view.is_none() {
                 match xr.ensure_panel(UiPanel::Keyboard, KEYBOARD_PX.0, KEYBOARD_PX.1).and_then(|(images, format, srgb)|
                     MenuRenderer::new(xr.vk(), format, srgb, KEYBOARD_PX, &images))
@@ -1691,6 +1707,62 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 f.discard();
             }
         }
+        // Text from the SteamVR keyboard goes to the Mac of the last pointer position, as complete presses. Not
+        // while the Connect page or the Mic tab has a text field (they have their own keyboard). Never logged.
+        for ev in xr.take_keyboard_events() {
+            match ev {
+                screenpane_openvr::KeyboardEvent::Closed => sv_keyboard_on = false,
+                screenpane_openvr::KeyboardEvent::Text(_) if form.is_some() || mic_typing || !sv_keyboard_on => {}
+                screenpane_openvr::KeyboardEvent::Text(text) => {
+                    if let Some(session) = feeds.get(router.focus()).and_then(Feed::session) {
+                        for (down, ks) in crate::steamvr::text_to_keys(&text) {
+                            session.key(down, ks);
+                        }
+                        keys_sent += 1;
+                    }
+                }
+            }
+        }
+        // The dashboard tab: its page, and what was clicked there.
+        for a in tab.step(&mut xr, screens_hidden, last_dt) {
+            match a {
+                crate::steamvr::DashAction::Recentre => actions.push(Action::Recentre),
+                crate::steamvr::DashAction::Quit => actions.push(Action::Quit),
+                crate::steamvr::DashAction::ToggleScreens => {
+                    let was = screens_hidden;
+                    screens_hidden = !screens_hidden;
+                    xr.set_hidden(screens_hidden);
+                    let fx = crate::steamvr::hide_effects(was, screens_hidden);
+                    if fx.release_input {
+                        // The Mac must not keep a key or a button down: send the releases now.
+                        for (keysym, mac) in held_keys.take_all() {
+                            if let Some(session) = feeds.get(mac).and_then(Feed::session) {
+                                session.key(false, keysym);
+                            }
+                        }
+                        if pointer.buttons() != 0 || mouse.buttons() != 0 {
+                            let _ = mouse.release(0);
+                            pointer = Pointer::new(pointer_config);
+                            pointer.set_scroll_speed(args.scroll_speed * scroll_factor);
+                            if let Some((x, y)) = last_pos {
+                                let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
+                                send_pointer(&feeds, &mut router, spans, &mut routed_to,
+                                    &screenpane_input::PointerEvent { buttons: 0, x, y });
+                            }
+                        }
+                    }
+                    if fx.close_keyboard && sv_keyboard_on {
+                        xr.hide_keyboard();
+                        sv_keyboard_on = false;
+                    }
+                    if fx.keyframe {
+                        for session in feeds.iter().filter_map(Feed::session) {
+                            session.request_keyframe();
+                        }
+                    }
+                }
+            }
+        }
         let mut new_pixels = false;
         let mut connect_requested = false;
         actions.extend(typed.into_iter().map(Action::Key));
@@ -1704,6 +1776,18 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 Action::Focus(f) => {
                     if let Some(form) = form.as_mut() {
                         form.focus = f;
+                    }
+                }
+                Action::MacKeyboard(on) if sv_keyboard => {
+                    if on {
+                        let place = keyboard_place.unwrap_or_else(|| keyboard_layout(&arrangement));
+                        match xr.show_keyboard(&keyboard_panel(&place)) {
+                            Ok(()) => sv_keyboard_on = true,
+                            Err(e) => warn!("SteamVR keyboard: {e:#}"),
+                        }
+                    } else {
+                        xr.hide_keyboard();
+                        sv_keyboard_on = false;
                     }
                 }
                 Action::MacKeyboard(on) => keyboard_on = on,
@@ -1826,6 +1910,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     }
                 }
                 Action::CursorScale(c) => cursor_scale = c,
+                Action::Curve(c) => {
+                    arrangement.curve = crate::steamvr::curve(c);
+                    args.curve = arrangement.curve;
+                }
                 Action::StatsPanel(on) => {
                     stats_on = on;
                     stats_dirty = true;
@@ -1920,7 +2008,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         }
                     }
                 }
-                Action::Passthrough(on) => background = if on { Background::Passthrough } else { Background::Black },
                 Action::Curtain(on) => {
                     curtain_on = on;
                     // Every live Mac gets the curtain.
@@ -2100,12 +2187,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             cursor,
             cursor_m: if menu_cursor.is_some() { 0.008 } else { 0.006 * cursor_scale * arrangement.distance_m / 1.5 },
             force: args.always_draw,
-            passthrough: background == Background::Passthrough,
         };
 
         let has_new = feeds.iter().any(|f| f.pending.iter().any(Option::is_some));
         let info = match converter.as_mut() {
-            Some(conv) if has_new => {
+            Some(conv) if has_new && !screens_hidden => {
                 let feeds = &mut feeds;
                 let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
                 let draw_ms = &mut draw_ms;
@@ -2152,6 +2238,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             info!("menu {}", if menu_open { "open" } else { "closed" });
         }
         menu_button = pressed_menu;
+        // Not on the Connect page: it has its own keyboard.
+        let pressed_keyboard = info.hands.iter().any(|h| h.keyboard);
+        keyboard_pressed = pressed_keyboard && !keyboard_button && form.is_none() && screen.is_some();
+        keyboard_button = pressed_keyboard;
         // The ray on the menu: it gets the pointer (right hand first), and the Mac does not. A press that started
         // on the menu stays with the menu until it is released.
         let menu_surface = Surface { panels: vec![menu_panel(&arrangement)], canvas: MENU_PX };
@@ -2228,11 +2318,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             && keyboard_mover.grabbing().is_none())
         {
             last_hands = info.hands;
-            let before = arrangement;
+            let (before, held) = (arrangement, mover.grabbing());
             if mover.update(&mut arrangement, s, &info.hands, info.head.as_ref(), info.dt)
                 && arrangement.width_m != before.width_m
             {
                 resized_at = Some(Instant::now());
+            }
+            if mover.grabbing() != held {
+                info!("screens {} (width {:.2} m, distance {:.2} m)", if held.is_none() { "grabbed" } else { "let go" },
+                    arrangement.width_m, arrangement.distance_m);
             }
         }
         // Dynamic resolution: ask for the new size once the screen size has not changed for 0.7 s.
@@ -2406,6 +2500,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("dual_distance_m", format!("{:.3}", sizes.dual.1));
         s.set("height_m", format!("{:.3}", arrangement.height_m));
         s.set("cursor_scale", format!("{cursor_scale:.3}"));
+        s.set("curve", format!("{:.2}", arrangement.curve));
         s.set("scroll_speed", format!("{:.2}", args.scroll_speed * scroll_factor));
         s.set("wheel_clicks", wheel_clicks(args.wheel_clicks, scroll_factor));
         s.set("reverse_scroll", scroll_reverse);
@@ -2423,7 +2518,6 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set_servers(&servers);
         s.set("layout", value_name(if displays_per_mac == 2 { LayoutKind::Dual } else { LayoutKind::Single }));
         s.set("resolution", value_name(resolution));
-        s.set("background", value_name(background));
         s.set("curtain", value_name(if curtain_on { crate::Curtain::On } else { crate::Curtain::Off }));
         s.set("keyboard_layout", &args.keyboard_layout);
         s.set("keyboard_variant", &args.keyboard_variant);
@@ -2518,7 +2612,7 @@ mod tests {
     #[test]
     fn keyboard_starts_below_the_screens_leaning_back() {
         let a = Arrangement { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8, panels: 1, gap_m: 0.0,
-            side_angle_deg: None };
+            side_angle_deg: None, curve: 0.0 };
         let k = keyboard_panel(&keyboard_layout(&a));
         let screen_bottom = -a.width_m * 9.0 / 16.0 / 2.0;
         assert!(k.pitch > 0.4 && k.pitch < 0.6, "about 30 degrees");

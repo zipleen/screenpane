@@ -1,0 +1,177 @@
+{
+	"bindings": {
+		"/actions/screenpane": {
+			"poses": [
+				{
+					"output": "/actions/screenpane/in/aim",
+					"path": "/user/hand/left/pose/tip"
+				},
+				{
+					"output": "/actions/screenpane/in/aim",
+					"path": "/user/hand/right/pose/tip"
+				}
+			],
+			"sources": [
+				{
+					"path": "/user/hand/left/input/trigger",
+					"mode": "trigger",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/click"
+						},
+						"pull": {
+							"output": "/actions/screenpane/in/click_value"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/bumper",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/grip",
+					"mode": "trigger",
+					"inputs": {
+						"pull": {
+							"output": "/actions/screenpane/in/grip"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/thumbstick",
+					"mode": "joystick",
+					"inputs": {
+						"position": {
+							"output": "/actions/screenpane/in/scroll"
+						},
+						"click": {
+							"output": "/actions/screenpane/in/recentre"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/dpad_left",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/right_click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/dpad_up",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/right_click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/dpad_right",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/keyboard"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/left/input/view",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/menu"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/trigger",
+					"mode": "trigger",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/click"
+						},
+						"pull": {
+							"output": "/actions/screenpane/in/click_value"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/bumper",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/grip",
+					"mode": "trigger",
+					"inputs": {
+						"pull": {
+							"output": "/actions/screenpane/in/grip"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/thumbstick",
+					"mode": "joystick",
+					"inputs": {
+						"position": {
+							"output": "/actions/screenpane/in/scroll"
+						},
+						"click": {
+							"output": "/actions/screenpane/in/recentre"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/b",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/right_click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/y",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/right_click"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/x",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/keyboard"
+						}
+					}
+				},
+				{
+					"path": "/user/hand/right/input/menu",
+					"mode": "button",
+					"inputs": {
+						"click": {
+							"output": "/actions/screenpane/in/menu"
+						}
+					}
+				}
+			]
+		}
+	},
+	"controller_type": "frame_controller",
+	"description": "ScreenPane default bindings for frame_controller",
+	"name": "ScreenPane bindings for frame_controller"
+}

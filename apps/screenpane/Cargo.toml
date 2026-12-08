@@ -13,9 +13,9 @@ screenpane-decode = { path = "../../crates/screenpane-decode" }
 screenpane-hid = { path = "../../crates/screenpane-hid" }
 screenpane-input = { path = "../../crates/screenpane-input" }
 screenpane-mic = { path = "../../crates/screenpane-mic" }
+screenpane-openvr = { path = "../../crates/screenpane-openvr" }
 screenpane-render = { path = "../../crates/screenpane-render" }
 screenpane-ui = { path = "../../crates/screenpane-ui" }
-screenpane-xr = { path = "../../crates/screenpane-xr" }
 anyhow = "1.0.104"
 # Saved passwords (ADR 0008): RustCrypto, MIT OR Apache-2.0.
 argon2 = "0.5"

@@ -12,6 +12,7 @@ mod mic;
 mod netstats;
 mod settings;
 mod stats;
+mod steamvr;
 mod vault;
 mod xr;
 

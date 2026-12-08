@@ -18,7 +18,7 @@ export CARGO_TARGET_DIR="$HOME/Library/Caches/screenpane-target"
 
 ## Build container (Raspberry Pi arm64 or x86-64)
 `docker-compose.yml` + `docker/Dockerfile`: Debian trixie, Rust 1.100.0 (rustup), clang/libclang, FFmpeg dev
-headers (7.1 in trixie - unverified exact version), ALSA, Vulkan and OpenXR headers, glslc. Same file on both
+headers (7.1 in trixie - unverified exact version), ALSA, Vulkan headers, glslc. Same file on both
 architectures (`debian:trixie` is multi-arch). Not tested yet (no Docker on the Mac VM).
 
 1. Put your public key(s) in `SSH_AUTHORIZED_KEYS` in `docker-compose.yml`.
@@ -63,6 +63,7 @@ tools/frame.sh run <mac-host> -u <user> --seconds 60 --stats-json stats.jsonl
 ```
 
 `run` pins the app to the fast cores (`taskset -c 2-7`) and asks for the password on the terminal.
+After a SteamOS update run `tools/install-frame.sh` again: the update can change FFmpeg (ADR 0012).
 The Frame goes to sleep: wake it if ssh times out.
 
 ### Two Macs at the same time (ADR 0011)
@@ -126,7 +127,7 @@ and `SCREENPANE_XR_TEST=1`, one test at a time. The core tests:
 | Decode Apple-like tiles (4:4:4 HEVC) | `screenpane-render/tests/pipeline.rs`: `every_fixture_tile_decodes_to_planar_444` |
 | Colour conversion (CPU reference) | `pipeline.rs`: `cpu_conversion_shows_the_pattern`; `cpu::tests` |
 | GPU conversion = CPU reference | `pipeline.rs`: `gpu_conversion_matches_cpu_reference` (Adreno on the Frame) |
-| The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app, fixtures, passthrough, picture checked) |
+| The app in XR, end to end | `apps/screenpane/tests/core_xr.rs`: `xr_app_shows_the_test_streams` (real app as a SteamVR overlay, fixtures, picture checked) |
 | Two Macs side by side (two clip feeds) | `core_xr.rs`: `xr_app_shows_two_feeds_side_by_side` (`--clip-dir2`, 3840 px canvas, both halves checked) |
 | Audio can play | `core_xr.rs`: `audio_can_play_on_the_frame` |
 | Launcher: starts with no terminal, Connect page | `core_xr.rs`: `launcher_starts_on_the_connect_page` (runs `tools/ScreenPane`) |
@@ -212,7 +213,7 @@ print SKIPPED there).
 - Two screens: the log shows `asking for 2 virtual displays`, `video answers: ...` (two entries: the Mac accepted
   both streams), `display 2: video stream on UDP port 5902` and a canvas of 7680x2160.
 - Saved settings: `~/.config/screenpane/settings.conf` (`--settings PATH`, `--no-settings`). Written when the app
-  ends: screen size, distance and height, layout, resolution, background, curtain, keyboard layout, and the
+  ends: screen size, distance and height, layout, resolution, curtain, keyboard layout, and the
   Mac's host and account name (never the password). Options you type win. So after one run,
   `tools/frame.sh run xr` alone connects to the same Mac with the same setup.
 - Menu, bottom bar "Keyboard" (no physical keyboard): shows or hides the keyboard panel, its own layer below the
@@ -229,7 +230,6 @@ print SKIPPED there).
 ## Live options (2026-11-23)
 - `--session share|separate`: share the console user's screen, or log in to your own session (pippin `Alt`).
 - `--curtain on|off` (share only, default on) and `--curtain-note TEXT`.
-- `--background passthrough|black` (default passthrough).
 - `--keyboard auto|off`, `--keyboard-layout pt --keyboard-variant mac` (any xkb layout), `--mouse-speed 2`.
   Ctrl+Alt+Super+Escape gives keyboards and mice back to SteamOS. Pair a keyboard with `bluetoothctl` first.
 
@@ -269,3 +269,33 @@ print SKIPPED there).
   and the log says `the Mac (...) is reached by a wired link`.
 - First test over the cable (host Mac, one display, 2026-11-28, `run-20261128-110657.log`): no lost packet in
   6 minutes; 60 pictures/s per tile; decode avg 2.1-2.2 ms, worst 6 ms; XR at 90 frames/s every second.
+
+## SteamVR overlay (ADR 0012)
+- Build and run on the Frame as in "Build and run on the Frame". SteamVR must run first (the app is an overlay
+  client). Sharpness test: in `~/screenpane` run
+  `cargo run --release -p screenpane-openvr --example overlay-test -- --curve 0.3 --seconds 60`
+  (`--curve 0` is flat). Unit tests: `cargo test -p screenpane-openvr` (also run in the container).
+- Controllers (step 3): the app writes its action manifest and default bindings to
+  `$XDG_DATA_HOME/screenpane/openvr/` (default `~/.local/share/screenpane/openvr/`) at each start. Default bindings
+  exist for `frame_controller`, `oculus_touch` and `knuckles`. Frame: menu = left View or right Menu button, keyboard =
+  right X or left D-pad right. Check the log for
+  "controller actions are active" and `controller: device N, type "..."` for each hand.
+- A game keeps its input only if the SteamVR developer setting "Experimental overlay input overrides" is on
+  (SteamVR settings, developer section; `openvr.h`, near `k_nActionSetOverlayGlobalPriorityMin`). With it off, the
+  high action set priority does nothing: the game and ScreenPane both get the controller input.
+- Curved screens (step 4): menu, Screens tab, "Curve" (Flat / Slight / Around me), or `--curve 0..1`; saved as the
+  app setting `curve`. Check that the pointer and the cursor lie on the curve. Not tested in XR.
+- Not tested in XR yet: ray on a panel, the priority switch, the dashboard (`focused()` false while it is open).
+- SteamVR keyboard (step 5), only with `--steamvr-keyboard`: the menu's Keyboard button shows or hides it (minimal mode, arrow keys)
+  below the screens; typed text goes to the Mac the pointer was last on. While it is open the
+  screens cannot be used. The default is our panel, which has cmd, control and option. The Connect page keeps its own keyboard.
+- Check in the headset: the keyboard opens at the right place and lean, letters, capitals, symbols, Return, backspace
+  and arrows reach the Mac, its Hide key sets the button to off, no cmd/ctrl/option keys. Not tested in XR.
+- Dashboard tab (step 6): open the SteamVR dashboard; a "ScreenPane" tab with an icon must be there (if not, the log
+  has "dashboard tab: ... going on without it"). Check in the headset: the page shows and its buttons react to the
+  controller ray and trigger (the pointer dot sits on the ray); "Recentre" moves the screens in front of you;
+  "Hide screens" hides every ScreenPane overlay and the label changes to "Show screens"; with the screens hidden a
+  game has the controllers (ray, trigger, grip), and a key or mouse button that was held on the Mac is let go; the
+  SteamVR keyboard closes; the Mac streams stay connected and "Show screens" brings the picture back at once (a
+  keyframe is asked for); "Quit ScreenPane" ends the app. Also check that closing and opening the SteamVR keyboard
+  at once keeps the menu's Keyboard button on. Not tested in XR.
