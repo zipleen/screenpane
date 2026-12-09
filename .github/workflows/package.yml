@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Tests the code and builds the package for the Frame (ADR 0013).
-# Each run keeps the package as an artifact. A tag "v<version>" also makes a GitHub release with it.
+# Runs only when you push a tag "v<version>" (too heavy for every commit). The tag makes a GitHub release with the package.
 name: Package
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,8 +29,10 @@ jobs:
         with:
           submodules: true
       - name: Check that the tag is the app's version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" apps/screenpane/Cargo.toml
+        # Tag "v0.1" matches version "0.1" or "0.1.0".
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qxE "version = \"($v|$v\.0)\"" apps/screenpane/Cargo.toml
       - name: Install Rust
         run: |
           curl -sSf --proto '=https' --tlsv1.2 https://sh.rustup.rs -o /tmp/rustup-init.sh
@@ -55,7 +54,6 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest
     permissions:

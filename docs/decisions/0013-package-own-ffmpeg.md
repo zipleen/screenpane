@@ -22,8 +22,8 @@ Status: accepted 2026-12-08 (user: "let's bundle ffmpeg then inside. this needs 
   [Frame Control](https://github.com/saphid/frame-control/blob/main/docs/sideloading.md)).
 - **It is built on Debian trixie** (glibc 2.41), which is older than the Frame's glibc (2.43 on SteamOS 0.5.11).
   `package.sh` stops if the app needs a newer glibc or a library that is not on its short list.
-- **GitHub builds it** (`.github/workflows/package.yml`) on an arm64 runner: tests, then the package. A tag
-  `v<version>` makes a release.
+- **GitHub builds it** (`.github/workflows/package.yml`) on an arm64 runner: tests, then the package. It runs only on a tag
+  `v<version>` (too heavy for every commit), and the tag makes a release.
 
 ## Consequences
 - A SteamOS update can no longer break the decoder. The app still uses these SteamOS libraries: glibc, libstdc++,
