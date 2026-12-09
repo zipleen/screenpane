@@ -12,7 +12,7 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   - Our clip mode (`screenpane-decode`, `ClipPlayer`) differs: one decoder per tile, which works for our
     independent test streams only. For real Apple streams, use one decoder, like pippin.
   - `PIPPIN_DUMP_HEVC` writes every access unit to one file, but without tile numbers. So a dump can be decoded
-    again, but its tiles cannot be placed. Fix: `docs/upstream/0001-dump-index.patch` (an index file).
+    again, but its tiles cannot be placed. Fix: pippin branch `pr/dump-index` (an index file).
 - **Cursor.** The host sends cursor shapes (`Event::Cursor`) and pippin draws the cursor locally. Unverified:
   whether the host also sends the cursor position, or draws it into the video, when the Mac's own mouse moves
   it. This decides whether "use the Mac's own mouse" works (ADR 0005). Needs a live test.
@@ -35,7 +35,7 @@ What we found for M3 (menus, keyboard and mouse, two screens). The decisions are
   screenpane-input`): all pass on "Turnip Adreno (TM) 750". GPU time for the same update: 1.24 ms.
 - **Chroma offset.** The shader subtracted 0.5 from Cb/Cr, as pippin's `src/ui/render.rs` does. Neutral 8-bit
   chroma is code 128 (128/255 = 0.50196), so black came out as RGB (1, 0, 1): grey had about 1 level of magenta.
-  Found by `cpu::tests`. Our shader and CPU reference now use 128/255. Possible pippin PR (`docs/upstream/`).
+  Found by `cpu::tests`. Our shader and CPU reference now use 128/255. Possible pippin PR (`docs/upstream/pull-requests.md`).
 - **Turnip crash on teardown.** Destroying the last `VkInstance` lets the Vulkan loader unload the driver. With
   Turnip, a thread that used Vulkan then crashes when it exits (SIGSEGV in `__nptl_deallocate_tsd`). lavapipe does
   not crash. `Headless` does not destroy its instance. The app (`screenpane-xr`) never destroys its instance.

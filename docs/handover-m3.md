@@ -94,7 +94,7 @@ it could not reach the build container or the Frame at first:
 - Fixed: `.gitignore` had `tests/`, which also ignored `crates/*/tests/`. Now `/tests/`. Same problem in the tar
   excludes of `tools/container.sh` and `tools/frame.sh` (bsdtar matches a plain pattern at any depth, checked):
   now `'^./tests'`, `'^./target'`, `'^./.docker-data'`.
-- `docs/upstream/0001-dump-index.patch` (+ README): `PIPPIN_DUMP_HEVC` also writes `<name>.idx`
+- pippin branch `pr/dump-index` (was a patch file in `docs/upstream/`): `PIPPIN_DUMP_HEVC` also writes `<name>.idx`
   (`tile offset length time_us`). `git apply --check` passes on 5f3cc89; not compiled (it is pippin code, outside our build).
 - ADRs 0004-0006 (proposed), `docs/m3-research.md`, `docs/testing.md` (Tests section).
 

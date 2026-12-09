@@ -15,7 +15,7 @@ Changes the "never edit vendor/pippin" rule of ADR 0002 and AGENTS.md.
 - Each change is one small commit in pippin's own style, with no ScreenPane code, so it can go upstream as a pull
   request as it is. The user opens the pull requests.
 - When upstream merges a change, rebase `screenpane` on upstream and drop our copy.
-- Patch files in `docs/upstream/` are no longer needed for changes that are on the branch.
+- Patch files are no longer needed for changes that are on the branch (the old patch file is deleted).
 
 ## Consequences
 - The user must create the fork on GitHub and push branch `screenpane` (the agent has no GitHub login). Until

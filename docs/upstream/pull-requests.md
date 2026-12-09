@@ -54,3 +54,9 @@ compiles pippin's session code), not through pippin's own viewer.
 | 8 | The first version of the protocol part ran against macOS 27 in several sessions (two 3840x2160 displays, two streams), with display attribute 0. This commit sends 4, as Apple's viewer does; that was not run against a Mac. The second window was not run against a Mac. The message format comes from the macOS unified logs while Apple's viewer connected, and the RTCP port from rootshell-vnc (MIT). |
 
 Before you open 8: start pippin from `upstream-ready` with `--displays 2` against a Mac, and change the text.
+
+## Maybe later (not made yet)
+- Make `DisplayRequest::MAX_BACKING` configurable, and maybe the media ports (ADR 0006).
+- `src/ui/render.rs` subtracts 0.5 from Cb/Cr. Neutral 8-bit chroma is 128/255, so grey gets about 1 level of
+  magenta (found by `cpu::tests`, 2026-11-23; our shader uses 128/255).
+- Guard `set_tcp_user_timeout` with `cfg(target_os = "linux")` (`docs/testing.md`).

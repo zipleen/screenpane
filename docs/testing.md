@@ -251,8 +251,8 @@ print SKIPPED there).
   `SKIPPED` and passes; set `SCREENPANE_REQUIRE_GPU=1` to make it fail instead.
 - On the Frame (real decoder and GPU): sync the tree as `tools/frame.sh` does, then in `~/screenpane` run
   `SCREENPANE_REQUIRE_GPU=1 cargo test -p screenpane-render -p screenpane-decode -p screenpane-input`.
-- Real streams: record with pippin's `PIPPIN_DUMP_HEVC=tests/recordings/<name>.hevc` (needs the index patch in
-  `docs/upstream/`), then `cargo test -p screenpane-render --test pipeline -- --ignored`. Recordings are
+- Real streams: record with pippin's `PIPPIN_DUMP_HEVC=tests/recordings/<name>.hevc` (needs pippin's index change,
+  branch `pr/dump-index`), then `cargo test -p screenpane-render --test pipeline -- --ignored`. Recordings are
   private screen content: they stay in `tests/` (not in git).
 - `cargo test` runs pippin's unit tests only if we add them to the shim; not done yet.
 - Test tools and raw results stay in `tests/` (local, not in git). Findings go to `docs/`.
