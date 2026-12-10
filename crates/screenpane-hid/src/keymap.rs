@@ -65,6 +65,8 @@ const KEY_RIGHTMETA: u16 = 126;
 
 pub const XK_RETURN: u32 = 0xff0d;
 const XK_KP_ENTER: u32 = 0xff8d;
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_ESCAPE: u32 = 0xff1b;
 
 /// Keysym of a modifier key, by physical key (the host tells left and right apart).
 fn modifier_keysym(code: u16) -> Option<u32> {
@@ -92,8 +94,9 @@ pub fn char_keysym(c: char) -> u32 {
     }
 }
 
-/// Dead keys (accents that wait for the next key) are sent as the spacing accent. The Mac's own layout decides
-/// what it types; whether macOS then combines it with the next key is unverified.
+/// The spacing accent of a dead key (an accent that waits for the next key). We compose dead keys here, not on the
+/// Mac: the Mac's RFB key handler types a spacing accent at once and does not wait for the next key (seen on the
+/// device, 2026-12-10).
 fn dead_key_char(raw: u32) -> Option<char> {
     Some(match raw {
         0xfe50 => '`',
@@ -106,7 +109,21 @@ fn dead_key_char(raw: u32) -> Option<char> {
     })
 }
 
-/// The keysym to send for an xkb symbol, or None for no symbol.
+/// A dead key followed by a base letter, as one character (Latin letters only; other pairs give None).
+fn compose(dead: u32, base: char) -> Option<char> {
+    let (from, to) = match dead {
+        0xfe50 => ("aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+        0xfe51 => ("aeiouyAEIOUY", "áéíóúýÁÉÍÓÚÝ"),
+        0xfe52 => ("aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
+        0xfe53 => ("aonAON", "ãõñÃÕÑ"),
+        0xfe57 => ("aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ"),
+        0xfe5b => ("cC", "çÇ"),
+        _ => return None,
+    };
+    from.chars().position(|c| c == base).and_then(|i| to.chars().nth(i))
+}
+
+/// The keysym to send for an xkb symbol, or None for no symbol. Dead keys are not handled here (see `KeyMapper`).
 fn rfb_keysym(sym: xkb::Keysym) -> Option<u32> {
     let raw = sym.raw();
     if raw == 0 {
@@ -114,9 +131,6 @@ fn rfb_keysym(sym: xkb::Keysym) -> Option<u32> {
     }
     if raw == XK_KP_ENTER {
         return Some(XK_RETURN);
-    }
-    if let Some(c) = dead_key_char(raw) {
-        return Some(char_keysym(c));
     }
     // Printable characters as the character; control keys (Return, Tab, BackSpace, Escape, Delete) keep their
     // keysym.
@@ -134,6 +148,8 @@ pub struct KeyMapper {
     pressed: HashMap<u16, u32>,
     /// Physical keys held now (also the ones that sent nothing).
     held: std::collections::HashSet<u16>,
+    /// A dead key that waits for the next key (its xkb keysym).
+    dead: Option<u32>,
 }
 
 impl KeyMapper {
@@ -143,7 +159,7 @@ impl KeyMapper {
             layout.options.clone(), xkb::KEYMAP_COMPILE_NO_FLAGS)
             .with_context(|| format!("xkb cannot make keyboard layout {layout:?}"))?;
         let state = xkb::State::new(&keymap);
-        Ok(Self { keymap, state, pressed: HashMap::new(), held: Default::default() })
+        Ok(Self { keymap, state, pressed: HashMap::new(), held: Default::default(), dead: None })
     }
 
     /// Name of the compiled layout, for example "Portuguese (Macintosh)".
@@ -179,15 +195,23 @@ impl KeyMapper {
                     self.state.update_key(kc, xkb::KeyDirection::Down);
                 }
                 let (ctrl, alt, sup) = self.shortcut_modifiers();
+                self.held.insert(code);
                 let ks = match modifier_keysym(code) {
                     Some(m) => Some(m),
                     None if ctrl || alt || sup => {
+                        // A shortcut cancels a waiting accent, as on the Mac.
+                        self.dead = None;
                         let layout = self.state.key_get_layout(kc);
                         self.keymap.key_get_syms_by_level(kc, layout, 0).first().and_then(|&s| rfb_keysym(s))
                     }
-                    None => rfb_keysym(self.state.key_get_one_sym(kc)),
+                    None => {
+                        let sym = self.state.key_get_one_sym(kc);
+                        match self.compose_key(sym, value == 2, &mut out) {
+                            Some(ks) => ks,
+                            None => return out,
+                        }
+                    }
                 };
-                self.held.insert(code);
                 if let Some(ks) = ks {
                     if let Some(prev) = self.pressed.insert(code, ks)
                         && prev != ks
@@ -202,8 +226,56 @@ impl KeyMapper {
         out
     }
 
+    /// Dead keys: a dead key sends nothing and waits. The next key sends the composed character (´ then e sends é);
+    /// with Space, the accent alone; with BackSpace or Escape, nothing; with any other key, the accent and then
+    /// that key. Pushes accents to send first to `out`. Returns None if the key sends nothing, else the keysym (or
+    /// None for no symbol) as `rfb_keysym`.
+    fn compose_key(&mut self, sym: xkb::Keysym, repeat: bool, out: &mut Vec<(bool, u32)>) -> Option<Option<u32>> {
+        let raw = sym.raw();
+        let tap = |out: &mut Vec<(bool, u32)>, dead: u32| {
+            if let Some(c) = dead_key_char(dead) {
+                out.push((true, char_keysym(c)));
+                out.push((false, char_keysym(c)));
+            }
+        };
+        if dead_key_char(raw).is_some() {
+            if repeat {
+                return None;
+            }
+            match self.dead.take() {
+                // The same dead key twice types the accent once.
+                Some(prev) if prev == raw => tap(out, prev),
+                Some(prev) => {
+                    tap(out, prev);
+                    self.dead = Some(raw);
+                }
+                None => self.dead = Some(raw),
+            }
+            return None;
+        }
+        let Some(dead) = self.dead else { return Some(rfb_keysym(sym)) };
+        if raw == 0 || repeat {
+            return Some(rfb_keysym(sym));
+        }
+        self.dead = None;
+        let ch = char::from_u32(xkb::keysym_to_utf32(sym)).filter(|&c| c >= ' ' && c != '\u{7f}');
+        match ch {
+            Some(' ') => return Some(dead_key_char(dead).map(char_keysym)),
+            Some(c) => {
+                if let Some(composed) = compose(dead, c) {
+                    return Some(Some(char_keysym(composed)));
+                }
+            }
+            None if raw == XK_BACKSPACE || raw == XK_ESCAPE => return None,
+            None => {}
+        }
+        tap(out, dead);
+        Some(rfb_keysym(sym))
+    }
+
     /// Releases every key we hold on the Mac (when input stops going to the Mac, or the keyboard goes away).
     pub fn release_all(&mut self) -> Vec<(bool, u32)> {
+        self.dead = None;
         self.held.clear();
         self.pressed.drain().map(|(_, ks)| (false, ks)).collect()
     }
@@ -275,6 +347,52 @@ mod tests {
         // Option+2 sends 2 with Option held: the Mac's own layout makes the character.
         m.key(KEY_LEFTALT, 1);
         assert_eq!(tap(&mut m, KEY_2), vec![(true, b'2' as u32), (false, b'2' as u32)]);
+    }
+
+    #[test]
+    fn dead_keys_wait_for_the_next_key() {
+        const KEY_APOSTROPHE: u16 = 40; // dead tilde on pt(mac) (right of c-cedilla)
+        const KEY_E: u16 = 18;
+        const KEY_A: u16 = 30;
+        const KEY_Q: u16 = 16;
+        const KEY_SPACE: u16 = 57;
+        const KEY_BACKSPACE: u16 = 14;
+        let mut m = KeyMapper::new(&KeyboardLayout { layout: "pt".into(), variant: "mac".into(),
+            ..Default::default() }).unwrap();
+        let dead = m.state.key_get_one_sym(xkb::Keycode::new(KEY_APOSTROPHE as u32 + 8)).raw();
+        assert!(dead_key_char(dead).is_some(), "not a dead key: {dead:#x}");
+        let accent = char_keysym(dead_key_char(dead).unwrap());
+        let composed = char_keysym(compose(dead, 'a').unwrap());
+        // Dead key then a: one composed character (ã).
+        assert_eq!(tap(&mut m, KEY_APOSTROPHE), vec![]);
+        assert_eq!(tap(&mut m, KEY_A), vec![(true, composed), (false, composed)]);
+        // Dead key then space: the accent alone.
+        assert_eq!(tap(&mut m, KEY_APOSTROPHE), vec![]);
+        assert_eq!(tap(&mut m, KEY_SPACE), vec![(true, accent), (false, accent)]);
+        // Dead key then q (no composition): the accent, then q.
+        assert_eq!(tap(&mut m, KEY_APOSTROPHE), vec![]);
+        assert_eq!(tap(&mut m, KEY_Q), vec![(true, accent), (false, accent), (true, 0x71), (false, 0x71)]);
+        // Dead key then BackSpace: nothing.
+        assert_eq!(tap(&mut m, KEY_APOSTROPHE), vec![]);
+        assert_eq!(tap(&mut m, KEY_BACKSPACE), vec![]);
+        assert_eq!(tap(&mut m, KEY_E), vec![(true, 0x65), (false, 0x65)]);
+        // Shift between the dead key and the letter: capital composed.
+        assert_eq!(tap(&mut m, KEY_APOSTROPHE), vec![]);
+        m.key(KEY_LEFTSHIFT, 1);
+        let cap = char_keysym(compose(dead, 'A').unwrap());
+        assert_eq!(tap(&mut m, KEY_A), vec![(true, cap), (false, cap)]);
+        m.key(KEY_LEFTSHIFT, 0);
+    }
+
+    #[test]
+    fn compose_table() {
+        assert_eq!(compose(0xfe51, 'e'), Some('é'));
+        assert_eq!(compose(0xfe53, 'a'), Some('ã'));
+        assert_eq!(compose(0xfe53, 'O'), Some('Õ'));
+        assert_eq!(compose(0xfe52, 'o'), Some('ô'));
+        assert_eq!(compose(0xfe50, 'a'), Some('à'));
+        assert_eq!(compose(0xfe5b, 'c'), Some('ç'));
+        assert_eq!(compose(0xfe51, 'q'), None);
     }
 
     #[test]
