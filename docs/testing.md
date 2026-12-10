@@ -180,6 +180,11 @@ print SKIPPED there).
 - Measured 2026-11-27, Frame to the Mac VM over Wi-Fi, tone: 30 s recorded with no lost frames and no gaps; in two
   16 s runs, 28 to 44 ms waiting in the helper's buffer and at most 34 ms between packets. One earlier run had 17
   short underruns in its first 5 s (cause unknown).
+- 2026-12-10: pairing gave "No answer" after Allow. The Mac had two addresses in one network: asked at
+  192.168.2.192, the helper answered from 192.168.2.190 (seen with a test PAIR_HELLO from an unconnected socket on
+  the Frame), and the client's connected socket dropped it. Fixed on both sides: the client takes answers from any
+  address with the helper's port (test `an_answer_from_another_address_counts`); Remote Mic 1.2 answers from the
+  address it was asked at (its `serverTests`).
 - The microphone itself gave only zeros with the headset not worn (SteamOS noise suppression, or the headset's own
   muting: unverified).
 - User, headset on, 2026-11-28: connected, and **heard their own voice on the Frame** (the helper without its

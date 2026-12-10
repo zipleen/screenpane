@@ -60,15 +60,49 @@ impl std::fmt::Display for PairError {
 
 impl std::error::Error for PairError {}
 
-fn open(helper: SocketAddr) -> Result<UdpSocket> {
+/// A socket to the helper. Not connected: a Mac with two addresses in one network can answer from the other one
+/// (seen 2026-12-10: asked at .192, answered from .190), and a connected socket drops that answer. So any address
+/// is taken, from the helper's port. That weakens nothing: UDP source addresses can be forged anyway, and every
+/// answer is checked by its content.
+struct HelperSocket {
+    socket: UdpSocket,
+    helper: SocketAddr,
+}
+
+impl HelperSocket {
+    fn send(&self, packet: &[u8]) -> std::io::Result<usize> {
+        self.socket.send_to(packet, self.helper)
+    }
+
+    /// One datagram from the helper's port. Others are dropped (returned as `WouldBlock` when none is left).
+    fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let (n, from) = self.socket.recv_from(buf)?;
+            if from.port() == self.helper.port() {
+                if from.ip() != self.helper.ip() {
+                    debug!("mic: answer from {from} (asked {})", self.helper);
+                }
+                return Ok(n);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for HelperSocket {
+    type Target = UdpSocket;
+    fn deref(&self) -> &UdpSocket {
+        &self.socket
+    }
+}
+
+fn open(helper: SocketAddr) -> Result<HelperSocket> {
     let any = if helper.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let socket = UdpSocket::bind(any).context("opening a UDP socket")?;
-    socket.connect(helper).with_context(|| format!("reaching {helper}"))?;
-    Ok(socket)
+    Ok(HelperSocket { socket, helper })
 }
 
 /// Sends `packet` every 500 ms until `answer` takes a reply, or `deadline`, or `stop`.
-fn ask<T>(socket: &UdpSocket, packet: &[u8], deadline: Instant, stop: &AtomicBool,
+fn ask<T>(socket: &HelperSocket, packet: &[u8], deadline: Instant, stop: &AtomicBool,
     mut answer: impl FnMut(Kind, &[u8]) -> Option<T>) -> Option<T> {
     let mut buf = [0u8; 2048];
     let mut sent: Option<Instant> = None;
@@ -96,7 +130,7 @@ fn ask<T>(socket: &UdpSocket, packet: &[u8], deadline: Instant, stop: &AtomicBoo
 
 /// A pairing the user allowed on the Mac: the Mac now shows a code to type.
 pub struct PendingPair {
-    socket: UdpSocket,
+    socket: HelperSocket,
     pairing: Pairing,
     challenge: Vec<u8>,
 }
@@ -220,7 +254,7 @@ impl Drop for MicSender {
 }
 
 struct Link {
-    socket: UdpSocket,
+    socket: HelperSocket,
     key: DeviceKey,
     source: SourceFactory,
     stop: Arc<AtomicBool>,
@@ -385,6 +419,29 @@ mod tests {
         let start = Instant::now();
         assert_eq!(request_pairing(addr, "test", &AtomicBool::new(false)).err(), Some(PairError::NoAnswer));
         assert!(start.elapsed() < Duration::from_secs(7));
+    }
+
+    /// The helper answers from another address of the same machine (a Mac with two addresses).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_answer_from_another_address_counts() {
+        let asked = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = asked.local_addr().unwrap().port();
+        let other = UdpSocket::bind(("127.0.0.2", port)).unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (n, client) = asked.recv_from(&mut buf).unwrap();
+            assert!(n >= 8 + 32);
+            // ERROR "refused" about this client_pub, sent from the other address.
+            let mut error = b"RMIC\x01\x0f\x00\x00\x05".to_vec();
+            error.extend_from_slice(&buf[8..8 + 16]);
+            for _ in 0..3 {
+                other.send_to(&error, client).unwrap();
+            }
+        });
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(request_pairing(addr, "test", &AtomicBool::new(false)).err(), Some(PairError::Refused));
+        fake.join().unwrap();
     }
 
     #[test]

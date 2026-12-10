@@ -3,6 +3,8 @@
 A client (a headset, a phone) sends its microphone to the helper on a Mac, over the local network.
 
 - Transport: UDP, one datagram per message. Helper port: **47900**. The client uses any port.
+- The helper answers from the address the client sent to. A client should still take an answer from any address
+  with port 47900: a Mac can have two addresses in one network, and helpers before 1.2 let the system choose.
 - All integers are little-endian. `||` means "followed by".
 - Cryptography: X25519, SHA-256, HMAC-SHA256, HKDF-SHA256 (RFC 5869), PBKDF2-HMAC-SHA256, ChaCha20-Poly1305
   (RFC 8439). All are in Apple CryptoKit / CommonCrypto and in the RustCrypto crates.
