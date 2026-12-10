@@ -2585,7 +2585,7 @@ fn frame_line(sec: &Second, s: &Sample, wifi: Option<&crate::netstats::Wifi>, rx
         "wifi_drops_ps": n(s.wifi_drops_ps), "udp_drops_ps": n(s.udp_drops_ps),
         "beacon_loss": wifi.map(|w| w.beacon_loss), "tx_retries": wifi.map(|w| w.tx_retries),
         "tx_failed": wifi.map(|w| w.tx_failed),
-        "power_w": n(power.total_w()), "battery_w": n(power.battery_w), "usb_w": n(power.usb_w),
+        "power_w": n(power.total_w()), "battery_w": n(power.battery_w), "usb_limit_w": n(power.usb_w),
         "battery_pct": n(power.battery_pct),
     }).to_string()
 }

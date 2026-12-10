@@ -493,14 +493,15 @@ impl History {
     }
 }
 
-/// The Frame's power, from the kernel's power supply files (`/sys/class/power_supply`). The battery gauge gives
-/// current (negative: discharging) and voltage; the USB-C port gives the input current and voltage. NaN where
-/// unknown. Unverified: whether the port's `current_now` is measured or only the negotiated limit.
+/// The Frame's power, from the kernel's power supply files (`/sys/class/power_supply`). The battery gauge
+/// measures current (negative: discharging) and voltage. The USB-C port's `current_now` is the negotiated limit,
+/// not a measurement (it stayed at 1670000 for a minute while the battery's current changed, 2026-12-10): so the
+/// Frame's own use is known only on battery alone. NaN where unknown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Power {
     /// Watts out of the battery (negative while it charges).
     pub battery_w: f32,
-    /// Watts in through the USB-C port.
+    /// The USB-C port's power limit (watts) while something is plugged in; NaN when nothing is.
     pub usb_w: f32,
     pub battery_pct: f32,
 }
@@ -510,14 +511,10 @@ impl Power {
         Self::from_dir(std::path::Path::new("/sys/class/power_supply"))
     }
 
-    /// What the Frame uses: battery out plus USB in.
+    /// What the Frame uses: the battery's output, when nothing is plugged into USB-C (else unknown: the port's
+    /// input is not measured).
     pub fn total_w(&self) -> f32 {
-        match (self.battery_w.is_finite(), self.usb_w.is_finite()) {
-            (true, true) => self.battery_w + self.usb_w,
-            (true, false) => self.battery_w,
-            (false, true) => self.usb_w,
-            (false, false) => f32::NAN,
-        }
+        if self.usb_w.is_finite() { f32::NAN } else { self.battery_w }
     }
 
     fn from_dir(dir: &std::path::Path) -> Self {
@@ -567,8 +564,10 @@ mod tests {
         let p = Power::from_dir(&dir);
         assert!((p.battery_w - 1.148).abs() < 0.01, "{p:?}");
         assert!((p.usb_w - 20.04).abs() < 0.01, "{p:?}");
-        assert!((p.total_w() - 21.19).abs() < 0.02);
+        assert!(p.total_w().is_nan(), "USB-C input is not measured");
         assert_eq!(p.battery_pct, 64.0);
+        std::fs::remove_dir_all(dir.join("tcpm-source-psy")).unwrap();
+        assert!((Power::from_dir(&dir).total_w() - 1.148).abs() < 0.01, "battery alone");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Power::from_dir(&dir).total_w().is_nan());
     }

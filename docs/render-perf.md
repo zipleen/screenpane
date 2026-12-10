@@ -125,11 +125,12 @@ Source: `stats-31410*.jsonl` (819 s) and `iw dev wlan0 link` at 10:59.
 
 ## Power: four runs to find where it goes (to do)
 
-The Frame used about 21 W at 10:59 (USB-C in about 20 W, battery out about 1 W; `/sys/class/power_supply`).
-Unknown how much of it is ScreenPane. Turn on Debug, Measurements; then about 2 minutes each, with nothing else
+The USB-C port's `current_now` is the negotiated limit (1.67 A at 12 V, the same value for 60 s while the
+battery current changed from -4 to -13 W, 11:23, SteamVR only, battery bank plugged in). Only the battery gauge
+measures. So: unplug the battery bank, turn on Debug, Measurements; then about 2 minutes each, with nothing else
 changed (same place, same Wi-Fi, headset on):
 1. SteamVR only: ScreenPane not running. Read power with
-   `cat /sys/class/power_supply/{max1720x_bat_7-36,tcpm-source-psy-*}/{current,voltage}_now`.
+   `cat /sys/class/power_supply/max1720x_bat_7-36/{current,voltage}_now` (microamps, microvolts).
 2. ScreenPane connected to both Macs, both screens still (no pictures sent).
 3. Both Macs at 60 pictures a second (for example a video on each Mac).
 4. The same with Debug, Mac frame rate: 30.

@@ -210,9 +210,10 @@ print SKIPPED there).
   XR loop frames, work time (p50/p95/max), screen textures given to SteamVR, CPU, Wi-Fi signal and rate, Wi-Fi
   packets received per second (`wifi_rx_pps`, all traffic), drops by the Wi-Fi driver (`wifi_drops_ps`) and by
   full UDP socket buffers (`udp_drops_ps`), beacon loss, tx retries and failures (counters since connected),
-  and power: `battery_w` (out of the battery; negative while it charges), `usb_w` (in through USB-C), `power_w`
-  (the sum: what the Frame uses), `battery_pct`. From `/sys/class/power_supply`; unverified whether the USB-C
-  current is measured or only the negotiated limit.
+  and power: `battery_w` (out of the battery, measured by the gauge; negative while it charges), `usb_limit_w`
+  (the USB-C port's negotiated limit, not a measurement), `power_w` (what the Frame uses: `battery_w`, only
+  with nothing on USB-C, else null), `battery_pct`. From `/sys/class/power_supply`. Measure power with the
+  battery bank unplugged.
 - `--mac-fps-30` (or Debug, Mac frame rate: 30): the Macs send 30 pictures a second. A change in the menu
   starts new sessions (pippin changes the frame rate only with a new offer).
 - The `xr frames` log line (once a second): loop frames; `work ms` = one loop without the frame-sync wait (over
