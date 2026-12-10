@@ -2135,15 +2135,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             Some(conv) if has_new && !screens_hidden => {
                 let feeds = &mut feeds;
                 let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
-                let draw_ms = &mut timings.draw;
-                let gpu_ms = &mut timings.gpu;
+                let tm = &mut timings;
                 xr.frame(&frame_input, Some(&mut |images| {
-                    let t0 = Instant::now();
+                    let (t0, cpu0) = (Instant::now(), thread_cpu_ms());
                     // The previous frame's GPU work: normally done long ago (a whole frame of time).
                     conv.wait_idle()?;
                     if let Some(ms) = conv.take_gpu_ms() {
-                        gpu_ms.push(ms);
+                        tm.gpu.push(ms);
                     }
+                    let t1 = Instant::now();
                     for (fi, feed) in feeds.iter_mut().enumerate() {
                         // The feed's tile numbers are local: its first tile is `tile_base` on the canvas.
                         let tile_base = spans.get(fi).map_or(0, |s| s.tile_base);
@@ -2162,8 +2162,15 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                             }
                         }
                     }
+                    let t2 = Instant::now();
                     let changed = conv.submit_columns(images, screenpane_openvr::SCREEN_IMAGE_LAYOUT)?;
-                    draw_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+                    let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1000.0;
+                    let end = Instant::now();
+                    tm.draw.push(ms(t0, end));
+                    tm.draw_cpu.push(thread_cpu_ms() - cpu0);
+                    tm.wait.push(ms(t0, t1));
+                    tm.copy.push(ms(t1, t2));
+                    tm.submit.push(ms(t2, end));
                     Ok(changed)
                 }))?
             }
@@ -2550,13 +2557,22 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
 /// Where the frame time went, collected for the once-a-second log line.
 #[derive(Default)]
 struct Timings {
-    /// The draw callback (convert and submit), per drawn frame.
+    /// The draw callback (convert and submit), per drawn frame: wall time, and the render thread's CPU time
+    /// (less than the wall time when the thread waited or lost its core).
     draw: Vec<f32>,
+    draw_cpu: Vec<f32>,
+    /// Parts of the draw: waiting for the previous convert, copying the planes, recording and submitting.
+    wait: Vec<f32>,
+    copy: Vec<f32>,
+    submit: Vec<f32>,
     /// GPU time of the convert, per drawn frame.
     gpu: Vec<f32>,
     /// One loop without the wait for the frame sync: all our work in a frame. Over ~11 ms, the loop misses a
-    /// 90 Hz frame.
+    /// 90 Hz frame. `work_cpu`: the render thread's CPU time in the same loop (wall minus CPU = waits, or time
+    /// without a core).
     work: Vec<f32>,
+    work_cpu: Vec<f32>,
+    last_cpu: f32,
     /// The wait for the frame sync.
     sync: Vec<f32>,
     /// `SetOverlayTexture` for the screens, per call batch, and the number of calls.
@@ -2571,10 +2587,13 @@ impl Timings {
     /// Counts one frame (call once per loop, after `Xr::frame`).
     fn frame(&mut self, t: &screenpane_openvr::FrameTimes) {
         let now = Instant::now();
+        let cpu = thread_cpu_ms();
         if let Some(last) = self.last {
             self.work.push((now.duration_since(last).as_secs_f32() * 1000.0 - t.sync_ms).max(0.0));
+            self.work_cpu.push(cpu - self.last_cpu);
         }
         self.last = Some(now);
+        self.last_cpu = cpu;
         self.sync.push(t.sync_ms);
         self.place.push(t.place_ms);
         if t.textures > 0 {
@@ -2584,9 +2603,21 @@ impl Timings {
     }
 
     fn clear(&mut self) {
-        let last = self.last;
-        *self = Self { last, ..Default::default() };
+        let (last, last_cpu) = (self.last, self.last_cpu);
+        *self = Self { last, last_cpu, ..Default::default() };
     }
+}
+
+/// CPU time of the calling thread in milliseconds (0 where unknown).
+fn thread_cpu_ms() -> f32 {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut ts = std::mem::zeroed::<libc::timespec>();
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) == 0 {
+            return ts.tv_sec as f32 * 1000.0 + ts.tv_nsec as f32 / 1e6;
+        }
+    }
+    0.0
 }
 
 /// The value at quantile `q` (0..1) of `v` (sorts it); 0 if empty.
@@ -2620,11 +2651,13 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
     let q = quantile;
     let work_max = t.work.iter().copied().fold(0.0, f32::max);
     info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | work ms p50 {:.1} p95 {:.1} \
-        max {work_max:.1} | sync wait ms p50 {:.1} | draw cpu ms p50 {:.1} p95 {:.1} | gpu ms p50 {:.1} p95 {:.1} \
-        | textures {} ms p50 {:.1} p95 {:.1} | place ms p95 {:.1} | decode ms p50/p95/max per tile [{}]",
-        q(&mut t.work, 0.5), q(&mut t.work, 0.95), q(&mut t.sync, 0.5), q(&mut t.draw, 0.5), q(&mut t.draw, 0.95),
-        q(&mut t.gpu, 0.5), q(&mut t.gpu, 0.95), t.textures, q(&mut t.texture, 0.5), q(&mut t.texture, 0.95),
-        q(&mut t.place, 0.95), dec.join(", "));
+        max {work_max:.1} (thread cpu p95 {:.1}) | sync wait ms p50 {:.1} | draw ms p50 {:.1} p95 {:.1} (thread cpu \
+        p95 {:.1}; gpu wait p95 {:.1}, copy p95 {:.1}, submit p95 {:.1}) | gpu ms p50 {:.1} p95 {:.1} | textures {} \
+        ms p50 {:.1} p95 {:.1} | place ms p95 {:.1} | decode ms p50/p95/max per tile [{}]",
+        q(&mut t.work, 0.5), q(&mut t.work, 0.95), q(&mut t.work_cpu, 0.95), q(&mut t.sync, 0.5),
+        q(&mut t.draw, 0.5), q(&mut t.draw, 0.95), q(&mut t.draw_cpu, 0.95), q(&mut t.wait, 0.95),
+        q(&mut t.copy, 0.95), q(&mut t.submit, 0.95), q(&mut t.gpu, 0.5), q(&mut t.gpu, 0.95), t.textures,
+        q(&mut t.texture, 0.5), q(&mut t.texture, 0.95), q(&mut t.place, 0.95), dec.join(", "));
     let out = Second { frames: *frames, drawn: *drawn, textures: t.textures, work_p50: q(&mut t.work, 0.5),
         work_p95: q(&mut t.work, 0.95), work_max, pictures_min: pics.iter().copied().min().map_or(f32::NAN, |p| p as f32),
         gpu_ms: q(&mut t.gpu, 0.5) };

@@ -210,7 +210,9 @@ print SKIPPED there).
   packets received per second (`wifi_rx_pps`, all traffic), drops by the Wi-Fi driver (`wifi_drops_ps`) and by
   full UDP socket buffers (`udp_drops_ps`), beacon loss, tx retries and failures (counters since connected).
 - The `xr frames` log line (once a second): loop frames; `work ms` = one loop without the frame-sync wait (over
-  about 11 ms, the loop misses a 90 Hz frame); `sync wait ms`; `draw cpu ms` (convert and submit); `gpu ms`;
+  about 11 ms, the loop misses a 90 Hz frame), with the render thread's CPU time (less than the wall time: the
+  thread waited or had no core); `sync wait ms`; `draw ms` (convert and submit) with its thread CPU time and its
+  parts (wait for the previous GPU convert, plane copy, submit); `gpu ms`;
   `textures` (SteamVR `SetOverlayTexture` calls for the screens and their time); `place ms` (overlays and
   controllers).
 - Network in the stats panel: bandwidth and packet loss per display, resends asked and arrived, the Wi-Fi

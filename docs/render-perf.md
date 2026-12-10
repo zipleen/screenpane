@@ -63,11 +63,14 @@ In `Xr::frame` (`crates/screenpane-openvr/src/xr.rs`) and the draw closure (`app
    copies 33 MB, not 66 MB twice.
 4. **Render thread before decode:** keep the render thread off the decode cores, or run decode at a lower
    priority (f1frame: decode at nice +5 removed the slow render frames, build 0231).
-5. **One decoder per tile** (pippin change, upstream-ready commit): 4 tiles in parallel instead of one after
-   the other. The spike measured 4 band decoders at 15-17 ms p95 for 2160p on 4 cores
-   (`docs/spikes/decoder-spike.md`). Less delay, and room for 60 fps on both Macs.
-6. **Plane copy off the render thread:** the decoder thread copies its planes into a mapped buffer (f1frame
-   performance item 4).
+5. ~~One decoder per tile~~: **not possible.** A Mac's tiles are one coded sequence in one decoder (a picture
+   of one tile references pictures of the other tiles, and keyframes come only on the base tile:
+   `docs/m3-research.md`). The spike's 4 band decoders used independent test streams.
+6. ~~Plane copy off the render thread~~: **not the cause.** Measured on the Frame (`tests/copy_bench.rs` in
+   `screenpane-render`, 2026-12-10, while a session ran): copying 8 tiles (50 MB) into the staging buffer takes
+   p50 3.4 ms on a fast core (uncached memory type 0), 2.5 ms with the cached type 1, 7.7-9.4 ms on a slow core.
+   The slow draws (15-19 ms) are longer than that. The log now splits the draw (GPU wait, copy, submit) and
+   shows the render thread's CPU time, to find the rest.
 
 ## Done (2026-12-10, steps 1-4)
 
