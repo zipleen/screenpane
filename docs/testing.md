@@ -204,6 +204,15 @@ print SKIPPED there).
   replay a glitch offline (`replays_local_recordings` in `crates/screenpane-render/tests/pipeline.rs`). Private
   screen content: never in git.
 - Display 2's metrics: `stats-<pid>-display2.jsonl` next to display 1's.
+- The Frame's own numbers, once a second while a Mac is connected: `stats-<pid>-frame.jsonl` next to Mac 1's
+  file. `t` is Unix time like pippin's lines, so a second with loss on a Mac lines up with what the Frame saw:
+  XR loop frames, work time (p50/p95/max), screen textures given to SteamVR, CPU, Wi-Fi signal and rate, Wi-Fi
+  packets received per second (`wifi_rx_pps`, all traffic), drops by the Wi-Fi driver (`wifi_drops_ps`) and by
+  full UDP socket buffers (`udp_drops_ps`), beacon loss, tx retries and failures (counters since connected).
+- The `xr frames` log line (once a second): loop frames; `work ms` = one loop without the frame-sync wait (over
+  about 11 ms, the loop misses a 90 Hz frame); `sync wait ms`; `draw cpu ms` (convert and submit); `gpu ms`;
+  `textures` (SteamVR `SetOverlayTexture` calls for the screens and their time); `place ms` (overlays and
+  controllers).
 - Network in the stats panel: bandwidth and packet loss per display, resends asked and arrived, the Wi-Fi
   receive rate, and packets dropped on the Frame (by the Wi-Fi driver, "rx drop misc"; by a full UDP socket
   buffer, `RcvbufErrors`). The summary says the Wi-Fi band, channel frequency, signal and rate (`iw`). With debug

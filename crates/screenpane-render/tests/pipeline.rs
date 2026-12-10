@@ -313,6 +313,68 @@ fn gpu_columns_of_different_sizes() {
     }
 }
 
+/// One image per Mac display (`submit_columns`): each image gets its own column at (0, 0), and only a column
+/// whose tiles changed is reported (and written) again.
+#[test]
+fn gpu_one_image_per_column() {
+    let gpu = match Headless::new() {
+        Ok(g) => g,
+        Err(e) if std::env::var("SCREENPANE_REQUIRE_GPU").as_deref() != Ok("1") => {
+            eprintln!("SKIPPED: no Vulkan device ({e:#}); set SCREENPANE_REQUIRE_GPU=1 to fail instead");
+            return;
+        }
+        Err(e) => panic!("no Vulkan device: {e:#}"),
+    };
+    let cols = [Column { width: 96, tile_height: 48, tiles: 2, height: 90 },
+        Column { width: 160, tile_height: 64, tiles: 2, height: 128 }];
+    let layout = CanvasLayout::new(&cols).expect("layout");
+    let images = [gpu.target(96, 90).expect("target"), gpu.target(160, 128).expect("target")];
+    let targets = [images[0].image(), images[1].image()];
+    let mut conv = Converter::new(&gpu.vk, layout).expect("converter");
+    let tile = |k: usize, w: u32, h: u32| -> [Vec<u8>; 3] {
+        let y: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / w) as u8 ^ (k as u8 * 40)).collect();
+        [y, vec![(60 + 50 * k) as u8; (w * h) as usize], vec![(200 - 40 * k) as u8; (w * h) as usize]]
+    };
+    let mut data = Vec::new();
+    for c in &cols {
+        for _ in 0..c.tiles {
+            data.push((tile(data.len(), c.width, c.tile_height), c.width, c.tile_height));
+        }
+    }
+    conv.wait_idle().unwrap();
+    for (t, d) in data.iter().enumerate() {
+        conv.put_tile(t as u32, as_planes(d)).unwrap();
+    }
+    let final_layout = ash::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL; // what `TargetImage::read` expects
+    assert_eq!(conv.submit_columns(&targets, final_layout).unwrap(), vec![true, true]);
+    // Tile 3 (column 1) changes: only column 1 is written.
+    conv.wait_idle().unwrap();
+    data[3] = (tile(7, 160, 64), 160, 64);
+    conv.put_tile(3, as_planes(&data[3])).unwrap();
+    assert_eq!(conv.submit_columns(&targets, final_layout).unwrap(), vec![false, true]);
+    // Nothing changes: nothing is written.
+    conv.wait_idle().unwrap();
+    assert_eq!(conv.submit_columns(&targets, final_layout).unwrap(), vec![false, false]);
+    assert!(conv.submit_columns(&targets[..1], final_layout).is_err(), "one image per column");
+    conv.wait_idle().unwrap();
+    let mut t = 0;
+    for (i, c) in cols.iter().enumerate() {
+        let got = images[i].read(c.width, c.height).unwrap();
+        for row in 0..c.tiles {
+            let want = tile_to_rgba(&as_planes(&data[t]));
+            for y in 0..c.tile_height.min(c.height.saturating_sub(row * c.tile_height)) {
+                let cy = row * c.tile_height + y;
+                let g = &got[(cy * c.width * 4) as usize..][..(c.width * 4) as usize];
+                let w = &want[(y * c.width * 4) as usize..][..(c.width * 4) as usize];
+                if let Some(px) = g.iter().zip(w).position(|(&a, &b)| a.abs_diff(b) > GPU_TOLERANCE) {
+                    panic!("column {i} tile {row}: differs at ({}, {cy})", px as u32 / 4);
+                }
+            }
+            t += 1;
+        }
+    }
+}
+
 fn as_planes((p, w, h): &([Vec<u8>; 3], u32, u32)) -> [PlaneData<'_>; 3] {
     [0, 1, 2].map(|i| PlaneData { data: &p[i], stride: *w as usize, width: *w, height: *h })
 }

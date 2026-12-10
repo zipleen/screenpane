@@ -250,6 +250,8 @@ pub struct Wifi {
     pub rx_detail: String,
     /// Counters since the link came up.
     pub rx_drop_misc: u64,
+    /// Packets the Wi-Fi link received (all traffic, not only the stream).
+    pub rx_packets: u64,
     pub beacon_loss: u64,
     pub tx_retries: u64,
     pub tx_failed: u64,
@@ -286,6 +288,7 @@ pub fn parse_iw(interface: &str, link: &str, station: &str) -> Option<Wifi> {
             }
             "tx bitrate" => w.tx_mbit = num(v),
             "rx drop misc" => w.rx_drop_misc = int(),
+            "rx packets" => w.rx_packets = int(),
             "beacon loss" => w.beacon_loss = int(),
             "tx retries" => w.tx_retries = int(),
             "tx failed" => w.tx_failed = int(),

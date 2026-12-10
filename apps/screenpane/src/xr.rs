@@ -1080,6 +1080,10 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut wifi: Option<WifiWatch> = None;
     let mut drop_rates = Rates::default();
     let mut wifi_logged: Option<Instant> = None;
+    // The Frame's numbers once a second, next to the Macs' metrics files (`<stem>-frame<ext>`), to line up a loss
+    // or a slow second with what the Frame saw (Wi-Fi drops, socket drops, CPU, frame time) by `t`.
+    let mut frame_stats: Option<std::fs::File> = None;
+    let mut rx_packets: Option<(u64, Instant)> = None;
     // The Frame's own numbers (CPU, Wi-Fi); each Mac's session numbers are in its feed.
     let mut history = History::default();
     // The computer on the USB cable (checked every 2 s while the Connect page is open), and whether the Mac of
@@ -1231,8 +1235,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut mac_layout: Option<macs::MacLayout> = None;
     let mut second = Instant::now();
     let (mut frames, mut wanted, mut drawn) = (0u32, 0u32, 0u32);
-    let mut draw_ms: Vec<f32> = Vec::new();
-    let mut gpu_ms: Vec<f32> = Vec::new();
+    let mut timings = Timings::default();
     let mut exit_asked = false;
     let mut pointer = Pointer::new(pointer_config);
     let mut pointer_events = 0u32;
@@ -1386,8 +1389,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     break; // never got a running session: nothing to end
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                let _ = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted, &mut drawn, &mut draw_ms,
-                    &mut gpu_ms);
+                timings.last = None; // the sleep is not work
+                let _ = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted, &mut drawn, &mut timings);
                 continue;
             }
             Status::Running => {}
@@ -1428,7 +1431,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     warn!("the canvas is {}x{}, wider than the runtime's maximum swapchain ({}x{}); Mac widths: \
                         {widths:?}", layout.canvas_width(), height, max.0, max.1);
                 }
-                xr.ensure_quad(layout.canvas_width(), height)?;
+                let rects: Vec<_> = (0..layout.columns().len()).filter_map(|i| layout.column_rect(i)).collect();
+                xr.ensure_columns((layout.canvas_width(), height), &rects)?;
                 // The new canvas is black and a Mac sends only the bands that change: ask every Mac for a keyframe.
                 info!("new canvas layout: asking every Mac for a keyframe");
                 for session in feeds.iter().filter_map(Feed::session) {
@@ -2131,10 +2135,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             Some(conv) if has_new && !screens_hidden => {
                 let feeds = &mut feeds;
                 let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
-                let draw_ms = &mut draw_ms;
-                let gpu_ms = &mut gpu_ms;
-                xr.frame(&frame_input, Some(&mut |image, bgr| {
+                let draw_ms = &mut timings.draw;
+                let gpu_ms = &mut timings.gpu;
+                xr.frame(&frame_input, Some(&mut |images| {
                     let t0 = Instant::now();
+                    // The previous frame's GPU work: normally done long ago (a whole frame of time).
                     conv.wait_idle()?;
                     if let Some(ms) = conv.take_gpu_ms() {
                         gpu_ms.push(ms);
@@ -2157,12 +2162,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                             }
                         }
                     }
-                    conv.submit(image, bgr)?;
-                    if bgr {
-                        tracing::debug!("swapchain is BGRA");
-                    }
+                    let changed = conv.submit_columns(images, screenpane_openvr::SCREEN_IMAGE_LAYOUT)?;
                     draw_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
-                    Ok(())
+                    Ok(changed)
                 }))?
             }
             _ => xr.frame(&frame_input, None)?,
@@ -2301,9 +2303,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         frames += 1;
         wanted += info.should_render as u32;
         drawn += info.drew as u32;
-        if let Some((pictures_min, gpu)) = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted,
-            &mut drawn, &mut draw_ms, &mut gpu_ms)
+        timings.frame(&info.times);
+        if let Some(sec) = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted, &mut drawn,
+            &mut timings)
         {
+            let (pictures_min, gpu) = (sec.pictures_min, sec.gpu_ms);
             // One stats sample per second: pippin's line (if new), CPU, and our own counts.
             // Each Mac has its own sample, from its own files; this one is the Frame's.
             for feed in &mut feeds {
@@ -2320,7 +2324,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 feed.stats.history.push(mac_sample);
             }
             let mut sample = Sample::unknown();
-            if wifi.is_none() && (stats_on || tracing::enabled!(tracing::Level::DEBUG)) {
+            let live = feeds.iter().any(Feed::is_live);
+            if wifi.is_none() && (stats_on || live || tracing::enabled!(tracing::Level::DEBUG)) {
                 wifi = Some(WifiWatch::start());
             }
             // Is the stream on Wi-Fi at all? With the Mac on the USB cable, Wi-Fi numbers are not the stream's.
@@ -2354,6 +2359,31 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             sample.pictures_min = pictures_min;
             sample.gpu_ms = gpu;
             history.push(sample);
+            if live && frame_stats.is_none()
+                && let Some(p) = &args.stats_json
+            {
+                let path = frame_stats_path(p);
+                match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    Ok(f) => {
+                        info!("writing the Frame's numbers to {}", path.display());
+                        frame_stats = Some(f);
+                    }
+                    Err(e) => warn!("{}: {e}", path.display()),
+                }
+            }
+            if let Some(f) = frame_stats.as_mut() {
+                let rx_pps = match (link.as_ref().map(|w| w.rx_packets), rx_packets) {
+                    (Some(n), Some((last, at))) if n >= last => (n - last) as f32 / at.elapsed().as_secs_f32().max(1e-3),
+                    _ => f32::NAN,
+                };
+                rx_packets = link.as_ref().map(|w| (w.rx_packets, Instant::now()));
+                let line = frame_line(&sec, &sample, link.as_ref(), rx_pps);
+                use std::io::Write;
+                if let Err(e) = writeln!(f, "{line}") {
+                    warn!("Frame stats: {e}");
+                    frame_stats = None;
+                }
+            }
             stats_dirty = true;
         }
         // The stats panel: redrawn once per second.
@@ -2458,6 +2488,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         }
     }
     if own_stats && let Some(p) = &args.stats_json {
+        let _ = std::fs::remove_file(frame_stats_path(p));
         for slot in 1..=MAX_MACS {
             let p = stats_path(p, slot);
             let _ = std::fs::remove_file(display2_path(&p));
@@ -2471,6 +2502,31 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
 /// A value for a summary line: rounded, or "-" when unknown.
 fn last_text(v: f32) -> String {
     if v.is_finite() { format!("{v:.0}") } else { "-".into() }
+}
+
+/// Where the Frame's own numbers go: `<stem>-frame<ext>` next to Mac 1's metrics file `path`.
+fn frame_stats_path(path: &std::path::Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    path.with_file_name(format!("{stem}-frame{ext}"))
+}
+
+/// One JSON line of the Frame's numbers. `t` is Unix time in seconds, like pippin's lines. Unknown values are
+/// null.
+fn frame_line(sec: &Second, s: &Sample, wifi: Option<&crate::netstats::Wifi>, rx_pps: f32) -> String {
+    let n = |v: f32| if v.is_finite() { serde_json::json!((v * 100.0).round() / 100.0) } else { serde_json::Value::Null };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    serde_json::json!({
+        "t": (t * 1000.0).round() / 1000.0,
+        "xr_frames": sec.frames, "drawn": sec.drawn, "textures": sec.textures,
+        "work_p50_ms": n(sec.work_p50), "work_p95_ms": n(sec.work_p95), "work_max_ms": n(sec.work_max),
+        "gpu_p50_ms": n(sec.gpu_ms), "pictures_min": n(sec.pictures_min),
+        "cpu_total": n(s.cpu_total), "cpu_fast_max": n(s.cpu_fast_max), "cpu_self": n(s.cpu_self),
+        "wifi_dbm": n(s.wifi_dbm), "wifi_rx_mbit": n(s.wifi_rx_mbit), "wifi_rx_pps": n(rx_pps),
+        "wifi_drops_ps": n(s.wifi_drops_ps), "udp_drops_ps": n(s.udp_drops_ps),
+        "beacon_loss": wifi.map(|w| w.beacon_loss), "tx_retries": wifi.map(|w| w.tx_retries),
+        "tx_failed": wifi.map(|w| w.tx_failed),
+    }).to_string()
 }
 
 /// Where pippin writes display 2's metrics: `<stem>-display2<ext>` next to `path`.
@@ -2491,9 +2547,69 @@ fn write_ppm(path: &std::path::Path, l: CanvasLayout, rgba: &[u8]) -> Result<()>
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where the frame time went, collected for the once-a-second log line.
+#[derive(Default)]
+struct Timings {
+    /// The draw callback (convert and submit), per drawn frame.
+    draw: Vec<f32>,
+    /// GPU time of the convert, per drawn frame.
+    gpu: Vec<f32>,
+    /// One loop without the wait for the frame sync: all our work in a frame. Over ~11 ms, the loop misses a
+    /// 90 Hz frame.
+    work: Vec<f32>,
+    /// The wait for the frame sync.
+    sync: Vec<f32>,
+    /// `SetOverlayTexture` for the screens, per call batch, and the number of calls.
+    texture: Vec<f32>,
+    textures: u32,
+    /// Placing overlays and reading controllers.
+    place: Vec<f32>,
+    last: Option<Instant>,
+}
+
+impl Timings {
+    /// Counts one frame (call once per loop, after `Xr::frame`).
+    fn frame(&mut self, t: &screenpane_openvr::FrameTimes) {
+        let now = Instant::now();
+        if let Some(last) = self.last {
+            self.work.push((now.duration_since(last).as_secs_f32() * 1000.0 - t.sync_ms).max(0.0));
+        }
+        self.last = Some(now);
+        self.sync.push(t.sync_ms);
+        self.place.push(t.place_ms);
+        if t.textures > 0 {
+            self.texture.push(t.texture_ms);
+            self.textures += t.textures;
+        }
+    }
+
+    fn clear(&mut self) {
+        let last = self.last;
+        *self = Self { last, ..Default::default() };
+    }
+}
+
+/// The value at quantile `q` (0..1) of `v` (sorts it); 0 if empty.
+fn quantile(v: &mut [f32], q: f32) -> f32 {
+    v.sort_by(f32::total_cmp);
+    v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
+}
+
+/// The numbers of the second `log_second` just logged.
+struct Second {
+    frames: u32,
+    drawn: u32,
+    textures: u32,
+    work_p50: f32,
+    work_p95: f32,
+    work_max: f32,
+    /// Pictures per second of the slowest tile (NaN with no tiles).
+    pictures_min: f32,
+    gpu_ms: f32,
+}
+
 fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames: &mut u32, wanted: &mut u32,
-    drawn: &mut u32, draw_ms: &mut Vec<f32>, gpu_ms: &mut Vec<f32>) -> Option<(f32, f32)> {
+    drawn: &mut u32, t: &mut Timings) -> Option<Second> {
     if second.elapsed() < Duration::from_secs(1) {
         return None;
     }
@@ -2501,19 +2617,21 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
     // Pictures per tile: the feeds' tiles one after the other (the order of the canvas tiles).
     let pics: Vec<u32> = feeds.iter().flat_map(|f| f.store.take_counts()).collect();
     let dec: Vec<String> = times.take().iter().map(|s| format!("{:.1}/{:.1}/{:.1}", s.p50, s.p95, s.max)).collect();
-    let q = |v: &mut Vec<f32>, q: f32| {
-        v.sort_by(f32::total_cmp);
-        v.get(((v.len() as f32 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
-    };
-    info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | draw cpu ms p50 {:.1} \
-        p95 {:.1} | gpu ms p50 {:.1} p95 {:.1} | decode ms p50/p95/max per tile [{}]", q(draw_ms, 0.5),
-        q(draw_ms, 0.95), q(gpu_ms, 0.5), q(gpu_ms, 0.95), dec.join(", "));
-    let out = (pics.iter().copied().min().map_or(f32::NAN, |p| p as f32), q(gpu_ms, 0.5));
-    gpu_ms.clear();
+    let q = quantile;
+    let work_max = t.work.iter().copied().fold(0.0, f32::max);
+    info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | work ms p50 {:.1} p95 {:.1} \
+        max {work_max:.1} | sync wait ms p50 {:.1} | draw cpu ms p50 {:.1} p95 {:.1} | gpu ms p50 {:.1} p95 {:.1} \
+        | textures {} ms p50 {:.1} p95 {:.1} | place ms p95 {:.1} | decode ms p50/p95/max per tile [{}]",
+        q(&mut t.work, 0.5), q(&mut t.work, 0.95), q(&mut t.sync, 0.5), q(&mut t.draw, 0.5), q(&mut t.draw, 0.95),
+        q(&mut t.gpu, 0.5), q(&mut t.gpu, 0.95), t.textures, q(&mut t.texture, 0.5), q(&mut t.texture, 0.95),
+        q(&mut t.place, 0.95), dec.join(", "));
+    let out = Second { frames: *frames, drawn: *drawn, textures: t.textures, work_p50: q(&mut t.work, 0.5),
+        work_p95: q(&mut t.work, 0.95), work_max, pictures_min: pics.iter().copied().min().map_or(f32::NAN, |p| p as f32),
+        gpu_ms: q(&mut t.gpu, 0.5) };
+    t.clear();
     *frames = 0;
     *wanted = 0;
     *drawn = 0;
-    draw_ms.clear();
     Some(out)
 }
 

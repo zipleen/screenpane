@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `Xr`: the app's XR shell, made of SteamVR overlays (ADR 0012, step 2).
 //!
-//! - One app-owned canvas image (R8G8B8A8_UNORM, sRGB-encoded bytes). Each screen is one overlay that shows a part
-//!   of it (texture bounds). The runtime copies the image on `SetOverlayTexture`.
+//! - One app-owned image per canvas column (Mac display; R8G8B8A8_UNORM, sRGB-encoded bytes). Each screen is one
+//!   overlay that shows its column's image. The runtime copies the image on `SetOverlayTexture`, so it is given
+//!   again only when that column changed (an idle Mac costs nothing). The converter leaves the images in
+//!   TRANSFER_SRC_OPTIMAL in its own submit: the CPU does not wait for the GPU in a frame. That the runtime's
+//!   copy is ordered after our work on the queue we give it is unverified (look for torn pictures).
 //! - UI panels (menu, stats, keyboard) are one overlay each, with premultiplied alpha.
 //! - The cursor is one overlay (straight alpha): the dot or a Mac cursor shape.
 //! - The app's space is the head position when the app started, level, yaw only (like OpenXR LOCAL). Every overlay
@@ -25,6 +28,8 @@ use crate::runtime::{ColorSpace, HmdMatrix34_t, Overlay, Runtime, Universe};
 use crate::sys;
 use crate::vulkan::{LayoutMover, OverlayImage, VulkanDevice, make_vulkan};
 
+/// The layout the `draw` callback of `Xr::frame` leaves the screen images in (SteamVR wants it at submit).
+pub const SCREEN_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
 /// Size of the cursor dot image in pixels.
 const CURSOR_PX: u32 = 64;
 /// The most Mac cursor shapes kept (`set_cursor_shape`). A shape is a small GPU image (at most a few hundred KB).
@@ -100,6 +105,22 @@ pub struct FrameInfo {
     pub dt: f32,
     /// Head pose (the view space), looking down its -Z.
     pub head: Option<Ray>,
+    /// Where the time of this frame went.
+    pub times: FrameTimes,
+}
+
+/// Time spent in the parts of one `Xr::frame`, in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTimes {
+    /// Waiting in `WaitFrameSync` (idle time, not work).
+    pub sync_ms: f32,
+    /// The `draw` callback (0 when nothing was drawn).
+    pub draw_ms: f32,
+    /// `SetOverlayTexture` calls for the screens, and how many.
+    pub texture_ms: f32,
+    pub textures: u32,
+    /// Placing the overlays, the cursor and the UI panels, and reading the controllers.
+    pub place_ms: f32,
 }
 
 // ---- Pure parts: matrices and bounds ----
@@ -214,6 +235,8 @@ pub(crate) struct Panel {
     has_texture: bool,
     /// The picture number last given to `SetOverlayTexture`.
     serial: u64,
+    /// The image last given to `SetOverlayTexture`.
+    image: Option<vk::Image>,
     width_m: Option<f32>,
     aspect: f32,
     bounds: Option<[f32; 4]>,
@@ -228,7 +251,7 @@ impl Panel {
         if premultiplied {
             overlay.set_flag(sys::VROverlayFlags_IsPremultiplied, true)?;
         }
-        Ok(Self { overlay, visible: false, has_texture: false, serial: 0, width_m: None, aspect: 1.0, bounds: None, curvature: 0.0 })
+        Ok(Self { overlay, visible: false, has_texture: false, serial: 0, image: None, width_m: None, aspect: 1.0, bounds: None, curvature: 0.0 })
     }
 
     fn set_texture(&mut self, vk: &VkContext, image: &OverlayImage, serial: u64) -> Result<()> {
@@ -236,6 +259,7 @@ impl Panel {
         self.overlay.set_vulkan_texture(vk, image.image, image.width, image.height, OverlayImage::FORMAT,
             ColorSpace::Gamma)?;
         self.serial = serial;
+        self.image = Some(image.image);
         self.has_texture = true;
         Ok(())
     }
@@ -297,12 +321,36 @@ struct Shape {
     hotspot: (u32, u32),
 }
 
-/// The canvas image and the layout it is in now.
-struct Canvas {
+/// The image of one canvas column (one Mac display).
+struct ColumnImage {
     image: OverlayImage,
-    layout: vk::ImageLayout,
+    /// Where the column is in the canvas: x, y, width, height (the image's size).
+    rect: (u32, u32, u32, u32),
     /// The number of the last picture drawn into it, from `Xr::pictures` (0 = none yet).
     drawn: u64,
+}
+
+/// The canvas: one image per column, and the canvas size (for the screens' texture coordinates).
+struct Canvas {
+    columns: Vec<ColumnImage>,
+    size: (u32, u32),
+}
+
+impl Canvas {
+    fn drawn(&self) -> bool {
+        self.columns.iter().any(|c| c.drawn > 0)
+    }
+
+    /// The column that screen `p` shows (the one with the middle of its texture range), and the texture bounds
+    /// inside that column's image.
+    fn column_of(&self, p: &Screen) -> Option<(&ColumnImage, [f32; 4])> {
+        let (cw, ch) = (self.size.0 as f32, self.size.1 as f32);
+        let mid = (p.u_range.0 + p.u_range.1) / 2.0 * cw;
+        let c = self.columns.iter().find(|c| mid >= c.rect.0 as f32 && mid < (c.rect.0 + c.rect.2) as f32)?;
+        let (x, y, w, h) = (c.rect.0 as f32, c.rect.1 as f32, c.rect.2 as f32, c.rect.3 as f32);
+        Some((c, texture_bounds(((p.u_range.0 * cw - x) / w, (p.u_range.1 * cw - x) / w),
+            ((p.v_range.0 * ch - y) / h, (p.v_range.1 * ch - y) / h))))
+    }
 }
 
 pub struct Xr {
@@ -414,15 +462,22 @@ impl Xr {
         Ok(())
     }
 
-    /// Makes sure the canvas image has this size.
-    pub fn ensure_quad(&mut self, width: u32, height: u32) -> Result<()> {
-        if self.canvas.as_ref().is_some_and(|c| c.image.width == width && c.image.height == height) {
+    /// Makes sure there is one image per canvas column, for these column rectangles (x, y, width, height) of a
+    /// canvas of `size`.
+    pub fn ensure_columns(&mut self, size: (u32, u32), rects: &[(u32, u32, u32, u32)]) -> Result<()> {
+        if self.canvas.as_ref().is_some_and(|c| c.size == size
+            && c.columns.iter().map(|c| c.rect).eq(rects.iter().copied()))
+        {
             return Ok(());
         }
         self.canvas = None;
-        let image = OverlayImage::new(&self.dev.vk, width, height)?;
-        info!("canvas image {width}x{height} {:?}", OverlayImage::FORMAT);
-        self.canvas = Some(Canvas { image, layout: vk::ImageLayout::UNDEFINED, drawn: 0 });
+        let mut columns = Vec::new();
+        for &rect in rects {
+            let image = OverlayImage::new(&self.dev.vk, rect.2, rect.3)?;
+            info!("screen image {}x{} {:?}", rect.2, rect.3, OverlayImage::FORMAT);
+            columns.push(ColumnImage { image, rect, drawn: 0 });
+        }
+        self.canvas = Some(Canvas { columns, size });
         Ok(())
     }
 
@@ -529,16 +584,18 @@ impl Xr {
         }
     }
 
-    /// One frame. If `draw` is given and the headset is worn (or `input.force`), the canvas image is passed to it
-    /// as `(image, bgr = false)` in COLOR_ATTACHMENT_OPTIMAL; `draw` must submit its GPU work before it returns.
-    /// The overlays are updated and shown once an image was drawn.
-    pub fn frame(&mut self, input: &FrameInput, draw: Option<&mut dyn FnMut(vk::Image, bool) -> Result<()>>)
+    /// One frame. If `draw` is given and the headset is worn (or `input.force`), the column images (one per
+    /// canvas column, from `ensure_columns`) are passed to it. `draw` must submit its GPU work, leave every image
+    /// it wrote in TRANSFER_SRC_OPTIMAL (in that submit: no CPU wait), and return which images changed. The
+    /// overlays are updated and shown once an image was drawn.
+    pub fn frame(&mut self, input: &FrameInput, draw: Option<&mut dyn FnMut(&[vk::Image]) -> Result<Vec<bool>>>)
         -> Result<FrameInfo> {
         let started = Instant::now();
         // A timeout is not an error.
         if !self.rt.wait_frame_sync(SYNC_TIMEOUT_MS)? {
             debug!("overlay frame sync: timeout");
         }
+        let mut times = FrameTimes { sync_ms: started.elapsed().as_secs_f32() * 1000.0, ..Default::default() };
         let should_render = self.worn();
         if (!should_render || self.hidden) && !input.force && started.elapsed() < Duration::from_millis(5) {
             // The sync may return at once while the headset is off: do not spin.
@@ -562,31 +619,33 @@ impl Xr {
         if may_draw
             && let (Some(c), Some(draw)) = (self.canvas.as_mut(), draw)
         {
-            // The converter updates only the changed tiles and expects COLOR_ATTACHMENT_OPTIMAL.
-            if c.layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
-                self.mover.move_image(c.image.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
-                c.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-            }
-            draw(c.image.image, false)?;
-            self.mover.move_image(c.image.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-            c.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            let t = Instant::now();
+            let images: Vec<vk::Image> = c.columns.iter().map(|c| c.image.image).collect();
+            let changed = draw(&images)?;
             self.pictures += 1;
-            c.drawn = self.pictures;
-            info.drew = true;
+            for (col, _) in c.columns.iter_mut().zip(&changed).filter(|(_, ch)| **ch) {
+                col.drawn = self.pictures;
+            }
+            info.drew = changed.iter().any(|&c| c);
+            times.draw_ms = t.elapsed().as_secs_f32() * 1000.0;
         }
 
+        let t = Instant::now();
         self.read_controllers(input, &mut info);
 
         let Some(origin) = self.origin else {
+            info.times = times;
             return Ok(info); // no head pose yet: nothing is placed
         };
-        self.update_screens(input, &origin, show)?;
+        let (tex_ms, textures) = self.update_screens(input, &origin, show)?;
         self.update_ui(input, &origin, show)?;
         if let Err(e) = self.update_cursor(input, &origin, show) {
             warn!("cursor: {e:#}");
         }
+        times.texture_ms = tex_ms;
+        times.textures = textures;
+        times.place_ms = t.elapsed().as_secs_f32() * 1000.0 - tex_ms;
+        info.times = times;
         Ok(info)
     }
 
@@ -628,29 +687,37 @@ impl Xr {
         }
     }
 
-    fn update_screens(&mut self, input: &FrameInput, origin: &HmdMatrix34_t, show: bool) -> Result<()> {
+    /// Places the screens. Returns the time in `SetOverlayTexture` (ms) and the number of calls.
+    fn update_screens(&mut self, input: &FrameInput, origin: &HmdMatrix34_t, show: bool) -> Result<(f32, u32)> {
         let rt = &self.rt;
-        let canvas = self.canvas.as_ref().filter(|c| c.drawn > 0);
+        let canvas = self.canvas.as_ref().filter(|c| c.drawn());
+        let (mut tex_ms, mut textures) = (0.0, 0);
         while self.screens.len() < input.panels.len() {
             let i = self.screens.len();
             self.screens.push(Panel::new(rt, &format!("screenpane.screen{i}"), &format!("ScreenPane screen {i}"),
                 SORT_SCREEN, false)?);
         }
         for (i, panel) in self.screens.iter_mut().enumerate() {
-            let (Some(p), Some(c)) = (input.panels.get(i), canvas) else {
+            let Some((p, (col, bounds))) = input.panels.get(i)
+                .and_then(|p| canvas.and_then(|c| c.column_of(p)).map(|cb| (p, cb)))
+                .filter(|(_, (col, _))| col.drawn > 0)
+            else {
                 panel.set_visible(false)?; // an extra overlay, or nothing drawn yet
                 continue;
             };
-            let img = &c.image;
-            if panel.serial != c.drawn {
-                panel.set_texture(&self.dev.vk, img, c.drawn)?;
+            let img = &col.image;
+            // A new image for this overlay: its column changed, or the overlay showed another column before.
+            if panel.serial != col.drawn || panel.image != Some(img.image) {
+                let t = Instant::now();
+                panel.set_texture(&self.dev.vk, img, col.drawn)?;
+                tex_ms += t.elapsed().as_secs_f32() * 1000.0;
+                textures += 1;
             }
             let pose = mat_mul(origin, &mat_from_pose(yaw_quat(p.yaw), p.center));
             panel.set_curve(p.width_m, p.radius())?;
-            panel.update(&pose, p.width_m, p.height_m, texture_bounds(p.u_range, p.v_range),
-                (img.width, img.height), show)?;
+            panel.update(&pose, p.width_m, p.height_m, bounds, (img.width, img.height), show)?;
         }
-        Ok(())
+        Ok((tex_ms, textures))
     }
 
     fn update_ui(&mut self, input: &FrameInput, origin: &HmdMatrix34_t, show: bool) -> Result<()> {
@@ -681,7 +748,7 @@ impl Xr {
     }
 
     fn update_cursor(&mut self, input: &FrameInput, origin: &HmdMatrix34_t, show: bool) -> Result<()> {
-        let have_picture = self.canvas.as_ref().is_some_and(|c| c.drawn > 0);
+        let have_picture = self.canvas.as_ref().is_some_and(Canvas::drawn);
         let Some(c) = input.cursor.filter(|_| have_picture) else {
             if let Some(p) = self.cursor.as_mut() {
                 p.set_visible(false)?;

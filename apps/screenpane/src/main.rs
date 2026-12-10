@@ -164,8 +164,31 @@ pub fn connect(mac: &MacArgs, stats_json: Option<PathBuf>) -> Result<(Session, R
 pub fn start_session(mut cfg: session::Config, request: DisplayRequest, displays: u32) -> (Session, Receiver<Event>) {
     let (tx, rx) = unbounded();
     cfg.two_displays = displays > 1;
-    let session = Session::start(cfg, request, Arc::new(stats::ChannelSink(tx)));
+    let sink = Arc::new(stats::ChannelSink(tx));
+    // pippin's threads (receive, decode, libavcodec's slice threads) inherit the nice value of the thread that
+    // starts the session: start it from a thread below the render loop's priority.
+    let session = std::thread::scope(|s| s.spawn(|| {
+        lower_this_thread(DECODE_NICE);
+        Session::start(cfg, request, sink)
+    }).join()).expect("session start thread");
     (session, rx)
+}
+
+/// Nice value of the session's threads. The render loop stays at 0: when the cores are busy, it gets the CPU
+/// first, so a frame is not late because of decoding (f1frame measured this on the Frame: decode at +5 removed the
+/// slow render frames). Decode is still most of the CPU when the render loop is idle.
+const DECODE_NICE: i32 = 5;
+
+/// Sets the nice value of the calling thread (Linux: a per-thread value, inherited by threads it starts).
+fn lower_this_thread(nice: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, nice) != 0 {
+            warn!("could not lower the session threads' priority: {}", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = nice;
 }
 
 /// Asks for the password on the terminal and makes the session settings. The password stays in memory only

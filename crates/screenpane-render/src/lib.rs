@@ -142,12 +142,22 @@ impl CanvasLayout {
     }
 }
 
-/// A target image (one of a swapchain's images) and the tiles it does not have yet.
+/// A target image (one of a swapchain's images, or one display's image) and the tiles it does not have yet.
 struct Target {
     image: vk::Image,
     stale: Vec<bool>,
-    /// Written at least once: it is in COLOR_ATTACHMENT_OPTIMAL and holds the other tiles.
+    /// Written at least once: it is in `layout` and holds the other tiles.
     written: bool,
+    /// The layout the last submit left it in.
+    layout: vk::ImageLayout,
+}
+
+/// Where a submit copies the converted tiles: `image` holds the canvas rectangle `rect` (x, y, width, height),
+/// its top left corner at (0, 0) of the image.
+#[derive(Clone, Copy, Debug)]
+pub struct Dest {
+    pub image: vk::Image,
+    pub rect: (u32, u32, u32, u32),
 }
 
 /// One plane of a decoded tile: `height` rows of `width` bytes, `stride` bytes apart.
@@ -352,6 +362,26 @@ impl Converter {
     /// the target is B8G8R8A8.
     pub fn submit(&mut self, target: vk::Image, bgr: bool) -> Result<()> {
         let l = self.layout;
+        let dest = Dest { image: target, rect: (0, 0, l.canvas_width(), l.height()) };
+        self.submit_to(&[dest], bgr, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).map(|_| ())
+    }
+
+    /// Like `submit`, but one image per canvas column (Mac display): `targets[i]` holds column `i` (its own width
+    /// and visible height). The images end in `final_layout`; the layout change is part of the same submit, so
+    /// the CPU does not wait for the GPU. Returns, per column, whether its image changed.
+    pub fn submit_columns(&mut self, targets: &[vk::Image], final_layout: vk::ImageLayout) -> Result<Vec<bool>> {
+        let l = self.layout;
+        if targets.len() != l.columns().len() {
+            bail!("{} target images for {} canvas columns", targets.len(), l.columns().len());
+        }
+        let dests: Vec<Dest> = targets.iter().enumerate()
+            .filter_map(|(i, &image)| l.column_rect(i).map(|rect| Dest { image, rect }))
+            .collect();
+        self.submit_to(&dests, false, final_layout)
+    }
+
+    fn submit_to(&mut self, dests: &[Dest], bgr: bool, final_layout: vk::ImageLayout) -> Result<Vec<bool>> {
+        let l = self.layout;
         let all = self.fresh || !self.partial || self.last_bgr != Some(bgr);
         let convert: Vec<u32> = (0..l.tiles()).filter(|&t| all || self.dirty[t as usize]).collect();
         self.last_bgr = Some(bgr);
@@ -360,22 +390,37 @@ impl Converter {
                 tg.stale[t as usize] = true;
             }
         }
-        let ti = match self.targets.iter().position(|tg| tg.image == target) {
-            Some(i) => i,
-            None => {
-                if self.targets.len() >= 8 {
-                    self.targets.clear(); // old swapchain images
+        // Per destination: its old layout and the canvas rectangles to copy into it (already in image coordinates).
+        let mut jobs: Vec<(vk::Image, vk::ImageLayout, Vec<(u32, u32, u32, u32, u32, u32)>)> = Vec::new();
+        for dest in dests {
+            let (x0, y0, w0, h0) = dest.rect;
+            let inside = |t: u32| l.tile_rect(t).is_some_and(|(x, y, _, _)| x >= x0 && x < x0 + w0 && y >= y0 && y < y0 + h0);
+            let ti = match self.targets.iter().position(|tg| tg.image == dest.image) {
+                Some(i) => i,
+                None => {
+                    if self.targets.len() >= 8 {
+                        self.targets.clear(); // old swapchain images
+                    }
+                    self.targets.push(Target { image: dest.image, stale: vec![true; l.tiles() as usize], written: false,
+                        layout: vk::ImageLayout::UNDEFINED });
+                    self.targets.len() - 1
                 }
-                self.targets.push(Target { image: target, stale: vec![true; l.tiles() as usize], written: false });
-                self.targets.len() - 1
+            };
+            let tg = &mut self.targets[ti];
+            let copy: Vec<u32> = (0..l.tiles())
+                .filter(|&t| inside(t) && (!self.partial || !tg.written || tg.stale[t as usize])).collect();
+            let old = if tg.written && self.partial { tg.layout } else { vk::ImageLayout::UNDEFINED };
+            tg.stale.iter_mut().for_each(|s| *s = false);
+            if copy.is_empty() && tg.written {
+                jobs.push((dest.image, old, Vec::new())); // nothing new: it keeps its layout
+                continue;
             }
-        };
-        let tg = &mut self.targets[ti];
-        let copy: Vec<u32> = (0..l.tiles()).filter(|&t| !self.partial || !tg.written || tg.stale[t as usize]).collect();
-        let target_old = if tg.written && self.partial { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }
-            else { vk::ImageLayout::UNDEFINED };
-        tg.stale.iter_mut().for_each(|s| *s = false);
-        tg.written = true;
+            tg.written = true;
+            tg.layout = final_layout;
+            let rects = rects_of(&l, &copy).into_iter().map(|(x, y, w, h)| (x, y, x - x0, y - y0, w, h)).collect();
+            jobs.push((dest.image, old, rects));
+        }
+        let changed: Vec<bool> = jobs.iter().map(|j| !j.2.is_empty()).collect();
         let d = &self.vk.device;
         let color = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0,
@@ -386,6 +431,11 @@ impl Converter {
             .image(image).old_layout(old).new_layout(new).src_access_mask(src).dst_access_mask(dst)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .subresource_range(color);
+        let final_access = match final_layout {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags::TRANSFER_READ,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
+            _ => vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        };
         unsafe {
             d.reset_fences(&[self.fence])?;
             d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
@@ -439,28 +489,34 @@ impl Converter {
                 d.cmd_dispatch(self.cmd, w.div_ceil(16), h.div_ceil(16), 1);
             }
 
-            // 3. RGBA -> target.
+            // 3. RGBA -> targets. A target may still be read by earlier work on the queue (the runtime's copy
+            // of the last picture): wait for all earlier commands before writing it.
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(), &[], &[], &[
                     barrier(self.rgba.image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ),
-                    barrier(target, target_old, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
-                ]);
-            let regions: Vec<vk::ImageCopy> = rects_of(&l, &copy).into_iter().map(|(x, y, w, h)| {
-                let at = vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
-                vk::ImageCopy { src_subresource: layers, src_offset: at, dst_subresource: layers, dst_offset: at,
-                    extent: vk::Extent3D { width: w, height: h, depth: 1 } }
-            }).collect();
-            if !regions.is_empty() {
-                d.cmd_copy_image(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target,
+                        vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ)]);
+            let to_write: Vec<_> = jobs.iter().filter(|j| !j.2.is_empty())
+                .map(|(image, old, _)| barrier(*image, *old, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::MEMORY_READ, vk::AccessFlags::TRANSFER_WRITE)).collect();
+            if !to_write.is_empty() {
+                d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(), &[], &[], &to_write);
+            }
+            for (image, _, rects) in jobs.iter().filter(|j| !j.2.is_empty()) {
+                let regions: Vec<vk::ImageCopy> = rects.iter().map(|&(sx, sy, dx, dy, w, h)| vk::ImageCopy {
+                    src_subresource: layers, src_offset: vk::Offset3D { x: sx as i32, y: sy as i32, z: 0 },
+                    dst_subresource: layers, dst_offset: vk::Offset3D { x: dx as i32, y: dy as i32, z: 0 },
+                    extent: vk::Extent3D { width: w, height: h, depth: 1 } }).collect();
+                d.cmd_copy_image(self.cmd, self.rgba.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
             }
-            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[
-                    barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_READ),
-                ]);
+            let to_final: Vec<_> = jobs.iter().filter(|j| !j.2.is_empty())
+                .map(|(image, _, _)| barrier(*image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, final_layout,
+                    vk::AccessFlags::TRANSFER_WRITE, final_access)).collect();
+            if !to_final.is_empty() {
+                d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(), &[], &[], &to_final);
+            }
             if let Some(pool) = self.queries {
                 d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
             }
@@ -470,7 +526,7 @@ impl Converter {
         self.query_pending = self.queries.is_some();
         self.dirty.iter_mut().for_each(|t| *t = false);
         self.fresh = false;
-        Ok(())
+        Ok(changed)
     }
 }
 
