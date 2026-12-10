@@ -27,5 +27,5 @@ ScreenPane is a native Steam Frame XR app: Mac screen sharing (Apple High Perfor
 - Module layout: `docs/decisions/0002-module-layout.md`.
 - Facts about limits and libraries, with sources: `docs/research.md`.
 - Build, test and device test plan (Mac and Frame): `docs/testing.md`.
-- Keyboard path, layouts and dead keys (accents): `docs/keyboard.md`.
+- Keyboard path, layouts, dead keys (accents) and the mouse pointer: `docs/keyboard.md`.
 

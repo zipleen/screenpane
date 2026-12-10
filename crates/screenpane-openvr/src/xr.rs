@@ -10,7 +10,7 @@
 //! - Controllers: IVRInput (`crate::input`, step 3). While the SteamVR dashboard is open, `focused()` is false and
 //!   `FrameInfo::hands` stay default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ use crate::vulkan::{LayoutMover, OverlayImage, VulkanDevice, make_vulkan};
 
 /// Size of the cursor dot image in pixels.
 const CURSOR_PX: u32 = 64;
+/// The most Mac cursor shapes kept (`set_cursor_shape`). A shape is a small GPU image (at most a few hundred KB).
+const MAX_CURSOR_SHAPES: usize = 256;
 /// The biggest image side we ask for.
 const MAX_SIDE: u32 = 8192;
 /// How long `frame` waits for the overlay frame sync.
@@ -321,6 +323,8 @@ pub struct Xr {
     canvas: Option<Canvas>,
     dot: Option<OverlayImage>,
     shapes: HashMap<u32, Shape>,
+    /// The ids in `shapes`, oldest first.
+    shape_order: VecDeque<u32>,
     /// Number of canvas pictures drawn so far. It never goes back, also when the canvas image is made again, so a
     /// picture number is never used twice.
     pictures: u64,
@@ -354,7 +358,7 @@ impl Xr {
             }
         };
         Ok(Self { dash: None, hidden: false, keyboard_gen: 0, pictures: 0, input, dashboard: false, on_ui: [false; 2], high: [false; 2], screens: Vec::new(), ui_state: [None, None, None], cursor: None, cursor_key: None, rt,
-            canvas: None, dot: None, shapes: HashMap::new(), mover, dev, origin: None, exiting: false,
+            canvas: None, dot: None, shapes: HashMap::new(), shape_order: VecDeque::new(), mover, dev, origin: None, exiting: false,
             last_frame: None })
     }
 
@@ -460,15 +464,23 @@ impl Xr {
     }
 
     /// Keeps the Mac's cursor shape `id` (straight-alpha RGBA, `width` x `height`, hotspot in pixels) for
-    /// `CursorDraw::shape`. Shapes are cached by id; at most 64 are kept.
+    /// `CursorDraw::shape`. Shapes are cached by id; at most `MAX_CURSOR_SHAPES` are kept, and the oldest goes
+    /// first. The Mac sends a shape once and later only its id, so a shape we drop cannot be drawn again until the
+    /// Mac sends a new one: keep many (a long session used more than 70, seen 2026-12-10).
     pub fn set_cursor_shape(&mut self, id: u32, width: u32, height: u32, hotspot: (u32, u32), rgba: &[u8])
         -> Result<()> {
         if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
             bail!("cursor shape {width}x{height} with {} bytes", rgba.len());
         }
-        if self.shapes.len() >= 64 {
-            self.shapes.clear();
-            self.cursor_key = None;
+        if !self.shapes.contains_key(&id) {
+            while self.shapes.len() >= MAX_CURSOR_SHAPES {
+                let Some(old) = self.shape_order.pop_front() else { break };
+                self.shapes.remove(&old);
+                if self.cursor_key == Some(Some(old)) {
+                    self.cursor_key = None;
+                }
+            }
+            self.shape_order.push_back(id);
         }
         let image = self.static_image(width, height, rgba)?;
         self.shapes.insert(id, Shape { image, hotspot });

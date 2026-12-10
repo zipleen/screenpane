@@ -1214,6 +1214,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // The cursor shape of each feed (the drawn one is the focused feed's), the pointer routing to the Macs, the
     // keys that are down and the Mac of the last pointer event (ADR 0011).
     let mut cursor_shapes: Vec<CursorKind> = Vec::new();
+    // XR cursor ids (`macs::cursor_id`) of the Mac's empty (0x0) shapes, which hide the pointer. The Mac can later
+    // send only the id, and pippin may no longer have the shape for it.
+    let mut hiding_ids: std::collections::HashSet<u32> = Default::default();
     let mut router = macs::Router::default();
     let mut held_keys = macs::HeldKeys::default();
     let mut routed_to: Option<usize> = None;
@@ -1311,7 +1314,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             for c in news.cursors.into_iter().filter(|_| !gone.contains(&fi)) {
                 let id = macs::cursor_id(fi, c.cache_id);
                 cursor_shapes[fi] = match (c.width, c.height, &c.rgba) {
-                    (0, _, _) | (_, 0, _) => CursorKind::Hidden,
+                    // A real empty picture: the Mac hid its pointer.
+                    (0, _, Some(_)) | (_, 0, Some(_)) => {
+                        hiding_ids.insert(id);
+                        CursorKind::Hidden
+                    }
                     (w, h, Some(rgba)) if c.fresh || !xr.has_cursor_shape(id) => {
                         let hot = (c.hotspot.0.min(w - 1) as u32, c.hotspot.1.min(h - 1) as u32);
                         match xr.set_cursor_shape(id, w as u32, h as u32, hot, rgba) {
@@ -1322,8 +1329,14 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                             }
                         }
                     }
+                    // Only the id (pippin had no picture for it): our copy, else our dot. Never hide here: that
+                    // hid the pointer for good after pippin's cache was full (2026-12-10).
                     _ if xr.has_cursor_shape(id) => CursorKind::Mac(id),
-                    _ => CursorKind::Dot,
+                    _ if hiding_ids.contains(&id) => CursorKind::Hidden,
+                    _ => {
+                        debug!("cursor id {:#x} has no picture; drawing the dot", c.cache_id);
+                        CursorKind::Dot
+                    }
                 };
             }
         }
