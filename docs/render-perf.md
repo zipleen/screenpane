@@ -166,6 +166,26 @@ pippin's threads (and libavcodec's, which inherit it) never use that CPU: the re
 fast core. `--decode-on-all-cores` turns it off. To check: the `session threads on CPUs` log line, and
 `taskset -p <tid>` on a decode thread.
 
+The first version (fcccfb9) also kept pippin's receive threads off the render core. With both Macs showing
+video, the five decode cores were full, `video-rx` read the socket too late, and the Frame dropped 200-1100
+packets/s from a full UDP socket buffer (`udp_drops_ps`; 0 before), with 20-50% loss, freezes and blocks
+(11:40-11:42). Now the render loop gives the `*-rx` threads its own CPU set back once a second
+(`free_receive_threads`); only the decoders stay off the render core.
+
+### Power on battery alone (11:36-11:42, process 43326)
+
+Source: `stats-43326-frame.jsonl`, `power_w` (battery gauge, nothing on USB-C).
+
+| State | Frame power, median (p10-p90) | ScreenPane CPU (% of Frame) |
+|---|---|---|
+| ScreenPane open, no pictures | 7.6 W (6.9-9.4) | 1 |
+| both Macs, screens quiet | 17.3 W (11.5-21.6) | 30 |
+| both Macs, video on both | 20.4-22 W (14-25) | 52 |
+
+The battery fell from 57% to 50% in about 6 minutes. Receiving and decoding pictures costs about 10 W, even
+with quiet screens: the Macs still send 35-60 pictures/s (see below). The decode is the cost, so fewer
+pictures to decode is the next large step.
+
 Also seen: Mac 1's tiles 1-3 (below the menu bar) arrive at about 36 pictures/s even with nothing moving there;
 tile 0 (menu bar with a stats app) at 4-10/s. Cause unknown.
 

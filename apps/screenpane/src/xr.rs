@@ -1106,6 +1106,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     // display 1's, as `<stem>-display2<ext>`.
     // The Wi-Fi link: read in a thread, started when the stats panel is first shown or debug logs are on.
     let mut wifi: Option<WifiWatch> = None;
+    let mut seen_threads = std::collections::HashSet::new();
     let mut drop_rates = Rates::default();
     let mut wifi_logged: Option<Instant> = None;
     // The Frame's numbers once a second, next to the Macs' metrics files (`<stem>-frame<ext>`), to line up a loss
@@ -2385,6 +2386,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
             let mut sample = Sample::unknown();
             let live = feeds.iter().any(Feed::is_live);
+            if live && !args.decode_on_all_cores {
+                crate::free_receive_threads(&mut seen_threads);
+            }
             if wifi.is_none() && (stats_on || (live && args.measure) || tracing::enabled!(tracing::Level::DEBUG)) {
                 wifi = Some(WifiWatch::start());
             }

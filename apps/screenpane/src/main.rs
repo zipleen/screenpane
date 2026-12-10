@@ -204,6 +204,39 @@ fn keep_off_render_core() {
     }
 }
 
+/// Gives pippin's network receive threads (`video-rx`, `ctrl-rx`, ...) the calling thread's CPU set back (call it
+/// from the render thread). They inherit the session threads' set without the render core; with the decoders
+/// busy on the other cores, they then read the sockets too late and the socket buffer overflows: 200-1100
+/// packets/s dropped, 20-50% loss, with both Macs showing video (2026-12-10 11:40). `done`: thread ids already
+/// seen. Cheap: reads about 30 short files.
+pub fn free_receive_threads(done: &mut std::collections::HashSet<i32>) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return };
+        let mut set = std::mem::zeroed::<libc::cpu_set_t>();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        for t in tasks.flatten() {
+            let Some(tid) = t.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+            if !done.insert(tid) {
+                continue;
+            }
+            let name = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+            if !name.trim_end().ends_with("-rx") {
+                continue;
+            }
+            if libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+                info!("receive thread {} ({tid}) may use every CPU again", name.trim_end());
+            } else {
+                warn!("receive thread {tid}: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = done;
+}
+
 /// Nice value of the session's threads. The render loop stays at 0: when the cores are busy, it gets the CPU
 /// first, so a frame is not late because of decoding (f1frame measured this on the Frame: decode at +5 removed the
 /// slow render frames). Decode is still most of the CPU when the render loop is idle.
