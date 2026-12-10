@@ -86,6 +86,10 @@ pub struct MenuState {
     pub full_canvas_copy: bool,
     /// After a lost packet: keep showing the damaged picture (smear) instead of freezing the tile.
     pub smear_after_loss: bool,
+    /// Measurements are on: frame times, power and the Wi-Fi link each second (log line and the Frame's file).
+    pub measure: bool,
+    /// The Macs send 30 pictures a second (else 60).
+    pub mac_fps_30: bool,
     /// Scrolling (stick and mouse wheel): speed factor (1 = default) and reversed direction.
     pub scroll_speed: f32,
     pub scroll_reverse: bool,
@@ -309,6 +313,8 @@ pub enum Action {
     DebugLog(bool),
     FullCanvasCopy(bool),
     SmearAfterLoss(bool),
+    Measure(bool),
+    MacFps30(bool),
     ScrollSpeed(f32),
     ScrollReverse(bool),
     Recentre,
@@ -957,6 +963,14 @@ fn draw_app(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Ve
                 s.full_canvas_copy, "Whole canvas uses more GPU. Try it only if parts flicker with old pictures.") {
                 actions.push(Action::FullCanvasCopy(v));
             }
+            if let Some(v) = choice(ui, rects, "Measurements", ["On", "Off"], s.measure,
+                "Frame times, power and Wi-Fi each second, in the log and a file. Uses a little CPU.") {
+                actions.push(Action::Measure(v));
+            }
+            if let Some(v) = choice(ui, rects, "Mac frame rate", ["30", "60"], s.mac_fps_30,
+                "30 uses less battery on the Frame and the Mac. A change connects to the Macs again.") {
+                actions.push(Action::MacFps30(v));
+            }
         }
     }
 }
@@ -1426,7 +1440,7 @@ mod tests {
             resolution: Resolution::P1080, width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
             arc_angle_deg: 62.5, curve: 0.0, cursor_scale: 2.0,
             scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false,
-            smear_after_loss: false,
+            smear_after_loss: false, measure: false, mac_fps_30: false,
             layouts: LAYOUTS.to_vec(), layout: Some(0), connect: None, mic: MicState::default(),
             macs: Vec::new(), can_add_mac: false, keyboard_panel: false }
     }
@@ -1544,6 +1558,8 @@ mod tests {
         assert_eq!(click(&mut m, &s, "Log: Detailed"), vec![Action::DebugLog(true)]);
         assert_eq!(click(&mut m, &s, "Picture copy: Whole canvas"), vec![Action::FullCanvasCopy(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Smear"), vec![Action::SmearAfterLoss(true)]);
+        assert_eq!(click(&mut m, &s, "Measurements: On"), vec![Action::Measure(true)]);
+        assert_eq!(click(&mut m, &s, "Mac frame rate: 30"), vec![Action::MacFps30(true)]);
         assert_eq!(click(&mut m, &s, "After a lost packet: Freeze"), vec![], "already in use");
     }
 

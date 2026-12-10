@@ -493,8 +493,86 @@ impl History {
     }
 }
 
+/// The Frame's power, from the kernel's power supply files (`/sys/class/power_supply`). The battery gauge gives
+/// current (negative: discharging) and voltage; the USB-C port gives the input current and voltage. NaN where
+/// unknown. Unverified: whether the port's `current_now` is measured or only the negotiated limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Power {
+    /// Watts out of the battery (negative while it charges).
+    pub battery_w: f32,
+    /// Watts in through the USB-C port.
+    pub usb_w: f32,
+    pub battery_pct: f32,
+}
+
+impl Power {
+    pub fn read() -> Self {
+        Self::from_dir(std::path::Path::new("/sys/class/power_supply"))
+    }
+
+    /// What the Frame uses: battery out plus USB in.
+    pub fn total_w(&self) -> f32 {
+        match (self.battery_w.is_finite(), self.usb_w.is_finite()) {
+            (true, true) => self.battery_w + self.usb_w,
+            (true, false) => self.battery_w,
+            (false, true) => self.usb_w,
+            (false, false) => f32::NAN,
+        }
+    }
+
+    fn from_dir(dir: &std::path::Path) -> Self {
+        let mut out = Self { battery_w: f32::NAN, usb_w: f32::NAN, battery_pct: f32::NAN };
+        let num = |d: &std::path::Path, f: &str| std::fs::read_to_string(d.join(f)).ok()
+            .and_then(|t| t.trim().parse::<f64>().ok());
+        let Ok(entries) = std::fs::read_dir(dir) else { return out };
+        let mut supplies: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        supplies.sort();
+        for d in supplies {
+            let kind = std::fs::read_to_string(d.join("type")).unwrap_or_default();
+            // Microamps and microvolts. A battery without current_now (a controller's) is skipped.
+            let (Some(ua), Some(uv)) = (num(&d, "current_now"), num(&d, "voltage_now")) else { continue };
+            let w = (ua * uv / 1e12) as f32;
+            match kind.trim() {
+                "Battery" if !out.battery_w.is_finite() => {
+                    out.battery_w = -w;
+                    out.battery_pct = num(&d, "capacity").map_or(f32::NAN, |c| c as f32);
+                }
+                "USB" if num(&d, "online") != Some(0.0) => out.usb_w = out.usb_w.max(0.0) + w.abs(),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn power_from_the_supply_files() {
+        use super::Power;
+        let dir = std::env::temp_dir().join(format!("screenpane-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |name: &str, files: &[(&str, &str)]| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for (f, v) in files {
+                std::fs::write(d.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        // Values seen on the Frame (2026-12-10): a controller battery without current, the gauge, the port.
+        put("hidpp_battery_0", &[("type", "Battery"), ("status", "Discharging")]);
+        put("max1720x_bat_7-36", &[("type", "Battery"), ("current_now", "-144375"), ("voltage_now", "7953592"),
+            ("capacity", "64")]);
+        put("tcpm-source-psy", &[("type", "USB"), ("current_now", "1670000"), ("voltage_now", "12000000")]);
+        let p = Power::from_dir(&dir);
+        assert!((p.battery_w - 1.148).abs() < 0.01, "{p:?}");
+        assert!((p.usb_w - 20.04).abs() < 0.01, "{p:?}");
+        assert!((p.total_w() - 21.19).abs() < 0.02);
+        assert_eq!(p.battery_pct, 64.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Power::from_dir(&dir).total_w().is_nan());
+    }
+
     #[test]
     fn usb_network() {
         use std::net::Ipv4Addr;

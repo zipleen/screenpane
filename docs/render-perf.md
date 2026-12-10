@@ -123,6 +123,19 @@ Source: `stats-31410*.jsonl` (819 s) and `iw dev wlan0 link` at 10:59.
 - Found on the way: libavcodec wrote every missing-reference error to stderr (190,000 lines in the
   terminal during the loss). Now quiet (`set_log_level(false)` in `main`).
 
+## Power: four runs to find where it goes (to do)
+
+The Frame used about 21 W at 10:59 (USB-C in about 20 W, battery out about 1 W; `/sys/class/power_supply`).
+Unknown how much of it is ScreenPane. Turn on Debug, Measurements; then about 2 minutes each, with nothing else
+changed (same place, same Wi-Fi, headset on):
+1. SteamVR only: ScreenPane not running. Read power with
+   `cat /sys/class/power_supply/{max1720x_bat_7-36,tcpm-source-psy-*}/{current,voltage}_now`.
+2. ScreenPane connected to both Macs, both screens still (no pictures sent).
+3. Both Macs at 60 pictures a second (for example a video on each Mac).
+4. The same with Debug, Mac frame rate: 30.
+
+2 minus 1 is ScreenPane at rest; 3 minus 2 is decode and draw at 60/s; 4 shows what half the pictures save.
+
 ## Can the GPU or the hardware decoder decode?
 
 - Hardware decoder (`iris`, V4L2): **no**. It has no 4:4:4 output, and a 4:4:4 clip failed

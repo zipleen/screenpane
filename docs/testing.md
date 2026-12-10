@@ -204,11 +204,17 @@ print SKIPPED there).
   replay a glitch offline (`replays_local_recordings` in `crates/screenpane-render/tests/pipeline.rs`). Private
   screen content: never in git.
 - Display 2's metrics: `stats-<pid>-display2.jsonl` next to display 1's.
-- The Frame's own numbers, once a second while a Mac is connected: `stats-<pid>-frame.jsonl` next to Mac 1's
-  file. `t` is Unix time like pippin's lines, so a second with loss on a Mac lines up with what the Frame saw:
+- Measurements (`--measure`, or Debug, Measurements: On; off by default, they cost a little CPU and a
+  process start for `iw` twice a second): the Frame's own numbers, once a second while a Mac is connected, in
+  `stats-<pid>-frame.jsonl` next to Mac 1's file, and the `xr frames` log line below. `t` is Unix time like pippin's lines, so a second with loss on a Mac lines up with what the Frame saw:
   XR loop frames, work time (p50/p95/max), screen textures given to SteamVR, CPU, Wi-Fi signal and rate, Wi-Fi
   packets received per second (`wifi_rx_pps`, all traffic), drops by the Wi-Fi driver (`wifi_drops_ps`) and by
-  full UDP socket buffers (`udp_drops_ps`), beacon loss, tx retries and failures (counters since connected).
+  full UDP socket buffers (`udp_drops_ps`), beacon loss, tx retries and failures (counters since connected),
+  and power: `battery_w` (out of the battery; negative while it charges), `usb_w` (in through USB-C), `power_w`
+  (the sum: what the Frame uses), `battery_pct`. From `/sys/class/power_supply`; unverified whether the USB-C
+  current is measured or only the negotiated limit.
+- `--mac-fps-30` (or Debug, Mac frame rate: 30): the Macs send 30 pictures a second. A change in the menu
+  starts new sessions (pippin changes the frame rate only with a new offer).
 - The `xr frames` log line (once a second): loop frames; `work ms` = one loop without the frame-sync wait (over
   about 11 ms, the loop misses a 90 Hz frame), with the render thread's CPU time (less than the wall time: the
   thread waited or had no core); `sync wait ms`; `draw ms` (convert and submit) with its thread CPU time and its

@@ -166,6 +166,13 @@ pub struct XrArgs {
     /// After a lost packet, keep decoding the damaged pictures (pippin `AfterLoss::Conceal`). Menu only.
     #[arg(skip)]
     pub smear_after_loss: bool,
+    /// Measure each second: frame times (with the render thread's CPU time), power, the Wi-Fi link. Written to
+    /// the log (`xr frames` line) and to `stats-<pid>-frame.jsonl` next to the Macs' metrics. Also in the menu.
+    #[arg(long)]
+    pub measure: bool,
+    /// Ask the Macs for 30 pictures a second, not 60 (less decode work and less power). Also in the menu.
+    #[arg(long)]
+    pub mac_fps_30: bool,
     /// Debug: write every access unit the decoders get (Annex B, with an index next to it) to this file, and
     /// display 2's to `<name>-display2.<ext>`, for replaying a glitch offline. Private screen content: keep it on
     /// the Frame or in `tests/`, never in git.
@@ -811,6 +818,12 @@ pub fn apply_settings(a: &mut XrArgs, typed: &dyn Fn(&str) -> bool, s: &Settings
     if let Some(v) = s.get::<bool>("smear_after_loss") {
         a.smear_after_loss = v;
     }
+    if !typed("measure") && let Some(v) = s.get::<bool>("measure") {
+        a.measure = v;
+    }
+    if !typed("mac_fps_30") && let Some(v) = s.get::<bool>("mac_fps_30") {
+        a.mac_fps_30 = v;
+    }
     if !typed("wheel_clicks") && let Some(v) = s.get::<u32>("wheel_clicks").filter(|v| (1..=50).contains(v)) {
         a.wheel_clicks = v;
     }
@@ -893,7 +906,7 @@ fn connect_now(form: &mut Option<ConnectForm>, feeds: &mut Vec<Feed>, args: &XrA
             f.error = Some("This Mac is already in the session.".into());
         }
         Ok((cfg, request)) => {
-            cfg.op.lock().after_loss = after_loss(args.smear_after_loss);
+            set_op(&cfg, args);
             info!("connecting to {}", mac.host);
             f.error = None;
             f.busy = true;
@@ -998,6 +1011,17 @@ fn after_removal<T>(router: &mut macs::Router, held_keys: &mut macs::HeldKeys, c
 }
 
 /// What pippin does with the pictures after a lost packet.
+/// The menu's choices in a new session's operating point.
+fn set_op(cfg: &session::Config, args: &XrArgs) {
+    let mut op = cfg.op.lock();
+    op.after_loss = after_loss(args.smear_after_loss);
+    op.fps = mac_fps(args.mac_fps_30);
+}
+
+fn mac_fps(thirty: bool) -> pippin_core::session::Fps {
+    if thirty { pippin_core::session::Fps::Thirty } else { pippin_core::session::Fps::Sixty }
+}
+
 fn after_loss(smear: bool) -> pippin_core::session::AfterLoss {
     if smear { pippin_core::session::AfterLoss::Conceal } else { pippin_core::session::AfterLoss::Idr }
 }
@@ -1157,6 +1181,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     bail!("both Macs have the address {}: the shared media ports need two addresses", a.0.host);
                 }
                 configs.into_iter().zip(&macs).enumerate().map(|(i, ((cfg, request), (mac, _)))| {
+                    set_op(&cfg, &args);
                     Feed::live(Live::start(cfg, request, displays_per_mac, args.reconnect == crate::Toggle::On)
                         .with_host(&mac.host)).with_stats(args.stats_json.as_deref(), i + 1)
                 }).collect()
@@ -1615,6 +1640,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     debug_log: tracing::enabled!(target: "pippin_core::session::media", tracing::Level::DEBUG),
                     full_canvas_copy: args.full_canvas_copy,
                     smear_after_loss: args.smear_after_loss,
+                    measure: args.measure,
+                    mac_fps_30: args.mac_fps_30,
                     scroll_speed: scroll_factor,
                     scroll_reverse,
                     layouts: LAYOUTS.iter().map(|l| l.0).collect(),
@@ -1892,6 +1919,24 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                         l.cfg.op.lock().after_loss = after_loss(on);
                     }
                 }
+                Action::Measure(on) => {
+                    info!("measurements {}", if on { "on" } else { "off" });
+                    args.measure = on;
+                    if !on {
+                        // The file closes; a new one (appended) when measurements are on again.
+                        frame_stats = None;
+                    }
+                }
+                Action::MacFps30(on) => {
+                    info!("Mac frame rate: {}; connecting again", if on { 30 } else { 60 });
+                    args.mac_fps_30 = on;
+                    // pippin changes the frame rate only with a new offer, which a running session cannot
+                    // send from here: a new session does it.
+                    for l in feeds.iter_mut().filter_map(Feed::live_mut) {
+                        l.cfg.op.lock().fps = mac_fps(on);
+                        l.restart();
+                    }
+                }
                 Action::ScrollSpeed(f) => {
                     scroll_factor = f;
                     pointer.set_scroll_speed(args.scroll_speed * f);
@@ -2136,8 +2181,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 let feeds = &mut feeds;
                 let spans = mac_layout.as_ref().map(|l| l.spans.as_slice()).unwrap_or(&[]);
                 let tm = &mut timings;
+                tm.measure = args.measure;
                 xr.frame(&frame_input, Some(&mut |images| {
-                    let (t0, cpu0) = (Instant::now(), thread_cpu_ms());
+                    let (t0, cpu0) = (Instant::now(), if tm.measure { thread_cpu_ms() } else { 0.0 });
                     // The previous frame's GPU work: normally done long ago (a whole frame of time).
                     conv.wait_idle()?;
                     if let Some(ms) = conv.take_gpu_ms() {
@@ -2167,7 +2213,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1000.0;
                     let end = Instant::now();
                     tm.draw.push(ms(t0, end));
-                    tm.draw_cpu.push(thread_cpu_ms() - cpu0);
+                    if tm.measure {
+                        tm.draw_cpu.push(thread_cpu_ms() - cpu0);
+                    }
                     tm.wait.push(ms(t0, t1));
                     tm.copy.push(ms(t1, t2));
                     tm.submit.push(ms(t2, end));
@@ -2310,6 +2358,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         frames += 1;
         wanted += info.should_render as u32;
         drawn += info.drew as u32;
+        timings.measure = args.measure;
         timings.frame(&info.times);
         if let Some(sec) = log_second(&mut second, &feeds, &times, &mut frames, &mut wanted, &mut drawn,
             &mut timings)
@@ -2332,7 +2381,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
             let mut sample = Sample::unknown();
             let live = feeds.iter().any(Feed::is_live);
-            if wifi.is_none() && (stats_on || live || tracing::enabled!(tracing::Level::DEBUG)) {
+            if wifi.is_none() && (stats_on || (live && args.measure) || tracing::enabled!(tracing::Level::DEBUG)) {
                 wifi = Some(WifiWatch::start());
             }
             // Is the stream on Wi-Fi at all? With the Mac on the USB cable, Wi-Fi numbers are not the stream's.
@@ -2366,7 +2415,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             sample.pictures_min = pictures_min;
             sample.gpu_ms = gpu;
             history.push(sample);
-            if live && frame_stats.is_none()
+            if live && args.measure && frame_stats.is_none()
                 && let Some(p) = &args.stats_json
             {
                 let path = frame_stats_path(p);
@@ -2384,7 +2433,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     _ => f32::NAN,
                 };
                 rx_packets = link.as_ref().map(|w| (w.rx_packets, Instant::now()));
-                let line = frame_line(&sec, &sample, link.as_ref(), rx_pps);
+                let line = frame_line(&sec, &sample, link.as_ref(), rx_pps, &crate::netstats::Power::read());
                 use std::io::Write;
                 if let Err(e) = writeln!(f, "{line}") {
                     warn!("Frame stats: {e}");
@@ -2460,6 +2509,8 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         s.set("mic", mic.enabled);
         s.set("full_canvas_copy", args.full_canvas_copy);
         s.set("smear_after_loss", args.smear_after_loss);
+        s.set("measure", args.measure);
+        s.set("mac_fps_30", args.mac_fps_30);
         s.set("side_angle_deg", args.side_angle_deg.map_or("arc".to_owned(), |d| format!("{d:.0}")));
         // The log filter only when chosen in the menu (a filter typed with --log or written by hand stays).
         if let Some(on) = log_choice {
@@ -2520,7 +2571,8 @@ fn frame_stats_path(path: &std::path::Path) -> PathBuf {
 
 /// One JSON line of the Frame's numbers. `t` is Unix time in seconds, like pippin's lines. Unknown values are
 /// null.
-fn frame_line(sec: &Second, s: &Sample, wifi: Option<&crate::netstats::Wifi>, rx_pps: f32) -> String {
+fn frame_line(sec: &Second, s: &Sample, wifi: Option<&crate::netstats::Wifi>, rx_pps: f32,
+    power: &crate::netstats::Power) -> String {
     let n = |v: f32| if v.is_finite() { serde_json::json!((v * 100.0).round() / 100.0) } else { serde_json::Value::Null };
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     serde_json::json!({
@@ -2533,6 +2585,8 @@ fn frame_line(sec: &Second, s: &Sample, wifi: Option<&crate::netstats::Wifi>, rx
         "wifi_drops_ps": n(s.wifi_drops_ps), "udp_drops_ps": n(s.udp_drops_ps),
         "beacon_loss": wifi.map(|w| w.beacon_loss), "tx_retries": wifi.map(|w| w.tx_retries),
         "tx_failed": wifi.map(|w| w.tx_failed),
+        "power_w": n(power.total_w()), "battery_w": n(power.battery_w), "usb_w": n(power.usb_w),
+        "battery_pct": n(power.battery_pct),
     }).to_string()
 }
 
@@ -2581,13 +2635,15 @@ struct Timings {
     /// Placing overlays and reading controllers.
     place: Vec<f32>,
     last: Option<Instant>,
+    /// Measurements are on (`--measure`): the CPU times are read (a system call each) and the line is logged.
+    measure: bool,
 }
 
 impl Timings {
     /// Counts one frame (call once per loop, after `Xr::frame`).
     fn frame(&mut self, t: &screenpane_openvr::FrameTimes) {
         let now = Instant::now();
-        let cpu = thread_cpu_ms();
+        let cpu = if self.measure { thread_cpu_ms() } else { 0.0 };
         if let Some(last) = self.last {
             self.work.push((now.duration_since(last).as_secs_f32() * 1000.0 - t.sync_ms).max(0.0));
             self.work_cpu.push(cpu - self.last_cpu);
@@ -2603,8 +2659,8 @@ impl Timings {
     }
 
     fn clear(&mut self) {
-        let (last, last_cpu) = (self.last, self.last_cpu);
-        *self = Self { last, last_cpu, ..Default::default() };
+        let (last, last_cpu, measure) = (self.last, self.last_cpu, self.measure);
+        *self = Self { last, last_cpu, measure, ..Default::default() };
     }
 }
 
@@ -2650,14 +2706,16 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
     let dec: Vec<String> = times.take().iter().map(|s| format!("{:.1}/{:.1}/{:.1}", s.p50, s.p95, s.max)).collect();
     let q = quantile;
     let work_max = t.work.iter().copied().fold(0.0, f32::max);
-    info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | work ms p50 {:.1} p95 {:.1} \
-        max {work_max:.1} (thread cpu p95 {:.1}) | sync wait ms p50 {:.1} | draw ms p50 {:.1} p95 {:.1} (thread cpu \
-        p95 {:.1}; gpu wait p95 {:.1}, copy p95 {:.1}, submit p95 {:.1}) | gpu ms p50 {:.1} p95 {:.1} | textures {} \
-        ms p50 {:.1} p95 {:.1} | place ms p95 {:.1} | decode ms p50/p95/max per tile [{}]",
-        q(&mut t.work, 0.5), q(&mut t.work, 0.95), q(&mut t.work_cpu, 0.95), q(&mut t.sync, 0.5),
-        q(&mut t.draw, 0.5), q(&mut t.draw, 0.95), q(&mut t.draw_cpu, 0.95), q(&mut t.wait, 0.95),
-        q(&mut t.copy, 0.95), q(&mut t.submit, 0.95), q(&mut t.gpu, 0.5), q(&mut t.gpu, 0.95), t.textures,
-        q(&mut t.texture, 0.5), q(&mut t.texture, 0.95), q(&mut t.place, 0.95), dec.join(", "));
+    if t.measure {
+        info!("xr frames {frames} (render {wanted}, drawn {drawn}) | pictures/tile {pics:?} | work ms p50 {:.1} p95 {:.1} \
+            max {work_max:.1} (thread cpu p95 {:.1}) | sync wait ms p50 {:.1} | draw ms p50 {:.1} p95 {:.1} (thread cpu \
+            p95 {:.1}; gpu wait p95 {:.1}, copy p95 {:.1}, submit p95 {:.1}) | gpu ms p50 {:.1} p95 {:.1} | textures {} \
+            ms p50 {:.1} p95 {:.1} | place ms p95 {:.1} | decode ms p50/p95/max per tile [{}]",
+            q(&mut t.work, 0.5), q(&mut t.work, 0.95), q(&mut t.work_cpu, 0.95), q(&mut t.sync, 0.5),
+            q(&mut t.draw, 0.5), q(&mut t.draw, 0.95), q(&mut t.draw_cpu, 0.95), q(&mut t.wait, 0.95),
+            q(&mut t.copy, 0.95), q(&mut t.submit, 0.95), q(&mut t.gpu, 0.5), q(&mut t.gpu, 0.95), t.textures,
+            q(&mut t.texture, 0.5), q(&mut t.texture, 0.95), q(&mut t.place, 0.95), dec.join(", "));
+    }
     let out = Second { frames: *frames, drawn: *drawn, textures: t.textures, work_p50: q(&mut t.work, 0.5),
         work_p95: q(&mut t.work, 0.95), work_max, pictures_min: pics.iter().copied().min().map_or(f32::NAN, |p| p as f32),
         gpu_ms: q(&mut t.gpu, 0.5) };
