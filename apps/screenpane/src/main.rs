@@ -165,13 +165,43 @@ pub fn start_session(mut cfg: session::Config, request: DisplayRequest, displays
     let (tx, rx) = unbounded();
     cfg.two_displays = displays > 1;
     let sink = Arc::new(stats::ChannelSink(tx));
-    // pippin's threads (receive, decode, libavcodec's slice threads) inherit the nice value of the thread that
-    // starts the session: start it from a thread below the render loop's priority.
+    // pippin's threads (receive, decode, libavcodec's slice threads) inherit the nice value and the CPU set of the
+    // thread that starts the session: start it from a thread below the render loop's priority, kept off the
+    // render core.
     let session = std::thread::scope(|s| s.spawn(|| {
         lower_this_thread(DECODE_NICE);
+        if RENDER_CORE.load(std::sync::atomic::Ordering::Relaxed) {
+            keep_off_render_core();
+        }
         Session::start(cfg, request, sink)
     }).join()).expect("session start thread");
     (session, rx)
+}
+
+/// Keep one core free of decode threads for the render loop (`--decode-on-all-cores` turns it off).
+pub static RENDER_CORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Takes the last CPU of the process's set out of this thread's set (threads it starts inherit it): the render
+/// loop then always finds a fast core that the decoders do not use. With six decode threads on six cores, the
+/// render thread's plane copy took 10-15 ms instead of 4 (2026-12-10, `taskset -c 2-7`, both Macs busy).
+/// On the Frame the last CPUs are the fast ones (2-7 A720, 0-1 A520: `docs/spikes/decoder-spike.md`).
+/// Needs three CPUs or more; else nothing changes.
+fn keep_off_render_core() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::cpu_set_t>();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+        let (Some(&render), true) = (cpus.last(), cpus.len() >= 3) else { return };
+        libc::CPU_CLR(render, &mut set);
+        if libc::sched_setaffinity(libc::gettid(), std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+            info!("session threads on CPUs {:?}; CPU {render} kept for the render loop", &cpus[..cpus.len() - 1]);
+        } else {
+            warn!("could not keep the session threads off CPU {render}: {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 /// Nice value of the session's threads. The render loop stays at 0: when the cores are busy, it gets the CPU

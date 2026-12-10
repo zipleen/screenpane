@@ -170,6 +170,9 @@ pub struct XrArgs {
     /// the log (`xr frames` line) and to `stats-<pid>-frame.jsonl` next to the Macs' metrics. Also in the menu.
     #[arg(long)]
     pub measure: bool,
+    /// Let the decode threads use every CPU (by default the last CPU of the set is kept for the render loop).
+    #[arg(long)]
+    pub decode_on_all_cores: bool,
     /// Ask the Macs for 30 pictures a second, not 60 (less decode work and less power). Also in the menu.
     #[arg(long)]
     pub mac_fps_30: bool,
@@ -1091,6 +1094,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let first_request = wanted_display(displays_per_mac, args.resolution);
     // pippin's per-second metrics go to a file the stats panel reads: --stats-json, else one in the runtime folder
     // (memory), removed at the end.
+    crate::RENDER_CORE.store(!args.decode_on_all_cores, std::sync::atomic::Ordering::Relaxed);
     let own_stats = args.stats_json.is_none();
     if own_stats {
         let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())).join("screenpane");

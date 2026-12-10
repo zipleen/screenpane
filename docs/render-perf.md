@@ -157,6 +157,18 @@ changes are the Frame's changes.
   still sent 50-60 pictures/s per tile. The Macs seem to ignore the 60 fps flag in High Performance mode
   (unverified: the flag in the sent offer was not checked on the wire).
 
+### Render core (11:29-11:30 run, both Macs busy)
+
+With `taskset -c 2-7`, the six decode threads and the render thread shared six cores. In busy seconds the
+render thread's plane copy took 10-15 ms (4 ms when quiet) while its CPU time stayed at 5-6 ms, and the loop fell
+to 71-80/s. Now the thread that starts a session takes the last CPU of the process's set out of its own set, so
+pippin's threads (and libavcodec's, which inherit it) never use that CPU: the render loop always finds a free
+fast core. `--decode-on-all-cores` turns it off. To check: the `session threads on CPUs` log line, and
+`taskset -p <tid>` on a decode thread.
+
+Also seen: Mac 1's tiles 1-3 (below the menu bar) arrive at about 36 pictures/s even with nothing moving there;
+tile 0 (menu bar with a stats app) at 4-10/s. Cause unknown.
+
 ## Can the GPU or the hardware decoder decode?
 
 - Hardware decoder (`iris`, V4L2): **no**. It has no 4:4:4 output, and a 4:4:4 clip failed
