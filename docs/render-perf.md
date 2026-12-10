@@ -108,6 +108,21 @@ Source: `stats-31410-frame.jsonl` and the run's `xr frames` lines (Frame, `~/scr
   first seconds) happened before the Frame, as in `docs/research.md` section 10.
 - Torn pictures: not checked yet (ask the user).
 
+## The same run after 10:54: the Wi-Fi link, not the Frame's CPU
+
+Source: `stats-31410*.jsonl` (819 s) and `iw dev wlan0 link` at 10:59.
+- From 10:54 the Wi-Fi receive rate fell from about 1650 to about 870 Mbit/s (one spatial stream: `EHT-NSS 1`,
+  was 2), and the Frame's send rate was 34 Mbit/s (`40MHz EHT-MCS 0`, was about 2400). Signal stayed at -48 to
+  -56 dBm. Cause unknown (interference, the access point, or the user's position; unverified).
+- Both Macs lost packets in the same seconds (2-14 lost access units per tile per second on each), so the
+  cause is on the common path (the Frame's Wi-Fi link or the access point). The Frame itself dropped almost
+  nothing (UDP socket drops 0, driver drops at most 1-2/s).
+- About every 5 s, `iw`'s received-packet counter did not move for a second (`wifi_rx_pps` 0) while pippin
+  still counted video packets: the driver's station numbers were not updated. Unverified why.
+- ScreenPane's CPU fell (0.4-46% of the Frame), the Frame was 68% idle: no CPU limit.
+- Found on the way: libavcodec wrote every missing-reference error to stderr (190,000 lines in the
+  terminal during the loss). Now quiet (`set_log_level(false)` in `main`).
+
 ## Can the GPU or the hardware decoder decode?
 
 - Hardware decoder (`iris`, V4L2): **no**. It has no 4:4:4 output, and a 4:4:4 clip failed

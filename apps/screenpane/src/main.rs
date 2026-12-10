@@ -276,6 +276,10 @@ fn main() -> Result<()> {
         let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
         tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer()).init();
         let _ = LOG_RELOAD.set(Box::new(move |f| handle.reload(f).is_ok()));
+        // libavcodec's own messages go to stderr, one line per missing reference picture after a loss: tens of
+        // thousands of lines a minute on a lossy link (seen 2026-12-10), each a write (and over ssh, a send).
+        // pippin's own logs already count the losses and keyframe requests: keep libavcodec quiet.
+        pippin_core::video::decoder::set_log_level(false);
     };
     match cli.cmd {
         Cmd::Stats(a) => {
