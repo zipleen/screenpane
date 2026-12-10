@@ -137,6 +137,26 @@ changed (same place, same Wi-Fi, headset on):
 
 2 minus 1 is ScreenPane at rest; 3 minus 2 is decode and draw at 60/s; 4 shows what half the pictures save.
 
+### First runs (11:25-11:29, battery bank plugged in all the time)
+
+Source: `stats-40942*.jsonl`. The bank stayed plugged in, so the numbers are battery charge (negative) or
+discharge (positive), not the Frame's use. If the bank gave the same power all the time (unverified), the
+changes are the Frame's changes.
+
+| Time | State | Battery W (median) | ScreenPane CPU (% of Frame) | Pictures/s per tile (Mac 1 / Mac 2) |
+|---|---|---|---|---|
+| 11:25:15 | ScreenPane open, no Mac | -5.8 | 1 | - |
+| 11:25:30 | Mac 1 connected, screens "still" | -2.4 | 14 | 37 / - |
+| 11:26:45-11:27:30 | both Macs, video on both | +4 to +6.5 | 55-60 | 50-55 / 60 |
+| 11:28:15-11:29:00 | the same, "30 fps" chosen | +4 to +6 | 42-58 | 53 / 60 |
+
+- From no Mac to two Macs with video: about 10-12 W more (if the bank's power was constant). ScreenPane's CPU
+  (software decode) is the large part; the GPU convert is 2-5 ms a frame.
+- "Still" screens are not still for the encoder: Mac 1 sent about 37 pictures/s per tile with nothing moving.
+- The 30 fps choice reached pippin (its metrics say `fps 30`, and the offer is made from it), but both Macs
+  still sent 50-60 pictures/s per tile. The Macs seem to ignore the 60 fps flag in High Performance mode
+  (unverified: the flag in the sent offer was not checked on the wire).
+
 ## Can the GPU or the hardware decoder decode?
 
 - Hardware decoder (`iris`, V4L2): **no**. It has no 4:4:4 output, and a 4:4:4 clip failed
