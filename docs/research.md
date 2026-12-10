@@ -161,7 +161,31 @@ Decision 2026-11-15: option A only (ADR 0001). Decoder spike plan: `docs/spikes/
 4. Write ADRs for: language on the headset (C++ vs Swift), option A vs B, and the input path (Bluetooth/USB
    devices on the Frame vs Mac keyboard and mouse).
 
+## 10. Stalls with two Macs: the Macs, not the Frame (measured 2026-12-10)
+Session 09:17-10:07 (50 min), two Macs on Ethernet, one 4K virtual display each, Frame on 6 GHz Wi-Fi, a video
+meeting with the mic. Source: the run log and `stats-*.jsonl` of that session (copied to `tests/`, not in git).
+- Stuck picture (`frozen_ms` >= 300 in a second): Mac 192.168.2.192 27 s, Mac 192.168.2.87 114 s. They are not
+  at the same time: 3 seconds with both (within 1 s), and chance alone gives 3.1. A Frame cause (its Wi-Fi, CPU
+  or GPU) would stop both Macs together. Packet loss is the same: not at the same time more than chance.
+- In most stuck seconds the video still arrives (tiles 40-60 fps, no loss) but nothing is shown: the decoder
+  waits for a keyframe after a loss, and the Mac takes 0.5-3.3 s to send it (`recovery_max_ms`, `kf_stall`).
+- Mac .87 (the meeting): 30-38 fps while it sends 0.8-1.5 MB/s, jitter p95 366 ms (Mac .192: 57 fps, 74 ms,
+  same Wi-Fi path). Bursty, late frames from one Mac only: its encoder or sender does not keep up.
+- Frame side, same session: CPU 58 % idle, GPU p95 8-10 ms, decode avg 3-4 ms per picture, no memory pressure.
+- Not the cause of the stalls, but it limits smoothness: the XR loop runs 35-55 times a second (not 90), one
+  Mac or two, so a tile shows at most about 40 pictures a second. Unverified why.
+- The two Macs (user, 2026-12-10) are hosts, not VMs: a MacBook Pro M4 and a Mac mini M4. Which address is
+  which is not recorded here. The Mac mini also runs a macOS VM all the time (where Claude runs), and disk space
+  is almost full on both the VM and the Mac mini. Likely reason for one Mac struggling: unverified.
+- Good news for the performance tests: the Frame keeps up with two 4K streams and a meeting for 50 min.
+
 ## Open questions
+- Where are video packets lost? Known (ADR 0009, "Where video packets are lost", 2026-11-28): the Mac sends
+  them and the Frame's `wlan0` never gets them; not the Frame's driver or UDP buffer. Not proved yet: whether
+  the access point got them. Next step (not started): the user has ssh access to the access point; capture
+  there at the same time as on the Mac and the Frame (`tcpdump`, headers only), and compare by SSRC and
+  sequence number with `tests/loss/compare.py`. That shows if the loss is before the access point (wired side,
+  or the Mac's network) or on the air to the Frame.
 - Can an HP client ask the Mac for 4:2:0 HEVC? (Read pippin/iShareScreen source — read only, AGPL.)
 - Tile size and count in the HP stream; does it help multi-core software decode?
 - Does SteamVR use mipmaps of a quad-layer swapchain when it downsamples?
