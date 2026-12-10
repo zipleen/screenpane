@@ -174,9 +174,9 @@ meeting with the mic. Source: the run log and `stats-*.jsonl` of that session (c
 - Frame side, same session: CPU 58 % idle, GPU p95 8-10 ms, decode avg 3-4 ms per picture, no memory pressure.
 - Not the cause of the stalls, but it limits smoothness: the XR loop runs 35-55 times a second (not 90), one
   Mac or two, so a tile shows at most about 40 pictures a second. Unverified why.
-- The two Macs (user, 2026-12-10) are hosts, not VMs: a MacBook Pro M4 and a Mac mini M4. Which address is
-  which is not recorded here. The Mac mini also runs a macOS VM all the time (where Claude runs), and disk space
-  is almost full on both the VM and the Mac mini. Likely reason for one Mac struggling: unverified.
+- The two Macs (user, 2026-12-10) are hosts, not VMs: the Mac mini M4 is 192.168.2.87 (the one that struggled)
+  and the MacBook Pro M4 is 192.168.2.192. The Mac mini also runs a macOS VM all the time (where Claude runs),
+  and disk space is almost full on both the VM and the Mac mini. Likely reason why .87 struggles (unverified).
 - Good news for the performance tests: the Frame keeps up with two 4K streams and a meeting for 50 min.
 
 ## Open questions
