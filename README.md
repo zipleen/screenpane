@@ -111,17 +111,26 @@ cd screenpane && tools/install-frame.sh
 
 ## Menu
 
+The menu looks like the Steam Frame's own menus: a list of pages on the left, buttons drawn as outlines.
+
+| Before you connect | While you are connected |
+|---|---|
+| ![The Your Macs page: one card for each saved Mac](docs/images/menu-your-macs.png) | ![The Screens page: screens, resolution, size, distance, height and curve](docs/images/menu-screens.png) |
+
 **Before you connect**
-- **Your Macs:** one card for each saved Mac. A Mac on the USB cable gets its own card.
+- **Connect to a Mac:** type a new Mac by hand: name, address, account, and the options that are kept for it.
+- **Your Macs:** one card for each saved Mac. A Mac on the USB cable gets its own card. Edit changes a saved Mac.
 - **Login:** type the password, or only the PIN if you saved it. Use a long PIN: a short one is easy to guess for
   someone who has a copy of the file.
-- **Edit:** name, address, account, and the options that are kept for this Mac.
+- **App settings:** the same for every Mac.
 
 **While you are connected**
 - **Screens:** one or two, resolution, size, distance, height, curve, and the angle of the second screen.
-- **Mac:** "Add a Mac" for a second one.
-- **Mic:** switch the microphone on, and pair it with the helper on the Mac.
-- **App:** pointer size, stats panel, scrolling, keyboard layout, and debug options.
+- **Macs:** "Add a Mac" for a second one.
+- **Microphone:** switch the microphone on, and pair it with the helper on the Mac.
+- **App settings:** pointer size, stats panel, scrolling, keyboard layout, and debug options.
+
+**Quit ScreenPane** is at the bottom of the list.
 
 ## Wi-Fi or USB cable
 
