@@ -62,3 +62,11 @@ The user asked for menus that look like SteamVR's on the Frame, from screenshots
   signs).
 - Not checked in the headset yet. A software render of the egui output (scratch tool, not in git) showed both.
 
+## A full-size keyboard (2026-12-11, user)
+- The keyboard panel has, around the main keys: a row of the Mac's own keys (Mission Control, App Windows, Show
+  Desktop, Apps, Spotlight, App Switcher), Cut, Copy, Paste, Undo and Redo on the left, and Insert, Home, Page Up,
+  forward Delete, End, Page Down and the arrows on the right. No number pad (the user: not needed).
+- The Mac's own keys send Apple's vendor keysyms, not shortcuts, so the Mac's shortcut settings do not matter (the
+  user asked for this). Details and sources: `docs/keyboard.md`.
+- The panel is 1560x540 pixels and 0.84 m wide, so each key keeps its size.
+

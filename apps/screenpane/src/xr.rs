@@ -248,9 +248,10 @@ fn stats_panel(l: &Arrangement) -> Screen {
 }
 
 /// Size of the keyboard panel image (pixels), its width (metres) and how far its top leans back (a keyboard on a
-/// desk). The key rows are 15 key units wide.
-const KEYBOARD_PX: (u32, u32) = (1120, 500);
-const KEYBOARD_WIDTH_M: f32 = 0.6;
+/// desk). A full-size keyboard: 20.4 key units wide (the main 15, Cut/Copy/Paste on the left, Home/End/the arrows on
+/// the right), each key the size it had when the panel was the main keys only (1120 px, 0.6 m).
+const KEYBOARD_PX: (u32, u32) = (1560, 540);
+const KEYBOARD_WIDTH_M: f32 = 0.84;
 const KEYBOARD_PITCH: f32 = 30.0 * std::f32::consts::PI / 180.0;
 
 /// Where the keyboard panel starts: in front of the user, below the bottom edge of the screens (a hand's width
@@ -1710,6 +1711,9 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 }
                 f.discard();
             }
+        } else if let Some((v, _)) = keyboard_view.as_mut() {
+            // Not shown: nothing stays down on the Mac (Command of the app switcher).
+            actions.extend(v.release());
         }
         // Text from the SteamVR keyboard goes to the Mac of the last pointer position, as complete presses. Not
         // while the Connect page or the Mic tab has a text field (they have their own keyboard). Never logged.
@@ -1773,7 +1777,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         for a in actions {
             match a {
                 // Never logged: they are what the user types (the password too).
-                Action::Key(_) | Action::MacKey { .. } => {}
+                Action::Key(_) | Action::MacKey { .. } | Action::MacKeyEvent { .. } => {}
                 a => info!("menu: {a:?}"),
             }
             match a {
@@ -1802,6 +1806,13 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                             session.key(down, ks);
                         }
                         keys_sent += 1;
+                    }
+                }
+                // One raw event: the Mac's own keys (a down only) and Command held by the app switcher.
+                Action::MacKeyEvent { down, keysym } => {
+                    if let Some(session) = feeds.get(router.focus()).and_then(Feed::session) {
+                        session.key(down, keysym);
+                        keys_sent += u32::from(down);
                     }
                 }
                 Action::Key(k) if form.is_none() => mic.key(k, mic_host.as_deref()),
@@ -2812,7 +2823,7 @@ mod tests {
         // The keyboard's highest point is below the screens' bottom edge, and in front of the screens.
         let top = k.point((0.5, 0.0), 0.0);
         assert!(top.y < screen_bottom, "top {top:?} under {screen_bottom}");
-        assert!(k.center.z > -1.5 && (0.55..=0.65).contains(&k.width_m));
+        assert!(k.center.z > -1.5 && (k.width_m - KEYBOARD_WIDTH_M).abs() < 1e-6);
         // It is a keyboard on a desk: the front edge is nearer to the user than the back edge.
         assert!(k.point((0.5, 1.0), 0.0).z > top.z);
     }

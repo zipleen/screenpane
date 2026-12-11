@@ -1,23 +1,52 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The keyboard panel: a Mac US (ANSI) keyboard that types into the Mac. It is its own XR panel (own swapchain),
-//! aimed at with the controller ray like the menu. Every key gives `Action::MacKey` with the keysym a physical
-//! keyboard sends. Shift, Control, Option and Command latch for the next key only; Caps Lock acts as Shift and stays
-//! on until it is pressed again. Words for the keys the font cannot draw (delete, return); the arrows are drawn.
-//! The look follows the Steam Frame's keyboards (dark body, filled key caps).
+//! The keyboard panel: a full-size Mac US (ANSI) keyboard that types into the Mac. It is its own XR panel (own
+//! swapchain), aimed at with the controller ray like the menu. Every key gives `Action::MacKey` with the keysym a
+//! physical keyboard sends. Shift, Control, Option and Command latch for the next key only; Caps Lock acts as Shift
+//! and stays on until it is pressed again. Words for the keys the font cannot draw (delete, return); the arrows are
+//! drawn. The look follows the Steam Frame's keyboards (dark body, filled key caps).
+//!
+//! Around the main keys: a row of the Mac's own keys on top (Mission Control, App Windows, Show Desktop, Apps:
+//! Apple's vendor keysyms, so the Mac's shortcut settings do not matter; Spotlight and the app switcher, which have
+//! none), Cut, Copy, Paste, Undo and Redo on the left, and Insert, Home, Page Up, forward Delete, End, Page Down and
+//! the arrows on the right.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::{Action, KeyMods, MenuFrame};
 
-/// The keys are 15 units (1u = one letter key) wide.
-const COLS: f32 = 15.0;
-/// Height of the title line above the keys, and of the Esc/F-key row, in units.
+/// The main keys are 15 units (1u = one letter key) wide; the column on the left is `SIDE` wide and the group on
+/// the right `NAV` wide, each `SPLIT` from the main keys.
+const MAIN: f32 = 15.0;
+const SIDE: f32 = 2.0;
+const NAV: f32 = 3.0;
+const SPLIT: f32 = 0.4;
+/// Where the main keys and the group on the right start.
+const MAIN_X: f32 = SIDE + SPLIT;
+const NAV_X: f32 = MAIN_X + MAIN + SPLIT;
+const COLS: f32 = NAV_X + NAV;
+/// Height of the title line above the keys, of the Mac row and of the Esc/F-key row, in units; the space under the
+/// Mac row.
 const HEADER: f32 = 0.55;
+const ROW_MAC: f32 = 0.7;
+const MAC_GAP: f32 = 0.15;
 const ROW0: f32 = 0.7;
 /// Space between keys, in units.
 const GAP: f32 = 0.1;
-/// The key units from the top of the keys to their bottom (the F-key row and five rows).
-const ROWS_H: f32 = ROW0 + 5.0;
+/// Top of the F-key row, and of the first of the five rows.
+const F_Y: f32 = ROW_MAC + MAC_GAP;
+const ROW1_Y: f32 = F_Y + ROW0;
+/// The key units from the top of the keys to their bottom.
+const ROWS_H: f32 = ROW1_Y + 5.0;
+
+/// Apple's vendor keysyms, as Apple's Screen Sharing sends them (a key down only) and the Mac's Screen Sharing
+/// agent takes them: it opens the view itself (read from the macOS 27 binaries: `ScreensharingAgent`'s
+/// `HandleVendorKeysym` takes these four, `-[SSEventSession toggleServerMissionControl]` sends 0x1008FD02).
+pub const VENDOR_APPS: u32 = 0x1008_fd00;
+pub const VENDOR_SHOW_DESKTOP: u32 = 0x1008_fd01;
+pub const VENDOR_MISSION_CONTROL: u32 = 0x1008_fd02;
+pub const VENDOR_APP_WINDOWS: u32 = 0x1008_fd03;
+/// Command, as `screenpane-hid` sends it (left Super).
+const XK_CMD: u32 = 0xffeb;
 
 /// Colours, in the style of the Steam Frame's keyboards: a dark navy body with round corners, filled keys with no
 /// outline and a darker lower edge (a key cap), quieter special keys, and Steam's blue for a latched modifier.
@@ -42,6 +71,14 @@ const XK_RIGHT: u32 = 0xff53;
 const XK_DOWN: u32 = 0xff54;
 const XK_F1: u32 = 0xffbe;
 const XK_SPACE: u32 = 0x20;
+const XK_HOME: u32 = 0xff50;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+/// Insert: the Mac takes it as Help.
+const XK_INSERT: u32 = 0xff63;
+const XK_DELETE: u32 = 0xffff;
+const CMD: KeyMods = KeyMods { shift: false, ctrl: false, option: false, cmd: true };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -54,6 +91,12 @@ enum Kind {
     Option,
     Cmd,
     Caps,
+    /// A shortcut with its own modifiers (Cut is Cmd+X), whatever is latched.
+    Combo(u32, KeyMods),
+    /// One of Apple's vendor keysyms (`VENDOR_*`).
+    Vendor(u32),
+    /// The app switcher: Command stays down, each press is a Tab (see `KeyboardView`).
+    Switcher,
 }
 
 /// One key: its name (for tests), the word on it (None: from the character), and its place in units.
@@ -106,41 +149,81 @@ fn chars(keys: &mut Vec<Key>, s: &str, x: f32, y: f32) {
     }
 }
 
-/// The keys, from the top row down, in units (15 wide).
+/// The keys, from the top row down, in units (`COLS` wide).
 fn layout() -> Vec<Key> {
-    let mut keys = vec![cell("esc", Some("Esc"), Kind::Sym(XK_ESCAPE), (0.0, 0.0, 1.5, ROW0))];
+    // The Mac row, over the main keys.
+    let mac: [(&str, &'static str, Kind); 6] = [
+        ("mission control", "Mission Control", Kind::Vendor(VENDOR_MISSION_CONTROL)),
+        ("app windows", "App Windows", Kind::Vendor(VENDOR_APP_WINDOWS)),
+        ("show desktop", "Show Desktop", Kind::Vendor(VENDOR_SHOW_DESKTOP)),
+        ("apps", "Apps", Kind::Vendor(VENDOR_APPS)),
+        ("spotlight", "Spotlight", Kind::Combo(XK_SPACE, CMD)),
+        ("app switcher", "App Switcher", Kind::Switcher),
+    ];
+    let w = MAIN / mac.len() as f32;
+    let mut keys: Vec<Key> = mac.into_iter().enumerate()
+        .map(|(i, (name, label, kind))| cell(name, Some(label), kind, (MAIN_X + w * i as f32, 0.0, w, ROW_MAC)))
+        .collect();
     // Row 0: Esc, F1 to F12.
+    keys.push(cell("esc", Some("Esc"), Kind::Sym(XK_ESCAPE), (MAIN_X, F_Y, 1.5, ROW0)));
     const F: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
     for (i, name) in F.iter().enumerate() {
-        keys.push(cell(name, Some(name), Kind::Sym(XK_F1 + i as u32), (1.5 + 1.125 * i as f32, 0.0, 1.125, ROW0)));
+        keys.push(cell(name, Some(name), Kind::Sym(XK_F1 + i as u32),
+            (MAIN_X + 1.5 + 1.125 * i as f32, F_Y, 1.125, ROW0)));
     }
     // The rows below: the plain keys, with the wide keys at the ends.
-    let y = |row: u32| ROW0 + (row - 1) as f32;
-    chars(&mut keys, "`1234567890-=", 0.0, y(1));
-    keys.push(cell("delete", Some("Delete"), Kind::Sym(XK_BACKSPACE), (13.0, y(1), 2.0, 1.0)));
-    keys.push(cell("tab", Some("Tab"), Kind::Sym(XK_TAB), (0.0, y(2), 1.5, 1.0)));
-    chars(&mut keys, "qwertyuiop[]", 1.5, y(2));
-    chars(&mut keys, "\\", 13.5, y(2));
-    keys.push(cell("caps lock", Some("Caps Lock"), Kind::Caps, (0.0, y(3), 1.75, 1.0)));
-    chars(&mut keys, "asdfghjkl;'", 1.75, y(3));
-    keys.push(cell("return", Some("Return"), Kind::Sym(XK_RETURN), (12.75, y(3), 2.25, 1.0)));
-    keys.push(cell("shift", Some("Shift"), Kind::Shift, (0.0, y(4), 2.25, 1.0)));
-    chars(&mut keys, "zxcvbnm,./", 2.25, y(4));
-    keys.push(cell("shift right", Some("Shift"), Kind::Shift, (12.25, y(4), 2.75, 1.0)));
-    // Row 5: modifiers, space, and the arrows as an inverted T (Up above Down, half height).
-    let r5 = y(5);
-    keys.extend([
-        cell("control", Some("Control"), Kind::Ctrl, (0.0, r5, 1.25, 1.0)),
-        cell("option", Some("Option"), Kind::Option, (1.25, r5, 1.25, 1.0)),
-        cell("cmd", Some("\u{2318} Cmd"), Kind::Cmd, (2.5, r5, 1.25, 1.0)),
-        cell("space", Some(""), Kind::Sym(XK_SPACE), (3.75, r5, 5.75, 1.0)),
-        cell("cmd right", Some("\u{2318} Cmd"), Kind::Cmd, (9.5, r5, 1.25, 1.0)),
-        cell("option right", Some("Option"), Kind::Option, (10.75, r5, 1.25, 1.0)),
-        cell("left", Some("left"), Kind::Sym(XK_LEFT), (12.0, r5 + 0.5, 1.0, 0.5)),
-        cell("up", Some("up"), Kind::Sym(XK_UP), (13.0, r5, 1.0, 0.5)),
-        cell("down", Some("down"), Kind::Sym(XK_DOWN), (13.0, r5 + 0.5, 1.0, 0.5)),
-        cell("right", Some("right"), Kind::Sym(XK_RIGHT), (14.0, r5 + 0.5, 1.0, 0.5)),
-    ]);
+    let y = |row: u32| ROW1_Y + (row - 1) as f32;
+    let x = |u: f32| MAIN_X + u;
+    chars(&mut keys, "`1234567890-=", x(0.0), y(1));
+    keys.push(cell("delete", Some("Delete"), Kind::Sym(XK_BACKSPACE), (x(13.0), y(1), 2.0, 1.0)));
+    keys.push(cell("tab", Some("Tab"), Kind::Sym(XK_TAB), (x(0.0), y(2), 1.5, 1.0)));
+    chars(&mut keys, "qwertyuiop[]", x(1.5), y(2));
+    chars(&mut keys, "\\", x(13.5), y(2));
+    keys.push(cell("caps lock", Some("Caps Lock"), Kind::Caps, (x(0.0), y(3), 1.75, 1.0)));
+    chars(&mut keys, "asdfghjkl;'", x(1.75), y(3));
+    keys.push(cell("return", Some("Return"), Kind::Sym(XK_RETURN), (x(12.75), y(3), 2.25, 1.0)));
+    keys.push(cell("shift", Some("Shift"), Kind::Shift, (x(0.0), y(4), 2.25, 1.0)));
+    chars(&mut keys, "zxcvbnm,./", x(2.25), y(4));
+    keys.push(cell("shift right", Some("Shift"), Kind::Shift, (x(12.25), y(4), 2.75, 1.0)));
+    // Row 5: the modifiers and space.
+    let mut at = 0.0;
+    for (name, label, kind, w) in [
+        ("control", "Control", Kind::Ctrl, 1.25),
+        ("option", "Option", Kind::Option, 1.25),
+        ("cmd", "\u{2318} Cmd", Kind::Cmd, 1.5),
+        ("space", "", Kind::Sym(XK_SPACE), 7.0),
+        ("cmd right", "\u{2318} Cmd", Kind::Cmd, 1.5),
+        ("option right", "Option", Kind::Option, 1.25),
+        ("control right", "Control", Kind::Ctrl, 1.25),
+    ] {
+        keys.push(cell(name, Some(label), kind, (x(at), y(5), w, 1.0)));
+        at += w;
+    }
+    // The column on the left: Cut, Copy, Paste, Undo, Redo.
+    for (i, (name, label, ch, mods)) in [
+        ("cut", "Cut", 'x', CMD),
+        ("copy", "Copy", 'c', CMD),
+        ("paste", "Paste", 'v', CMD),
+        ("undo", "Undo", 'z', CMD),
+        ("redo", "Redo", 'z', KeyMods { shift: true, ..CMD }),
+    ].into_iter().enumerate() {
+        keys.push(cell(name, Some(label), Kind::Combo(char_keysym(ch), mods), (0.0, y(1 + i as u32), SIDE, 1.0)));
+    }
+    // The group on the right: Insert, Home, Page Up; forward Delete, End, Page Down; the arrows as an inverted T.
+    for (name, label, ks, col, row) in [
+        ("insert", "Insert", XK_INSERT, 0, 1),
+        ("home", "Home", XK_HOME, 1, 1),
+        ("page up", "Page\nUp", XK_PAGE_UP, 2, 1),
+        ("forward delete", "Del", XK_DELETE, 0, 2),
+        ("end", "End", XK_END, 1, 2),
+        ("page down", "Page\nDown", XK_PAGE_DOWN, 2, 2),
+        ("up", "up", XK_UP, 1, 4),
+        ("left", "left", XK_LEFT, 0, 5),
+        ("down", "down", XK_DOWN, 1, 5),
+        ("right", "right", XK_RIGHT, 2, 5),
+    ] {
+        keys.push(cell(name, Some(label), Kind::Sym(ks), (NAV_X + col as f32, y(row), 1.0, 1.0)));
+    }
     keys
 }
 
@@ -202,10 +285,34 @@ fn key_label(p: &egui::Painter, k: &Key, rect: Rect, unit: f32, shift: bool) {
             p.arrow(c - v / 2.0, v, Stroke::new((0.05 * unit).max(1.5), LABEL));
         }
         _ => {
-            let size = if k.name.starts_with('F') && k.name.len() <= 3 { 0.28 } else { 0.25 };
-            p.text(c, Align2::CENTER_CENTER, k.label.unwrap_or(""), FontId::proportional(size * unit), LABEL);
+            let label = k.label.unwrap_or("");
+            let size = if k.name.starts_with('F') && k.name.len() <= 3 {
+                0.28
+            } else if label.contains('\n') {
+                0.21
+            } else {
+                0.25
+            };
+            p.text(c, Align2::CENTER_CENTER, label, FontId::proportional(size * unit), LABEL);
         }
     }
+}
+
+/// A key down and up as raw events, with Shift around it when `shift` (Command stays as it is).
+fn tap(keysym: u32, shift: bool) -> Vec<Action> {
+    const XK_SHIFT: u32 = 0xffe1;
+    let ev = |down, keysym| Action::MacKeyEvent { down, keysym };
+    let mut v = vec![ev(true, keysym), ev(false, keysym)];
+    if shift {
+        v.insert(0, ev(true, XK_SHIFT));
+        v.push(ev(false, XK_SHIFT));
+    }
+    v
+}
+
+/// Command up if the app switcher is open, and it is closed.
+fn release(switching: &mut bool) -> Vec<Action> {
+    if std::mem::take(switching) { vec![Action::MacKeyEvent { down: false, keysym: XK_CMD }] } else { vec![] }
 }
 
 /// The panel's egui context and the latches.
@@ -220,6 +327,9 @@ pub struct KeyboardView {
     mods: KeyMods,
     /// Caps Lock: Shift for every character key until it is pressed again.
     caps: bool,
+    /// The app switcher is open: Command is down on the Mac until a key chooses (Return, Space), cancels (Esc) or
+    /// is any other key, or the panel goes away (`release`).
+    switching: bool,
     keys: Vec<Key>,
     /// Where each key was in the last frame (points), by name, for tests.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -232,11 +342,17 @@ impl KeyboardView {
         ctx.set_pixels_per_point(pixels_per_point);
         crate::set_visuals(&ctx);
         Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, mods: KeyMods::default(),
-            caps: false, keys: layout(), rects: Default::default() }
+            caps: false, switching: false, keys: layout(), rects: Default::default() }
     }
 
     pub fn size_px(&self) -> (u32, u32) {
         self.size_px
+    }
+
+    /// Lets go of what the panel holds down on the Mac (Command of the app switcher). The app calls it when the
+    /// panel is not shown, so no key stays down.
+    pub fn release(&mut self) -> Vec<Action> {
+        release(&mut self.switching)
     }
 
     /// One frame. `typing_to`: which Mac gets the keys ("Mac 2: studio"), None with one Mac. `pointer`: where the
@@ -259,7 +375,8 @@ impl KeyboardView {
         let pad = 8.0;
         let unit = ((size.x - 2.0 * pad) / COLS).min((size.y - 2.0 * pad) / (HEADER + ROWS_H));
         let origin = Pos2::new((size.x - COLS * unit) / 2.0, pad);
-        let (keys, mods, caps, pressed_now) = (&self.keys, &mut self.mods, &mut self.caps, self.pressed);
+        let (keys, mods, caps, switching, pressed_now) =
+            (&self.keys, &mut self.mods, &mut self.caps, &mut self.switching, self.pressed);
         let mut actions = Vec::new();
         let mut rects = std::collections::HashMap::new();
         let out = self.ctx.run_ui(input, |ui| {
@@ -281,6 +398,7 @@ impl KeyboardView {
             let hide = Rect::from_min_size(Pos2::new(head.max.x - 1.0 * unit, head.min.y),
                 Vec2::new(1.0 * unit - GAP * unit / 2.0, head.height() - GAP * unit));
             if key_cap(ui, &mut rects, "hide", hide, unit, false, true) {
+                actions.extend(release(switching));
                 actions.push(Action::MacKeyboard(false));
             }
             ui.painter().text(hide.center() - Vec2::new(0.0, 0.03 * unit), Align2::CENTER_CENTER, "\u{d7}",
@@ -297,12 +415,40 @@ impl KeyboardView {
                     Kind::Cmd => (true, mods.cmd),
                     Kind::Caps => (true, *caps),
                     Kind::Sym(XK_SPACE) => (false, false),
-                    Kind::Sym(_) => (true, false),
+                    Kind::Sym(_) | Kind::Combo(..) | Kind::Vendor(_) => (true, false),
+                    Kind::Switcher => (true, *switching),
                 };
                 let clicked = key_cap(ui, &mut rects, &k.name, rect, unit, on, special);
                 key_label(ui.painter(), k, rect, unit, shown.shift);
                 if !clicked {
                     continue;
+                }
+                // The app switcher is open (Command down): Tab and the arrows move in it, Return and Space choose,
+                // Esc closes it. Any other key but Shift closes it (Command up), then does what it does.
+                if *switching {
+                    match k.kind {
+                        Kind::Switcher => {
+                            actions.extend(tap(XK_TAB, mods.shift));
+                            *mods = KeyMods::default();
+                            continue;
+                        }
+                        Kind::Sym(ks @ (XK_LEFT | XK_UP | XK_RIGHT | XK_DOWN)) => {
+                            actions.extend(tap(ks, false));
+                            continue;
+                        }
+                        Kind::Sym(XK_RETURN | XK_SPACE) => {
+                            actions.extend(release(switching));
+                            continue;
+                        }
+                        Kind::Sym(XK_ESCAPE) => {
+                            actions.extend(tap(XK_ESCAPE, false));
+                            actions.extend(release(switching));
+                            continue;
+                        }
+                        // Shift latches as usual: Shift + the switcher key goes back.
+                        Kind::Shift => {}
+                        _ => actions.extend(release(switching)),
+                    }
                 }
                 // A key: the latches apply to it once (Caps Lock stays).
                 match k.kind {
@@ -317,6 +463,20 @@ impl KeyboardView {
                     }
                     Kind::Sym(keysym) => {
                         actions.push(Action::MacKey { keysym, mods: *mods });
+                        *mods = KeyMods::default();
+                    }
+                    Kind::Combo(keysym, with) => {
+                        actions.push(Action::MacKey { keysym, mods: with });
+                        *mods = KeyMods::default();
+                    }
+                    Kind::Vendor(keysym) => {
+                        actions.push(Action::MacKeyEvent { down: true, keysym });
+                        *mods = KeyMods::default();
+                    }
+                    Kind::Switcher => {
+                        actions.push(Action::MacKeyEvent { down: true, keysym: XK_CMD });
+                        actions.extend(tap(XK_TAB, mods.shift));
+                        *switching = true;
                         *mods = KeyMods::default();
                     }
                 }
@@ -335,7 +495,7 @@ impl KeyboardView {
 mod tests {
     use super::*;
 
-    const SIZE: (u32, u32) = (1120, 500);
+    const SIZE: (u32, u32) = (1560, 540);
 
     fn run(v: &mut KeyboardView, at: Option<(f32, f32)>, pressed: bool) -> Vec<Action> {
         let (a, out) = v.frame(Some("Mac 2: studio"), at, pressed, 0.016);
@@ -462,6 +622,64 @@ mod tests {
         assert!(r("up").center().y < r("down").center().y, "Up above Down");
         assert!((r("up").center().x - r("down").center().x).abs() < 0.5);
         assert!((r("left").center().y - r("down").center().y).abs() < 0.5);
-        assert!(r("up").height() < r("a").height(), "half-height keys");
+        assert!(r("home").center().x > r("delete").max.x, "the group on the right is right of the main keys");
+        assert!(r("cut").max.x < r("tab").min.x, "the column on the left is left of the main keys");
+    }
+
+    fn ev(down: bool, keysym: u32) -> Action {
+        Action::MacKeyEvent { down, keysym }
+    }
+
+    #[test]
+    fn the_macs_own_keys_send_apples_vendor_keysyms_as_a_down_only() {
+        let mut v = view();
+        for (name, ks) in [("mission control", 0x1008_fd02), ("app windows", 0x1008_fd03),
+            ("show desktop", 0x1008_fd01), ("apps", 0x1008_fd00)] {
+            assert_eq!(click(&mut v, name), vec![ev(true, ks)], "{name}");
+        }
+        // A latch is used up by them, not added.
+        click(&mut v, "cmd");
+        assert_eq!(click(&mut v, "mission control"), vec![ev(true, 0x1008_fd02)]);
+        assert_eq!(click(&mut v, "a"), vec![key(0x61, NONE)]);
+    }
+
+    #[test]
+    fn shortcut_keys_and_the_keys_on_the_right() {
+        let mut v = view();
+        let cmd = KeyMods { cmd: true, ..NONE };
+        for (name, ks, mods) in [("cut", 0x78, cmd), ("copy", 0x63, cmd), ("paste", 0x76, cmd), ("undo", 0x7a, cmd),
+            ("redo", 0x7a, KeyMods { shift: true, ..cmd }), ("spotlight", 0x20, cmd), ("insert", 0xff63, NONE),
+            ("home", 0xff50, NONE), ("end", 0xff57, NONE), ("page up", 0xff55, NONE), ("page down", 0xff56, NONE),
+            ("forward delete", 0xffff, NONE)] {
+            assert_eq!(click(&mut v, name), vec![key(ks, mods)], "{name}");
+        }
+        // A latch still applies to the keys on the right: Shift + End.
+        click(&mut v, "shift");
+        assert_eq!(click(&mut v, "end"), vec![key(0xff57, SHIFT)]);
+    }
+
+    #[test]
+    fn the_app_switcher_holds_command_until_a_choice() {
+        let mut v = view();
+        let tab = [ev(true, 0xff09), ev(false, 0xff09)];
+        let cmd_up = ev(false, 0xffeb);
+        assert_eq!(click(&mut v, "app switcher"), [&[ev(true, 0xffeb)][..], &tab].concat());
+        assert_eq!(click(&mut v, "app switcher"), tab.to_vec(), "Command stays down");
+        assert_eq!(click(&mut v, "right"), vec![ev(true, 0xff53), ev(false, 0xff53)]);
+        click(&mut v, "shift");
+        assert_eq!(click(&mut v, "app switcher"),
+            vec![ev(true, 0xffe1), ev(true, 0xff09), ev(false, 0xff09), ev(false, 0xffe1)], "Shift goes back");
+        assert_eq!(click(&mut v, "return"), vec![cmd_up], "Return chooses: Command up only");
+        assert_eq!(click(&mut v, "a"), vec![key(0x61, NONE)], "closed");
+        // Esc closes it; any other key lets Command go first; so do hide and `release`.
+        click(&mut v, "app switcher");
+        assert_eq!(click(&mut v, "esc"), vec![ev(true, 0xff1b), ev(false, 0xff1b), cmd_up]);
+        click(&mut v, "app switcher");
+        assert_eq!(click(&mut v, "q"), vec![cmd_up, key(0x71, NONE)]);
+        click(&mut v, "app switcher");
+        assert_eq!(click(&mut v, "hide"), vec![cmd_up, Action::MacKeyboard(false)]);
+        click(&mut v, "app switcher");
+        assert_eq!(v.release(), vec![cmd_up]);
+        assert_eq!(v.release(), vec![], "once");
     }
 }

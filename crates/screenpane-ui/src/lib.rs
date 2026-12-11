@@ -360,6 +360,9 @@ pub enum Action {
     /// A key of the Mac keyboard: an X11 keysym, as a physical keyboard would send it (the character a key makes
     /// with Shift: `A`, `@`; the plain key for a shortcut: `c` for Cmd+C), and the modifiers to hold with it.
     MacKey { keysym: u32, mods: KeyMods },
+    /// One key event for the Mac, as it is (down or up): for the Mac's own keys (`keyboard::VENDOR_*`, a down
+    /// only, as Apple's Screen Sharing sends them) and for Command held through the app switcher.
+    MacKeyEvent { down: bool, keysym: u32 },
 }
 
 /// Limits of the sliders (the same as the grip controls in `screenpane-input`).

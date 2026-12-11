@@ -41,9 +41,35 @@ Composed characters also go to the text fields on the Frame, because they use th
   (keys with Option or Command).
 
 ## Other key sources
-- On-screen keyboard panel: `crates/screenpane-ui/src/keyboard.rs` (a Mac US keyboard; `Action::MacKey`), sent
-  as complete presses by `macs::key_presses` in `xr.rs`.
+- On-screen keyboard panel: `crates/screenpane-ui/src/keyboard.rs` (a full-size Mac US keyboard; `Action::MacKey`),
+  sent as complete presses by `macs::key_presses` in `xr.rs`. Its Mac keys send raw events (`Action::MacKeyEvent`,
+  next section).
 - SteamVR keyboard: text from `screenpane-openvr`, sent by `steamvr::text_to_keys`.
+
+## The Mac's own keys (vendor keysyms)
+The Mac's Screen Sharing agent takes four keysyms of Apple's and opens the view itself. The Mac's keyboard
+shortcut settings do not matter.
+
+| Keysym | View |
+|---|---|
+| 0x1008FD00 | Launchpad (Apps on macOS 26 and later: unverified) |
+| 0x1008FD01 | Show Desktop |
+| 0x1008FD02 | Mission Control |
+| 0x1008FD03 | App Windows (of the app in front) |
+
+- Source: macOS 27 binaries on 2026-12-11, read with `otool` and `lldb`.
+  - `ScreensharingAgent` (`HandleVendorKeysym`, `RFBCommon/KeyMap.c`): `keysym - 0x1008FD00` in 0..3 selects a
+    Dock notification (`com.apple.launchpad.toggle`, `com.apple.expose.awake`, `com.apple.expose.front.awake`,
+    show desktop). It is called for every key event, with no down or up check.
+  - Apple's client (`ScreenSharing.framework`, `-[SSEventSession toggleServerMissionControl]` and the others)
+    sends one key down only (`RFBPostX11KeyEvent` with down = 1). We do the same: a key up could toggle the view
+    again (unverified).
+  - The server tells the client which vendor keysyms it supports ("send vendor keysym list" in `screensharingd`).
+    pippin does not read that list. The agent does not check it (unverified on the headset).
+- Spotlight and the app switcher have no vendor keysym. The panel sends Cmd+Space, and Cmd held with Tab
+  (`Action::MacKeyEvent`). A changed shortcut on the Mac changes what they do.
+- The app switcher key holds Command down on the Mac until Return or Space (choose), Esc (cancel), any other key
+  but Shift, the hide key, or the panel is not shown (`KeyboardView::release`).
 
 ## Mouse pointer (cursor shapes)
 - The Mac sends each cursor picture once, with an id. Later it sends only the id (0x0 size, no picture).

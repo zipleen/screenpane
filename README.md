@@ -28,7 +28,8 @@ Mac**. Only the optional microphone needs a small helper app.
 
 **Control**
 - Point and click with the controllers. The pointer is steadied, so your hand can shake a little.
-- A floating Mac keyboard with cmd, control, option, esc and the F keys.
+- A floating, full-size Mac keyboard: cmd, control, option, esc, the F keys, Home, End, Page Up and Down, Cut, Copy
+  and Paste, and the Mac's own Mission Control, App Windows, Show Desktop and Apps keys.
 - A Bluetooth or USB keyboard and mouse on the Frame, with the layout of your choice.
 
 **Sound and clipboard**
@@ -135,8 +136,10 @@ The menu looks like the Steam Frame's own menus: a list of pages on the left, bu
 **Quit ScreenPane** is at the bottom of the list.
 
 **The keyboard.** Shift, control, option and cmd hold for the next key (blue while on); caps lock stays on.
+Mission Control, App Windows, Show Desktop and Apps are the Mac's own keys: they work whatever shortcuts the Mac
+has. App Switcher holds cmd: press it again (or an arrow) to move, Return to choose, Esc to cancel.
 
-![The floating Mac keyboard, with cmd held](docs/images/keyboard.png)
+![The floating Mac keyboard, with the app switcher open](docs/images/keyboard.png)
 
 ## Wi-Fi or USB cable
 
