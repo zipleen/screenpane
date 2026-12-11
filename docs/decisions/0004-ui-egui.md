@@ -36,3 +36,14 @@ see it in the headset and accept it.
 - New dependencies: `egui` (MIT OR Apache-2.0), `egui-ash-renderer` (MIT).
 - Menu rendering runs only when the menu is open or changed, so it does not cost time per frame.
 - Text input in menus (host name) needs the keyboard path of ADR 0005.
+
+## Look like the Steam Frame's menus (2026-12-11, user)
+The user asked for menus that look like SteamVR's on the Frame, from screenshots of its Settings and Library pages:
+- A navigation list on the left, like iOS. The chosen line has a blue ribbon on its left and a darker shade; a line
+  under the ray is lighter. Before a session: Connect to a Mac (a new Mac, typed by hand), Your Macs, App settings.
+  During a session: Screens, Macs, Microphone, App settings. Quit ScreenPane is at the bottom of the list (like
+  SteamVR's Power).
+- Buttons are outlines. Under the ray they fill with grey. The chosen option and the main action are Steam's blue.
+- Neutral dark greys (no blue tint). Text fields are dark boxes with an outline; blue while they have the focus.
+- The menu image is wider for the list: 1560x1260 pixels, 0.78 m (the same pixels per metre as before).
+- Not checked in the headset yet. A software render of the egui output (scratch tool, not in git) showed the pages.

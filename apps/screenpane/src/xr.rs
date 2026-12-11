@@ -202,8 +202,9 @@ pub struct XrArgs {
 
 /// Size of the menu image (pixels) and panel width (metres).
 /// Keep in step with the tests in `screenpane-ui` (SIZE): they check that every widget fits.
-const MENU_PX: (u32, u32) = (1200, 1260);
-const MENU_WIDTH_M: f32 = 0.6;
+/// Wider than tall since 2026-12-11: a navigation list on the left, as in SteamVR (same pixels per metre as before).
+const MENU_PX: (u32, u32) = (1560, 1260);
+const MENU_WIDTH_M: f32 = 0.78;
 
 /// The menu panel: in front of the user, below the middle of the screens, facing them.
 fn menu_panel(a: &Arrangement) -> Screen {

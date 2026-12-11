@@ -4,8 +4,9 @@
 //! output, which `screenpane-render` draws into the menu's swapchain image.
 //!
 //! Before a session (`MenuState::connect`): the Macs page (saved profiles), a profile's login page (password or
-//! PIN), the profile editor (the Mac, and the options kept with it), and the app settings. During a session: tabs
-//! Screens, Mac, Mic and App. Every choice has a line of help under it.
+//! PIN), the profile editor (the Mac, and the options kept with it), and the app settings. During a session: Screens,
+//! Macs, Microphone and App settings. A navigation list on the left chooses the page, as in SteamVR's menus. Every
+//! choice has a line of help under it.
 
 pub mod dashboard;
 pub mod keyboard;
@@ -375,18 +376,26 @@ pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
 /// At most this many profile cards on the Macs page.
 pub const MAX_CARDS: usize = 6;
 
-/// Colours: an accent for the main action and the chosen option, red for errors, grey for help.
-/// Taken from the look of SteamVR's dashboard and Steam: dark blue-grey panels, flat buttons with round corners, and
-/// Steam's bright blue for the main action and the chosen option (so the menu does not feel like another app).
+/// Colours, from the Steam Frame's own menus (user's screenshots, 2026-12-11): neutral dark greys, a navigation list on
+/// the left whose chosen line has a blue ribbon and a darker shade, buttons drawn as outlines that fill with grey under
+/// the ray, and Steam's blue for the main action and the chosen option.
 const ACCENT: Color32 = Color32::from_rgb(26, 159, 255);
 const ACCENT_DARK: Color32 = Color32::from_rgb(26, 112, 200);
-/// A button at rest and under the ray, and the panel under them.
-const BUTTON: Color32 = Color32::from_rgb(61, 68, 80);
-const BUTTON_HOVER: Color32 = Color32::from_rgb(84, 94, 110);
-const PANEL: Color32 = Color32::from_rgb(23, 26, 33);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 100);
-const HELP: Color32 = Color32::from_rgb(160, 166, 176);
-const CARD: Color32 = Color32::from_rgb(30, 36, 46);
+const HELP: Color32 = Color32::from_rgb(160, 164, 170);
+/// A raised part of a page (a profile card, a Mac's row).
+const CARD: Color32 = Color32::from_rgb(40, 42, 46);
+/// The page, and the navigation list on its left.
+const PANEL: Color32 = Color32::from_rgb(28, 29, 32);
+const NAV: Color32 = Color32::from_rgb(40, 42, 46);
+/// The chosen line of the navigation list, and a line under the ray.
+const NAV_CHOSEN: Color32 = Color32::from_rgb(24, 25, 28);
+const NAV_HOVER: Color32 = Color32::from_rgb(64, 67, 73);
+/// Buttons: an outline at rest; filled with grey under the ray.
+const OUTLINE: Color32 = Color32::from_rgb(118, 122, 130);
+const BUTTON_HOVER: Color32 = Color32::from_rgb(60, 63, 69);
+/// Width of the navigation list, points.
+const NAV_W: f32 = 230.0;
 const POINTER: Color32 = Color32::from_rgb(255, 255, 255);
 
 /// The page before a session.
@@ -468,29 +477,29 @@ impl MenuFrame {
 
 type Rects = std::collections::HashMap<String, Rect>;
 
-/// The dark look of the menu and the keyboard panel: round corners, a clear hover colour (the panels are aimed at
-/// with a controller ray).
+/// The dark look of the menu and the keyboard panel, as in the Steam Frame's menus: buttons are outlines, filled with
+/// grey under the ray (the panels are aimed at with a controller ray, so the hover must be clear).
 pub(crate) fn set_visuals(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.selection.bg_fill = ACCENT_DARK;
-    v.selection.stroke = Stroke::new(1.5, ACCENT);
+    // Also the text colour of a chosen button: white on the blue.
+    v.selection.stroke = Stroke::new(1.5, Color32::WHITE);
     v.panel_fill = PANEL;
     v.window_fill = PANEL;
-    v.extreme_bg_color = Color32::from_rgb(14, 17, 23);
-    // SteamVR buttons are flat and rounded, with no outline at rest.
+    v.extreme_bg_color = Color32::from_rgb(18, 19, 21);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(10);
+        w.corner_radius = CornerRadius::same(6);
     }
-    v.widgets.inactive.weak_bg_fill = BUTTON;
-    v.widgets.inactive.bg_fill = BUTTON;
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
-    // Aimed with a ray: a clear hover colour and a blue edge show which button the trigger will press.
+    // At rest: only the outline (`bg_fill` is still used by slider rails).
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = BUTTON_HOVER;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.5, OUTLINE);
     v.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
     v.widgets.hovered.bg_fill = BUTTON_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(2.0, ACCENT);
-    v.widgets.active.weak_bg_fill = ACCENT_DARK;
-    v.widgets.active.bg_fill = ACCENT_DARK;
-    v.widgets.active.bg_stroke = Stroke::new(2.0, ACCENT);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.5, Color32::from_rgb(190, 194, 200));
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(80, 84, 92);
+    v.widgets.active.bg_fill = Color32::from_rgb(80, 84, 92);
+    v.widgets.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
     ctx.set_visuals(v);
 }
 
@@ -586,14 +595,20 @@ impl Menu {
         let ui_state = &mut self.ui;
         let pressed_now = self.pressed;
         let out = self.ctx.run_ui(input, |ui| {
-            egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
-                // The page is exactly the menu panel (less the margin): the bottom bar goes to its bottom.
-                let page = Rect::from_min_size(Pos2::new(18.0, 18.0), size - Vec2::splat(36.0));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page_rect"), page));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| match &state.connect {
-                    Some(c) => draw_before_session(ui, state, c, ui_state, &mut actions, &mut rects),
-                    None => draw_session(ui, state, ui_state, &mut actions, &mut rects),
-                });
+            // The navigation list on the left (as in SteamVR), the page on the right.
+            let full = Rect::from_min_size(Pos2::ZERO, size);
+            let nav = Rect::from_min_size(Pos2::ZERO, Vec2::new(NAV_W, size.y));
+            ui.painter().rect_filled(full, 0.0, PANEL);
+            ui.painter().rect_filled(nav, 0.0, NAV);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
+                draw_nav(ui, state, ui_state, &mut actions, &mut rects);
+            });
+            // The page is the rest of the panel (less the margin): the bottom bar goes to its bottom.
+            let page = Rect::from_min_max(Pos2::new(NAV_W + 18.0, 18.0), (size - Vec2::splat(18.0)).to_pos2());
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page_rect"), page));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| match &state.connect {
+                Some(c) => draw_before_session(ui, state, c, ui_state, &mut actions, &mut rects),
+                None => draw_session(ui, state, ui_state, &mut actions, &mut rects),
             });
             // The pointer: a dot where the ray hits the menu.
             if let Some(p) = pos {
@@ -606,9 +621,74 @@ impl Menu {
     }
 }
 
+/// One line of the navigation list: the chosen line has a blue ribbon on its left and a darker shade; a line under
+/// the ray is lighter. Its rect is kept under `name`. True when clicked.
+fn nav_item(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, chosen: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(NAV_W, 50.0), egui::Sense::click());
+    let p = ui.painter();
+    if chosen {
+        p.rect_filled(r, 0.0, NAV_CHOSEN);
+        p.rect_filled(Rect::from_min_size(r.min, Vec2::new(5.0, r.height())), 0.0, ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(r, 0.0, NAV_HOVER);
+    }
+    let color = if chosen { Color32::WHITE } else { Color32::from_rgb(200, 203, 208) };
+    p.text(Pos2::new(r.left() + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label,
+        egui::FontId::proportional(21.0), color);
+    rects.insert(name.to_owned(), r);
+    resp.clicked()
+}
+
+/// The navigation list. Before a session: Connect to a Mac (a new Mac, typed by hand), Your Macs (the saved ones),
+/// App settings. During a session: the settings tabs. Quit is at the bottom, like SteamVR's Power.
+fn draw_nav(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        ui.label(RichText::new("ScreenPane").strong().size(24.0));
+    });
+    ui.add_space(14.0);
+    match &s.connect {
+        Some(c) => {
+            let new_mac = st.page == Page::Edit && c.profile.is_none();
+            if nav_item(ui, rects, "New Mac", "Connect to a Mac", new_mac) && !new_mac {
+                actions.push(Action::NewProfile);
+                st.page = Page::Edit;
+                st.edit_tab = EditTab::Mac;
+            }
+            let macs = matches!(st.page, Page::Macs | Page::Login) || (st.page == Page::Edit && !new_mac);
+            if nav_item(ui, rects, "Macs", "Your Macs", macs) {
+                st.page = Page::Macs;
+            }
+            if nav_item(ui, rects, "App settings", "App settings", st.page == Page::App) {
+                st.page = Page::App;
+            }
+        }
+        None => {
+            for (t, name, label) in [(SettingsTab::Screens, "Screens", "Screens"), (SettingsTab::Mac, "Mac", "Macs"),
+                (SettingsTab::Mic, "Mic", "Microphone"), (SettingsTab::App, "App", "App settings")] {
+                if nav_item(ui, rects, &format!("tab {name}"), label, st.tab == t) {
+                    st.tab = t;
+                }
+            }
+        }
+    }
+    // Quit at the bottom of the list.
+    let bottom = Rect::from_min_max(Pos2::new(0.0, ui.max_rect().bottom() - 68.0), ui.max_rect().max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bottom), |ui| {
+        ui.painter().hline(bottom.x_range(), bottom.top(), Stroke::new(1.0, Color32::from_rgb(60, 63, 69)));
+        ui.add_space(9.0);
+        if nav_item(ui, rects, "Quit", "Quit ScreenPane", false) {
+            actions.push(Action::Quit);
+        }
+    });
+}
+
 /// A button whose rect is kept (for tests) under `name`. True when clicked.
 fn button(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, selected: bool, size: Option<[f32; 2]>) -> bool {
-    let b = egui::Button::selectable(selected, label);
+    // An outline at rest (`Button::selectable` has no frame when not chosen); the chosen one is filled blue.
+    let b = egui::Button::new(label).selected(selected);
     let r = match size {
         Some(s) => ui.add_sized(s, b),
         None => ui.add(b),
@@ -773,10 +853,10 @@ fn layout_grid(ui: &mut egui::Ui, rects: &mut Rects, s: &MenuState, actions: &mu
     }
 }
 
-/// A bar at the bottom of the page: buttons from the left, and Quit on the right.
+/// A bar at the bottom of the page: buttons from the left. (Quit is in the navigation list.)
 fn bottom_bar(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, left: impl FnOnce(&mut egui::Ui,
     &mut Rects, &mut Vec<Action>)) {
-    // The bar is a strip fixed at the bottom of the page: the left part grows from the left, Quit sits at the right.
+    // The bar is a strip fixed at the bottom of the page; its buttons grow from the left.
     // (The ui's own max_rect grows when a widget is too wide, so the page rect is kept in the context.)
     let page = ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::new("page_rect"))).unwrap_or(ui.max_rect());
     let strip = Rect::from_min_max(Pos2::new(page.left(), page.bottom() - 42.0), page.max);
@@ -786,23 +866,19 @@ fn bottom_bar(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>, l
     ui.painter().hline(page.x_range(), strip.top() - 5.0, ui.visuals().widgets.noninteractive.bg_stroke);
     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| left(ui, rects, actions));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            if button(ui, rects, "Quit", "Quit ScreenPane", false, Some([170.0, 40.0])) {
-                actions.push(Action::Quit);
-            }
-        });
 }
 
 // ---- During a session ----
 
 fn draw_session(ui: &mut egui::Ui, s: &MenuState, st: &mut UiState, actions: &mut Vec<Action>, rects: &mut Rects) {
-    ui.horizontal(|ui| {
-        ui.heading(RichText::new("ScreenPane").strong());
-        ui.label(RichText::new(&s.status).color(HELP));
-    });
-    tabs(ui, rects, &mut st.tab, &[(SettingsTab::Screens, "Screens"), (SettingsTab::Mac, "Mac"),
-        (SettingsTab::Mic, "Mic"), (SettingsTab::App, "App")]);
+    let name = match st.tab {
+        SettingsTab::Screens => "Screens",
+        SettingsTab::Mac => "Macs",
+        SettingsTab::Mic => "Microphone",
+        SettingsTab::App => "App settings",
+    };
+    title(ui, name, Some(&s.status));
+    ui.add_space(6.0);
     draw_tab(ui, s, st, actions, rects);
     bottom_bar(ui, rects, actions, |ui, rects, actions| {
         let all = if s.macs.len() >= 2 { "Disconnect all" } else { "Disconnect" };
@@ -1004,14 +1080,8 @@ fn draw_before_session(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &
         Page::Login => draw_login(ui, c, st, actions, rects),
         Page::Edit => draw_edit(ui, s, c, st, actions, rects),
         Page::App => {
-            ui.horizontal(|ui| {
-                if button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
-                    st.page = Page::Macs;
-                }
-                ui.heading(RichText::new("App settings").strong());
-            });
-            help(ui, "These are the same for every Mac.");
-            ui.separator();
+            title(ui, "App settings", Some("These are the same for every Mac."));
+            ui.add_space(6.0);
             draw_app(ui, s, st, actions, rects);
             bottom_bar(ui, rects, actions, |_, _, _| {});
         }
@@ -1051,7 +1121,7 @@ fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mu
         ui.add_space(12.0);
         ui.label(RichText::new("No Macs yet").strong());
         help(ui, "1. On the Mac: System Settings > General > Sharing > Screen Sharing: on.");
-        help(ui, "2. Here: New Mac, then type its name or address and your account.");
+        help(ui, "2. Here: Connect to a Mac, then type its name or address and your account.");
         help(ui, "3. Connect, and type your password. You can save it with a PIN.");
     }
     let card_w = (ui.max_rect().width() - 10.0) / 2.0;
@@ -1093,14 +1163,6 @@ fn draw_macs(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &mu
     bottom_bar(ui, rects, actions, |ui, rects, actions| {
         if c.adding && button(ui, rects, "Cancel", "Cancel", false, Some([120.0, 40.0])) {
             actions.push(Action::CancelAdd);
-        }
-        if button(ui, rects, "New Mac", "+ New Mac", false, Some([150.0, 40.0])) {
-            actions.push(Action::NewProfile);
-            st.page = Page::Edit;
-            st.edit_tab = EditTab::Mac;
-        }
-        if button(ui, rects, "App settings", "App settings", false, Some([160.0, 40.0])) {
-            st.page = Page::App;
         }
     });
 }
@@ -1176,10 +1238,11 @@ fn draw_login(ui: &mut egui::Ui, c: &ConnectState, st: &mut UiState, actions: &m
 fn draw_edit(ui: &mut egui::Ui, s: &MenuState, c: &ConnectState, st: &mut UiState, actions: &mut Vec<Action>,
     rects: &mut Rects) {
     ui.horizontal(|ui| {
-        if button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
+        // A new Mac is a page of the navigation list; a saved one is opened from Your Macs, so it has Back.
+        if c.profile.is_some() && button(ui, rects, "Back", "Back", false, Some([110.0, 40.0])) {
             st.page = Page::Macs;
         }
-        ui.heading(RichText::new(if c.profile.is_some() { "Edit Mac" } else { "New Mac" }).strong());
+        ui.heading(RichText::new(if c.profile.is_some() { "Edit Mac" } else { "Connect to a Mac" }).strong());
     });
     tabs(ui, rects, &mut st.edit_tab, &[(EditTab::Mac, "Mac"), (EditTab::Options, "Options")]);
     match st.edit_tab {
@@ -1254,8 +1317,9 @@ fn field_inline(ui: &mut egui::Ui, rects: &mut Rects, actions: &mut Vec<Action>,
     focused: bool, width: f32) {
     ui.add_sized([130.0, 34.0], egui::Label::new(label));
     let shown = if focused { format!("{text}\u{2502}") } else { text.to_owned() };
-    let b = egui::Button::selectable(focused, RichText::new(shown).monospace().size(20.0))
-        .stroke(if focused { Stroke::new(2.0, ACCENT) } else { Stroke::NONE });
+    // A dark box with an outline; blue while it has the focus.
+    let b = egui::Button::new(RichText::new(shown).monospace().size(20.0)).fill(Color32::from_rgb(18, 19, 21))
+        .stroke(if focused { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.5, OUTLINE) });
     let r = ui.add_sized([width, 38.0], b);
     rects.insert(label.to_owned(), r.rect);
     if r.clicked() {
@@ -1449,7 +1513,7 @@ mod tests {
 
     const LAYOUTS: [&str; 6] = ["US", "US (Mac)", "Portugal", "Portugal (Mac)", "UK", "UK (Mac)"];
     /// The app's menu size (apps/screenpane/src/xr.rs, MENU_PX).
-    const SIZE: (u32, u32) = (1200, 1260);
+    const SIZE: (u32, u32) = (1560, 1260);
 
     fn state() -> MenuState {
         MenuState { status: "test".into(), dual: false,
@@ -1762,12 +1826,19 @@ mod tests {
         assert_eq!(click(&mut m, &s, "edit 1"), vec![Action::EditProfile(1)]);
         assert!(m.rects.contains_key("Address"), "the editor");
         click(&mut m, &s, "Back");
-        assert_eq!(click(&mut m, &s, "New Mac"), vec![Action::NewProfile]);
-        click(&mut m, &s, "Back");
+        assert_eq!(click(&mut m, &s, "New Mac"), vec![Action::NewProfile], "Connect to a Mac");
+        // The app answers NewProfile with an empty profile.
+        let new = with(&s, |c| c.profile = None);
+        run(&mut m, &new, None, false);
+        assert!(!m.rects.contains_key("Back"), "a page of the navigation list: no Back");
+        assert_eq!(click(&mut m, &new, "New Mac"), vec![], "already there: the typed fields stay");
+        click(&mut m, &new, "Macs");
         click(&mut m, &s, "App settings");
         fits(&m);
-        click(&mut m, &s, "Back");
-        assert!(m.rects.contains_key("New Mac"));
+        assert!(!m.rects.contains_key("open 0"));
+        click(&mut m, &s, "Macs");
+        assert!(m.rects.contains_key("open 0"));
+        assert_eq!(click(&mut m, &s, "Quit"), vec![Action::Quit]);
         // Many profiles: six cards, and they still fit.
         let many = with(&s, |c| c.profiles = (0..9).map(|i| card(&format!("Mac {i}"), "h", false)).collect());
         run(&mut m, &many, None, false);
@@ -1789,7 +1860,7 @@ mod tests {
         assert!(m.rects.contains_key("Address"), "the editor, to name it and type the account");
         // A profile for the cable already: no offer.
         let known = with(&s, |c| c.profiles.push(card("Cable", "10.86.200.234", false)));
-        click(&mut m, &known, "Back");
+        click(&mut m, &known, "Macs");
         assert!(!m.rects.contains_key("Use USB"));
     }
 
@@ -1870,7 +1941,7 @@ mod tests {
         assert_eq!(click(&mut m, &two, "Delete"), vec![Action::DeleteProfile(0)]);
         click(&mut m, &two, "edit 0");
         assert_eq!(click(&mut m, &two, "Save"), vec![Action::SaveProfile]);
-        assert!(m.rects.contains_key("New Mac"), "saved: back to the Macs");
+        assert!(m.rects.contains_key("open 0"), "saved: back to the Macs");
         // A new profile: no Delete, and Save needs the address and the account.
         let empty = with(&s, |c| {
             c.profile = None;

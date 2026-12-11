@@ -221,7 +221,7 @@ impl KeyboardView {
                         Kind::Caps => (k.label.unwrap_or("").to_owned(), 0.27, *caps),
                         Kind::Sym(_) => (k.label.unwrap_or("").to_owned(), 0.27, false),
                     };
-                    let b = egui::Button::selectable(on, RichText::new(text).size(size_u * unit));
+                    let b = egui::Button::new(RichText::new(text).size(size_u * unit)).selected(on);
                     let r = ui.put(rect, b);
                     rects.insert(k.name.clone(), r.rect);
                     if !r.clicked() {
