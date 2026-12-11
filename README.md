@@ -105,6 +105,8 @@ cd screenpane && tools/install-frame.sh
 | Put it back in front of you | Grip + stick click | Grip + stick click |
 
 - The keyboard and the stats panel move with the grip too.
+- To move the menu, point at the bar under it, hold the trigger and move it (as in SteamVR). "Put in front of me"
+  puts it back below the screens.
 - With a keyboard connected to the Frame, Ctrl+Alt+Super+Escape gives the keyboard and mouse back to SteamOS.
 - To use ScreenPane while a game runs, turn on "Experimental overlay input overrides" in SteamVR's developer settings.
   Without it, the game gets your clicks too.
@@ -131,6 +133,10 @@ The menu looks like the Steam Frame's own menus: a list of pages on the left, bu
 - **App settings:** pointer size, stats panel, scrolling, keyboard layout, and debug options.
 
 **Quit ScreenPane** is at the bottom of the list.
+
+**The keyboard.** Shift, control, option and cmd hold for the next key (blue while on); caps lock stays on.
+
+![The floating Mac keyboard, with cmd held](docs/images/keyboard.png)
 
 ## Wi-Fi or USB cable
 

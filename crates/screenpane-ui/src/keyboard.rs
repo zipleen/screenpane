@@ -2,9 +2,10 @@
 //! The keyboard panel: a Mac US (ANSI) keyboard that types into the Mac. It is its own XR panel (own swapchain),
 //! aimed at with the controller ray like the menu. Every key gives `Action::MacKey` with the keysym a physical
 //! keyboard sends. Shift, Control, Option and Command latch for the next key only; Caps Lock acts as Shift and stays
-//! on until it is pressed again. Words for the keys the font cannot draw (arrows, command, delete).
+//! on until it is pressed again. Words for the keys the font cannot draw (delete, return); the arrows are drawn.
+//! The look follows the Steam Frame's keyboards (dark body, filled key caps).
 
-use egui::{Color32, Pos2, Rect, RichText, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::{Action, KeyMods, MenuFrame};
 
@@ -17,6 +18,19 @@ const ROW0: f32 = 0.7;
 const GAP: f32 = 0.1;
 /// The key units from the top of the keys to their bottom (the F-key row and five rows).
 const ROWS_H: f32 = ROW0 + 5.0;
+
+/// Colours, in the style of the Steam Frame's keyboards: a dark navy body with round corners, filled keys with no
+/// outline and a darker lower edge (a key cap), quieter special keys, and Steam's blue for a latched modifier.
+const BODY: Color32 = Color32::from_rgb(15, 19, 27);
+const BODY_EDGE: Color32 = Color32::from_rgb(44, 51, 64);
+const KEY: Color32 = Color32::from_rgb(42, 49, 62);
+const KEY_SPECIAL: Color32 = Color32::from_rgb(31, 37, 48);
+const KEY_HOVER: Color32 = Color32::from_rgb(66, 76, 96);
+const KEY_DOWN: Color32 = Color32::from_rgb(88, 100, 124);
+const KEY_EDGE: Color32 = Color32::from_rgb(9, 12, 17);
+const LATCHED: Color32 = Color32::from_rgb(22, 66, 116);
+const LABEL: Color32 = Color32::from_rgb(232, 236, 242);
+const LABEL_SOFT: Color32 = Color32::from_rgb(140, 148, 162);
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_TAB: u32 = 0xff09;
@@ -94,7 +108,7 @@ fn chars(keys: &mut Vec<Key>, s: &str, x: f32, y: f32) {
 
 /// The keys, from the top row down, in units (15 wide).
 fn layout() -> Vec<Key> {
-    let mut keys = vec![cell("esc", Some("esc"), Kind::Sym(XK_ESCAPE), (0.0, 0.0, 1.5, ROW0))];
+    let mut keys = vec![cell("esc", Some("Esc"), Kind::Sym(XK_ESCAPE), (0.0, 0.0, 1.5, ROW0))];
     // Row 0: Esc, F1 to F12.
     const F: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
     for (i, name) in F.iter().enumerate() {
@@ -103,31 +117,95 @@ fn layout() -> Vec<Key> {
     // The rows below: the plain keys, with the wide keys at the ends.
     let y = |row: u32| ROW0 + (row - 1) as f32;
     chars(&mut keys, "`1234567890-=", 0.0, y(1));
-    keys.push(cell("delete", Some("delete"), Kind::Sym(XK_BACKSPACE), (13.0, y(1), 2.0, 1.0)));
-    keys.push(cell("tab", Some("tab"), Kind::Sym(XK_TAB), (0.0, y(2), 1.5, 1.0)));
+    keys.push(cell("delete", Some("Delete"), Kind::Sym(XK_BACKSPACE), (13.0, y(1), 2.0, 1.0)));
+    keys.push(cell("tab", Some("Tab"), Kind::Sym(XK_TAB), (0.0, y(2), 1.5, 1.0)));
     chars(&mut keys, "qwertyuiop[]", 1.5, y(2));
     chars(&mut keys, "\\", 13.5, y(2));
-    keys.push(cell("caps lock", Some("caps lock"), Kind::Caps, (0.0, y(3), 1.75, 1.0)));
+    keys.push(cell("caps lock", Some("Caps Lock"), Kind::Caps, (0.0, y(3), 1.75, 1.0)));
     chars(&mut keys, "asdfghjkl;'", 1.75, y(3));
-    keys.push(cell("return", Some("return"), Kind::Sym(XK_RETURN), (12.75, y(3), 2.25, 1.0)));
-    keys.push(cell("shift", Some("shift"), Kind::Shift, (0.0, y(4), 2.25, 1.0)));
+    keys.push(cell("return", Some("Return"), Kind::Sym(XK_RETURN), (12.75, y(3), 2.25, 1.0)));
+    keys.push(cell("shift", Some("Shift"), Kind::Shift, (0.0, y(4), 2.25, 1.0)));
     chars(&mut keys, "zxcvbnm,./", 2.25, y(4));
-    keys.push(cell("shift right", Some("shift"), Kind::Shift, (12.25, y(4), 2.75, 1.0)));
+    keys.push(cell("shift right", Some("Shift"), Kind::Shift, (12.25, y(4), 2.75, 1.0)));
     // Row 5: modifiers, space, and the arrows as an inverted T (Up above Down, half height).
     let r5 = y(5);
     keys.extend([
-        cell("control", Some("control"), Kind::Ctrl, (0.0, r5, 1.25, 1.0)),
-        cell("option", Some("option"), Kind::Option, (1.25, r5, 1.25, 1.0)),
-        cell("cmd", Some("cmd"), Kind::Cmd, (2.5, r5, 1.25, 1.0)),
+        cell("control", Some("Control"), Kind::Ctrl, (0.0, r5, 1.25, 1.0)),
+        cell("option", Some("Option"), Kind::Option, (1.25, r5, 1.25, 1.0)),
+        cell("cmd", Some("\u{2318} Cmd"), Kind::Cmd, (2.5, r5, 1.25, 1.0)),
         cell("space", Some(""), Kind::Sym(XK_SPACE), (3.75, r5, 5.75, 1.0)),
-        cell("cmd right", Some("cmd"), Kind::Cmd, (9.5, r5, 1.25, 1.0)),
-        cell("option right", Some("option"), Kind::Option, (10.75, r5, 1.25, 1.0)),
+        cell("cmd right", Some("\u{2318} Cmd"), Kind::Cmd, (9.5, r5, 1.25, 1.0)),
+        cell("option right", Some("Option"), Kind::Option, (10.75, r5, 1.25, 1.0)),
         cell("left", Some("left"), Kind::Sym(XK_LEFT), (12.0, r5 + 0.5, 1.0, 0.5)),
         cell("up", Some("up"), Kind::Sym(XK_UP), (13.0, r5, 1.0, 0.5)),
         cell("down", Some("down"), Kind::Sym(XK_DOWN), (13.0, r5 + 0.5, 1.0, 0.5)),
         cell("right", Some("right"), Kind::Sym(XK_RIGHT), (14.0, r5 + 0.5, 1.0, 0.5)),
     ]);
     keys
+}
+
+/// One key cap at `rect`: a darker lower edge, and the face above it (lighter under the ray, lighter again while
+/// pressed, blue with a blue edge while latched). Its rect is kept under `name`. True when clicked.
+fn key_cap(ui: &mut egui::Ui, rects: &mut std::collections::HashMap<String, Rect>, name: &str, rect: Rect, unit: f32,
+    latched: bool, special: bool) -> bool {
+    let resp = ui.interact(rect, egui::Id::new(("key", name)), Sense::click());
+    rects.insert(name.to_owned(), rect);
+    let r = CornerRadius::same((0.14 * unit).round().clamp(2.0, 255.0) as u8);
+    let edge = 0.07 * unit;
+    let face = if resp.is_pointer_button_down_on() {
+        KEY_DOWN
+    } else if resp.hovered() {
+        KEY_HOVER
+    } else if latched {
+        LATCHED
+    } else if special {
+        KEY_SPECIAL
+    } else {
+        KEY
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, r, KEY_EDGE);
+    let face_rect = Rect::from_min_max(rect.min, rect.max - Vec2::new(0.0, edge));
+    p.rect_filled(face_rect, r, face);
+    if latched {
+        p.rect_stroke(face_rect, r, Stroke::new(2.0, crate::ACCENT), egui::StrokeKind::Inside);
+    }
+    resp.clicked()
+}
+
+/// The label of key `k` on its cap: a letter (capital with Shift), the plain and the shifted symbol of a symbol key
+/// (the one Shift gives is the bright one), a drawn arrow, or a word.
+fn key_label(p: &egui::Painter, k: &Key, rect: Rect, unit: f32, shift: bool) {
+    let face = Rect::from_min_max(rect.min, rect.max - Vec2::new(0.0, 0.07 * unit));
+    let c = face.center();
+    match k.kind {
+        Kind::Char(ch) if ch.is_ascii_alphabetic() => {
+            let t = if shift { ch.to_ascii_uppercase() } else { ch };
+            p.text(c, Align2::CENTER_CENTER, t, FontId::proportional(0.42 * unit), LABEL);
+        }
+        Kind::Char(ch) => {
+            let (big, small) = if shift { (LABEL, LABEL_SOFT) } else { (LABEL_SOFT, LABEL) };
+            p.text(c - Vec2::new(0.0, 0.2 * unit), Align2::CENTER_CENTER, shifted(ch),
+                FontId::proportional(0.27 * unit), big);
+            p.text(c + Vec2::new(0.0, 0.14 * unit), Align2::CENTER_CENTER, ch, FontId::proportional(0.36 * unit),
+                small);
+        }
+        Kind::Sym(ks @ (XK_LEFT | XK_UP | XK_RIGHT | XK_DOWN)) => {
+            // The font has no arrows: a drawn one.
+            let l = 0.26 * unit;
+            let v = match ks {
+                XK_LEFT => Vec2::new(-l, 0.0),
+                XK_RIGHT => Vec2::new(l, 0.0),
+                XK_UP => Vec2::new(0.0, -l),
+                _ => Vec2::new(0.0, l),
+            };
+            p.arrow(c - v / 2.0, v, Stroke::new((0.05 * unit).max(1.5), LABEL));
+        }
+        _ => {
+            let size = if k.name.starts_with('F') && k.name.len() <= 3 { 0.28 } else { 0.25 };
+            p.text(c, Align2::CENTER_CENTER, k.label.unwrap_or(""), FontId::proportional(size * unit), LABEL);
+        }
+    }
 }
 
 /// The panel's egui context and the latches.
@@ -153,9 +231,6 @@ impl KeyboardView {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(pixels_per_point);
         crate::set_visuals(&ctx);
-        ctx.all_styles_mut(|s| {
-            s.spacing.button_padding = Vec2::new(1.0, 1.0);
-        });
         Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, mods: KeyMods::default(),
             caps: false, keys: layout(), rects: Default::default() }
     }
@@ -188,63 +263,64 @@ impl KeyboardView {
         let mut actions = Vec::new();
         let mut rects = std::collections::HashMap::new();
         let out = self.ctx.run_ui(input, |ui| {
-            egui::Frame::central_panel(ui.style()).inner_margin(0.0).show(ui, |ui| {
-                // Shift for the characters now: the one-shot latch or Caps Lock (not with Control, Option or
-                // Command: Caps Lock is no part of a shortcut).
-                let shown = KeyMods { shift: mods.shift || (*caps && !mods.shortcut()), ..*mods };
-                // The title line: where the keys go, and the hide key.
-                let head = Rect::from_min_size(origin, Vec2::new(COLS * unit, HEADER * unit));
-                let typing = match typing_to {
-                    Some(t) => format!("Typing on {t}"),
-                    None => "Typing on the Mac".to_owned(),
+            // The body: round corners, the image's corners stay transparent.
+            let body = Rect::from_min_size(Pos2::ZERO, size);
+            ui.painter().rect(body.shrink(1.0), 0.32 * unit, BODY, Stroke::new(1.5, BODY_EDGE),
+                egui::StrokeKind::Inside);
+            // Shift for the characters now: the one-shot latch or Caps Lock (not with Control, Option or Command:
+            // Caps Lock is no part of a shortcut).
+            let shown = KeyMods { shift: mods.shift || (*caps && !mods.shortcut()), ..*mods };
+            // The title line: where the keys go, and the hide key.
+            let head = Rect::from_min_size(origin, Vec2::new(COLS * unit, HEADER * unit));
+            let typing = match typing_to {
+                Some(t) => format!("Typing on {t}"),
+                None => "Typing on the Mac".to_owned(),
+            };
+            ui.painter().text(Pos2::new(head.min.x + 0.15 * unit, head.center().y - GAP * unit / 2.0),
+                Align2::LEFT_CENTER, typing, FontId::proportional(0.32 * unit), LABEL_SOFT);
+            let hide = Rect::from_min_size(Pos2::new(head.max.x - 1.0 * unit, head.min.y),
+                Vec2::new(1.0 * unit - GAP * unit / 2.0, head.height() - GAP * unit));
+            if key_cap(ui, &mut rects, "hide", hide, unit, false, true) {
+                actions.push(Action::MacKeyboard(false));
+            }
+            ui.painter().text(hide.center() - Vec2::new(0.0, 0.03 * unit), Align2::CENTER_CENTER, "\u{d7}",
+                FontId::proportional(0.42 * unit), LABEL);
+            let top = origin + Vec2::new(0.0, HEADER * unit);
+            for k in keys {
+                let rect = Rect::from_min_size(top + Vec2::new(k.x, k.y) * unit + Vec2::splat(GAP * unit / 2.0),
+                    Vec2::new(k.w - GAP, k.h - GAP) * unit);
+                let (special, on) = match k.kind {
+                    Kind::Char(_) => (false, false),
+                    Kind::Shift => (true, mods.shift),
+                    Kind::Ctrl => (true, mods.ctrl),
+                    Kind::Option => (true, mods.option),
+                    Kind::Cmd => (true, mods.cmd),
+                    Kind::Caps => (true, *caps),
+                    Kind::Sym(XK_SPACE) => (false, false),
+                    Kind::Sym(_) => (true, false),
                 };
-                ui.put(Rect::from_min_size(head.min, Vec2::new(head.width() - 2.2 * unit, head.height())),
-                    egui::Label::new(RichText::new(typing).size(0.34 * unit).color(Color32::from_gray(170))));
-                let hide = Rect::from_min_size(Pos2::new(head.max.x - 2.0 * unit, head.min.y),
-                    Vec2::new(2.0 * unit, head.height() - GAP * unit));
-                let r = ui.put(hide, egui::Button::new(RichText::new("hide").size(0.3 * unit)));
-                rects.insert("hide".to_owned(), r.rect);
-                if r.clicked() {
-                    actions.push(Action::MacKeyboard(false));
+                let clicked = key_cap(ui, &mut rects, &k.name, rect, unit, on, special);
+                key_label(ui.painter(), k, rect, unit, shown.shift);
+                if !clicked {
+                    continue;
                 }
-                let top = origin + Vec2::new(0.0, HEADER * unit);
-                for k in keys {
-                    let rect = Rect::from_min_size(top + Vec2::new(k.x, k.y) * unit + Vec2::splat(GAP * unit / 2.0),
-                        Vec2::new(k.w - GAP, k.h - GAP) * unit);
-                    let (text, size_u, on) = match k.kind {
-                        Kind::Char(c) => (if shown.shift { shifted(c) } else { c.to_ascii_uppercase() }
-                            .to_string(), 0.42, false),
-                        Kind::Shift => (k.label.unwrap_or("").to_owned(), 0.27, mods.shift),
-                        Kind::Ctrl => (k.label.unwrap_or("").to_owned(), 0.27, mods.ctrl),
-                        Kind::Option => (k.label.unwrap_or("").to_owned(), 0.27, mods.option),
-                        Kind::Cmd => (k.label.unwrap_or("").to_owned(), 0.27, mods.cmd),
-                        Kind::Caps => (k.label.unwrap_or("").to_owned(), 0.27, *caps),
-                        Kind::Sym(_) => (k.label.unwrap_or("").to_owned(), 0.27, false),
-                    };
-                    let b = egui::Button::new(RichText::new(text).size(size_u * unit)).selected(on);
-                    let r = ui.put(rect, b);
-                    rects.insert(k.name.clone(), r.rect);
-                    if !r.clicked() {
-                        continue;
+                // A key: the latches apply to it once (Caps Lock stays).
+                match k.kind {
+                    Kind::Shift => mods.shift = !mods.shift,
+                    Kind::Ctrl => mods.ctrl = !mods.ctrl,
+                    Kind::Option => mods.option = !mods.option,
+                    Kind::Cmd => mods.cmd = !mods.cmd,
+                    Kind::Caps => *caps = !*caps,
+                    Kind::Char(c) => {
+                        actions.push(char_key(c, shown));
+                        *mods = KeyMods::default();
                     }
-                    // A key: the latches apply to it once (Caps Lock stays).
-                    match k.kind {
-                        Kind::Shift => mods.shift = !mods.shift,
-                        Kind::Ctrl => mods.ctrl = !mods.ctrl,
-                        Kind::Option => mods.option = !mods.option,
-                        Kind::Cmd => mods.cmd = !mods.cmd,
-                        Kind::Caps => *caps = !*caps,
-                        Kind::Char(c) => {
-                            actions.push(char_key(c, shown));
-                            *mods = KeyMods::default();
-                        }
-                        Kind::Sym(keysym) => {
-                            actions.push(Action::MacKey { keysym, mods: *mods });
-                            *mods = KeyMods::default();
-                        }
+                    Kind::Sym(keysym) => {
+                        actions.push(Action::MacKey { keysym, mods: *mods });
+                        *mods = KeyMods::default();
                     }
                 }
-            });
+            }
             if let Some(p) = pos {
                 crate::pointer_dot(ui.ctx(), p, pressed_now);
             }

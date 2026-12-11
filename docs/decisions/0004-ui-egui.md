@@ -47,3 +47,18 @@ The user asked for menus that look like SteamVR's on the Frame, from screenshots
 - Neutral dark greys (no blue tint). Text fields are dark boxes with an outline; blue while they have the focus.
 - The menu image is wider for the list: 1560x1260 pixels, 0.78 m (the same pixels per metre as before).
 - Not checked in the headset yet. A software render of the egui output (scratch tool, not in git) showed the pages.
+
+## Move bar and keyboard look (2026-12-11, user)
+- The menu moves as in SteamVR: a bar (a pill) under the panel. Hold the trigger on it and the menu follows the ray,
+  at the same distance from the hand, turned to face the head (`dragged_menu` in the app). The bar is a strip at the
+  bottom of the menu image (`screenpane_ui::MOVE_STRIP`, transparent except the bar), so the image is 1560x1326.
+  `Menu::moving()` says the bar is held. The place is not saved; Recentre ("Put in front of me") puts the menu back
+  below the screens.
+- The keyboard panel looks like the Steam Frame's keyboards (the user gave a third-party keyboard as an example, not
+  to use: https://github.com/TaiKeid/steam-frame-full-keyboard): a dark navy body with round corners, filled key caps
+  with a darker lower edge and no outline, quieter special keys, small letters (capitals with Shift), the shifted
+  symbol above the plain one, and a blue edge on a latched modifier. The arrows are drawn: egui's default fonts have
+  no arrow glyphs (checked with `Fonts::has_glyph`; only the command sign and the multiplication sign of the Mac key
+  signs).
+- Not checked in the headset yet. A software render of the egui output (scratch tool, not in git) showed both.
+

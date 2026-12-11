@@ -203,7 +203,8 @@ pub struct XrArgs {
 /// Size of the menu image (pixels) and panel width (metres).
 /// Keep in step with the tests in `screenpane-ui` (SIZE): they check that every widget fits.
 /// Wider than tall since 2026-12-11: a navigation list on the left, as in SteamVR (same pixels per metre as before).
-const MENU_PX: (u32, u32) = (1560, 1260);
+/// The last 66 pixels (`screenpane_ui::MOVE_STRIP` at 1.5 pixels per point) are the strip with the move bar.
+const MENU_PX: (u32, u32) = (1560, 1326);
 const MENU_WIDTH_M: f32 = 0.78;
 
 /// The menu panel: in front of the user, below the middle of the screens, facing them.
@@ -213,6 +214,18 @@ fn menu_panel(a: &Arrangement) -> Screen {
     Screen { center: Vec3 { x: c.x, y: a.height_m - 0.3, z: c.z }, yaw: a.yaw, pitch: 0.0, width_m: MENU_WIDTH_M,
         height_m: MENU_WIDTH_M * MENU_PX.1 as f32 / MENU_PX.0 as f32, u_range: (0.0, 1.0), v_range: (0.0, 1.0),
         curve_radius_m: None }
+}
+
+/// The menu while its move bar is held: the point `uv` of the panel (where the ray took it) is on the ray at `dist`
+/// metres from the hand, and the panel turns to face `head` (sideways only; upright like the default place).
+fn dragged_menu(template: &Screen, ray: &screenpane_input::Ray, head: Vec3, dist: f32, uv: (f32, f32)) -> Screen {
+    let d = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+    let p = Vec3 { x: ray.position.x + d.x * dist, y: ray.position.y + d.y * dist, z: ray.position.z + d.z * dist };
+    // `rotate_y` turns -Z to (-sin, 0, -cos): this yaw puts the panel on the far side of the line from the head.
+    let yaw = (-(p.x - head.x)).atan2(-(p.z - head.z));
+    let at_zero = Screen { center: Vec3::default(), yaw, pitch: 0.0, ..*template };
+    let q = at_zero.point(uv, 0.0);
+    Screen { center: Vec3 { x: p.x - q.x, y: p.y - q.y, z: p.z - q.z }, ..at_zero }
 }
 
 /// Size of the stats panel image (pixels) and its width (metres).
@@ -1244,6 +1257,11 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
     let mut menu_ptr_at: Option<(u16, u16)> = None;
     let mut menu_ptr_buttons = 0u8;
     let mut menu_hand: Option<usize> = None;
+    // The menu's own place once its move bar was used (None: below the screens, `menu_panel`); `menu_moving` is the
+    // menu's `moving()` of the last frame, `menu_grab` the hand's distance and the panel point it holds.
+    let mut menu_place: Option<Screen> = None;
+    let mut menu_moving = false;
+    let mut menu_grab: Option<(f32, (f32, f32))> = None;
     let mut last_dt = 0.0f32;
     let mut last_head = None;
     // The cursor shape of each feed (the drawn one is the focused feed's), the pointer routing to the Macs, the
@@ -1550,7 +1568,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         // On the menu: a small dot where the menu pointer is.
         let menu_cursor = match (menu_open, menu_pointer) {
             (true, Some(uv)) => {
-                let p = menu_panel(&arrangement);
+                let p = menu_place.unwrap_or_else(|| menu_panel(&arrangement));
                 Some(CursorDraw { at: p.point(uv, 0.004), yaw: p.yaw, shape: None })
             }
             _ => None,
@@ -1661,6 +1679,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                 };
                 let (a, mut f) = m.frame(&state, menu_pointer, menu_pressed, last_dt);
                 actions = a;
+                menu_moving = m.moving();
                 if let Err(e) = xr.draw_menu(&mut |i| r.draw(i, &f.primitives, &mut f.textures_delta, f.pixels_per_point)) {
                     warn!("menu: {e:#}");
                 }
@@ -2044,6 +2063,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
                     update_active(&mut servers, &mut saved, &args, |sv| sv.side_angle_deg = angle);
                 }
                 Action::Recentre => {
+                    menu_place = None;
                     if let Some(head) = &last_head {
                         let h: &screenpane_input::Ray = head;
                         let f = h.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
@@ -2170,7 +2190,7 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
             }
         }
         let frame_input = FrameInput {
-            menu: menu_open.then(|| menu_panel(&arrangement)),
+            menu: menu_open.then(|| menu_place.unwrap_or_else(|| menu_panel(&arrangement))),
             stats: (stats_on && stats_view.is_some()).then(|| stats_panel(stats_place.get_or_insert_with(||
                 stats_layout(&arrangement)))),
             keyboard: (keyboard_on && keyboard_view.is_some()).then(|| keyboard_panel(keyboard_place
@@ -2242,9 +2262,27 @@ pub fn main(mut args: XrArgs, mut saved: Option<(PathBuf, Settings)>) -> Result<
         let pressed_keyboard = info.hands.iter().any(|h| h.keyboard);
         keyboard_pressed = pressed_keyboard && !keyboard_button && form.is_none() && screen.is_some();
         keyboard_button = pressed_keyboard;
+        // The move bar under the menu (as in SteamVR): while the trigger pressed on it is held, the menu follows the
+        // ray at the same distance from the hand, facing the head. Recentre puts it back below the screens.
+        if !menu_moving || !menu_open {
+            menu_grab = None;
+        } else if let Some(ray) = menu_hand.and_then(|i| info.hands[i].ray) {
+            let now = menu_place.unwrap_or_else(|| menu_panel(&arrangement));
+            let grab = *menu_grab.get_or_insert_with(|| {
+                let bar = (0.5, 1.0 - screenpane_ui::MOVE_STRIP * 1.5 / 2.0 / MENU_PX.1 as f32);
+                let (pt, uv) = Surface { panels: vec![now], canvas: MENU_PX }.hit_point(&ray)
+                    .map_or((now.point(bar, 0.0), bar), |(pt, _, uv)| (pt, uv));
+                let (dx, dy, dz) = (pt.x - ray.position.x, pt.y - ray.position.y, pt.z - ray.position.z);
+                info!("menu: moving");
+                ((dx * dx + dy * dy + dz * dz).sqrt(), uv)
+            });
+            let head = info.head.map_or(Vec3::default(), |h| h.position);
+            menu_place = Some(dragged_menu(&now, &ray, head, grab.0, grab.1));
+        }
         // The ray on the menu: it gets the pointer (right hand first), and the Mac does not. A press that started
         // on the menu stays with the menu until it is released.
-        let menu_surface = Surface { panels: vec![menu_panel(&arrangement)], canvas: MENU_PX };
+        let menu_surface = Surface { panels: vec![menu_place.unwrap_or_else(|| menu_panel(&arrangement))],
+            canvas: MENU_PX };
         if menu_ptr_buttons == 0 {
             menu_hand = menu_open.then(|| [1, 0].into_iter()
                 .find(|&i| info.hands[i].ray.is_some_and(|r| menu_surface.hit(&r).is_some()))).flatten();
@@ -2738,6 +2776,31 @@ fn log_second(second: &mut Instant, feeds: &[Feed], times: &DecodeTimes, frames:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_menu_keeps_the_held_point_on_the_ray_and_faces_the_head() {
+        let a = Arrangement { yaw: 0.0, height_m: 0.0, distance_m: 1.5, width_m: 1.8, panels: 1, gap_m: 0.0,
+            side_angle_deg: None, curve: 0.0 };
+        let template = menu_panel(&a);
+        // A ray from the right hand, pointing 45 degrees to the left (-Z turned toward -X).
+        let half = std::f32::consts::FRAC_PI_8;
+        let ray = screenpane_input::Ray { position: Vec3 { x: 0.2, y: -0.3, z: -0.2 },
+            orientation: screenpane_input::Quat { x: 0.0, y: half.sin(), z: 0.0, w: half.cos() } };
+        let head = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        let uv = (0.5, 0.97);
+        let m = dragged_menu(&template, &ray, head, 0.6, uv);
+        let held = m.point(uv, 0.0);
+        let d = ray.orientation.rotate(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        let want = Vec3 { x: 0.2 + d.x * 0.6, y: -0.3 + d.y * 0.6, z: -0.2 + d.z * 0.6 };
+        assert!((held.x - want.x).abs() < 1e-4 && (held.y - want.y).abs() < 1e-4 && (held.z - want.z).abs() < 1e-4,
+            "{held:?} is not {want:?}");
+        // It faces the head: the head is in front of the panel's middle, on its normal.
+        let n = rotate_y(Vec3 { x: 0.0, y: 0.0, z: 1.0 }, m.yaw);
+        let to_head = Vec3 { x: head.x - m.center.x, y: 0.0, z: head.z - m.center.z };
+        let len = (to_head.x * to_head.x + to_head.z * to_head.z).sqrt();
+        assert!((n.x * to_head.x + n.z * to_head.z) / len > 0.99, "yaw {} does not face the head", m.yaw);
+        assert_eq!((m.pitch, m.width_m, m.height_m), (0.0, template.width_m, template.height_m));
+    }
 
     #[test]
     fn keyboard_starts_below_the_screens_leaning_back() {

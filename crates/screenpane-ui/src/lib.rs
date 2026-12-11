@@ -379,7 +379,7 @@ pub const MAX_CARDS: usize = 6;
 /// Colours, from the Steam Frame's own menus (user's screenshots, 2026-12-11): neutral dark greys, a navigation list on
 /// the left whose chosen line has a blue ribbon and a darker shade, buttons drawn as outlines that fill with grey under
 /// the ray, and Steam's blue for the main action and the chosen option.
-const ACCENT: Color32 = Color32::from_rgb(26, 159, 255);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(26, 159, 255);
 const ACCENT_DARK: Color32 = Color32::from_rgb(26, 112, 200);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 100);
 const HELP: Color32 = Color32::from_rgb(160, 164, 170);
@@ -396,6 +396,9 @@ const OUTLINE: Color32 = Color32::from_rgb(118, 122, 130);
 const BUTTON_HOVER: Color32 = Color32::from_rgb(60, 63, 69);
 /// Width of the navigation list, points.
 const NAV_W: f32 = 230.0;
+/// The strip under the panel with the move bar (as in SteamVR), points. It is part of the menu image, transparent
+/// except the bar.
+pub const MOVE_STRIP: f32 = 44.0;
 const POINTER: Color32 = Color32::from_rgb(255, 255, 255);
 
 /// The page before a session.
@@ -441,6 +444,8 @@ pub struct Menu {
     time: f64,
     pointer: Option<Pos2>,
     pressed: bool,
+    /// The trigger was pressed on the move bar and is still held: the app moves the panel with the ray.
+    moving: bool,
     ui: UiState,
     /// Where each named widget was in the last frame (points), for tests.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -559,12 +564,18 @@ impl Menu {
             s.spacing.slider_width = 260.0;
             s.spacing.interact_size.y = 40.0;
         });
-        Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, ui: UiState::default(),
-            rects: Default::default() }
+        Self { ctx, size_px, pixels_per_point, time: 0.0, pointer: None, pressed: false, moving: false,
+            ui: UiState::default(), rects: Default::default() }
     }
 
     pub fn size_px(&self) -> (u32, u32) {
         self.size_px
+    }
+
+    /// True while the trigger, pressed on the move bar under the panel, is held: the app moves the panel with the
+    /// ray until it is let go.
+    pub fn moving(&self) -> bool {
+        self.moving
     }
 
     /// The session settings show the Mic tab (typed keys may go to its fields).
@@ -594,31 +605,53 @@ impl Menu {
         let mut rects = Rects::new();
         let ui_state = &mut self.ui;
         let pressed_now = self.pressed;
+        let mut moving = false;
         let out = self.ctx.run_ui(input, |ui| {
-            // The navigation list on the left (as in SteamVR), the page on the right.
-            let full = Rect::from_min_size(Pos2::ZERO, size);
-            let nav = Rect::from_min_size(Pos2::ZERO, Vec2::new(NAV_W, size.y));
-            ui.painter().rect_filled(full, 0.0, PANEL);
-            ui.painter().rect_filled(nav, 0.0, NAV);
+            // The panel above the move strip: the navigation list on the left (as in SteamVR), the page on the
+            // right.
+            let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(size.x, size.y - MOVE_STRIP));
+            let nav = Rect::from_min_size(Pos2::ZERO, Vec2::new(NAV_W, panel.height()));
+            ui.painter().rect_filled(panel, 14.0, PANEL);
+            ui.painter().rect_filled(nav, CornerRadius { nw: 14, ne: 0, sw: 14, se: 0 }, NAV);
             ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
                 draw_nav(ui, state, ui_state, &mut actions, &mut rects);
             });
             // The page is the rest of the panel (less the margin): the bottom bar goes to its bottom.
-            let page = Rect::from_min_max(Pos2::new(NAV_W + 18.0, 18.0), (size - Vec2::splat(18.0)).to_pos2());
+            let page = Rect::from_min_max(Pos2::new(NAV_W + 18.0, 18.0), panel.max - Vec2::splat(18.0));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("page_rect"), page));
             ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| match &state.connect {
                 Some(c) => draw_before_session(ui, state, c, ui_state, &mut actions, &mut rects),
                 None => draw_session(ui, state, ui_state, &mut actions, &mut rects),
             });
+            moving = move_bar(ui, &mut rects, Rect::from_min_max(Pos2::new(0.0, panel.bottom()), size.to_pos2()));
             // The pointer: a dot where the ray hits the menu.
             if let Some(p) = pos {
                 pointer_dot(ui.ctx(), p, pressed_now);
             }
         });
+        self.moving = moving;
         self.rects = rects;
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         (actions, MenuFrame { primitives, textures_delta: out.textures_delta, pixels_per_point: out.pixels_per_point })
     }
+}
+
+/// The move bar in `strip` (under the panel, as in SteamVR): a pill, lighter under the ray, blue while held. True
+/// while the trigger pressed on it is held. Its target is bigger than the pill (aimed with a ray).
+fn move_bar(ui: &mut egui::Ui, rects: &mut Rects, strip: Rect) -> bool {
+    let target = Rect::from_center_size(strip.center(), Vec2::new(320.0, strip.height()));
+    let resp = ui.interact(target, egui::Id::new("move bar"), egui::Sense::click_and_drag());
+    rects.insert("move bar".into(), target);
+    let held = resp.is_pointer_button_down_on();
+    let (fill, w) = if held {
+        (ACCENT, 240.0)
+    } else if resp.hovered() {
+        (Color32::from_rgb(210, 214, 220), 240.0)
+    } else {
+        (Color32::from_rgb(130, 134, 142), 200.0)
+    };
+    ui.painter().rect_filled(Rect::from_center_size(strip.center(), Vec2::new(w, 12.0)), 6.0, fill);
+    held
 }
 
 /// One line of the navigation list: the chosen line has a blue ribbon on its left and a darker shade; a line under
@@ -1513,7 +1546,7 @@ mod tests {
 
     const LAYOUTS: [&str; 6] = ["US", "US (Mac)", "Portugal", "Portugal (Mac)", "UK", "UK (Mac)"];
     /// The app's menu size (apps/screenpane/src/xr.rs, MENU_PX).
-    const SIZE: (u32, u32) = (1560, 1260);
+    const SIZE: (u32, u32) = (1560, 1326);
 
     fn state() -> MenuState {
         MenuState { status: "test".into(), dual: false,
@@ -1950,6 +1983,30 @@ mod tests {
         click(&mut m, &empty, "New Mac");
         assert!(!m.rects.contains_key("Delete"));
         assert_eq!(click(&mut m, &empty, "Save"), vec![]);
+    }
+
+    #[test]
+    fn the_move_bar_is_held_while_the_trigger_is() {
+        let mut m = Menu::new(SIZE, 1.5);
+        let s = state();
+        run(&mut m, &s, None, false);
+        let r = m.rects["move bar"];
+        let size = m.size_points();
+        assert!(r.min.y >= size.y - MOVE_STRIP - 0.5 && r.max.y <= size.y + 0.5, "under the panel: {r:?}");
+        let at = |p: Pos2| Some((p.x / size.x, p.y / size.y));
+        run(&mut m, &s, at(r.center()), false);
+        assert!(!m.moving(), "aimed at, not pressed");
+        assert!(run(&mut m, &s, at(r.center()), true).is_empty());
+        assert!(m.moving());
+        // The panel moves with the ray: the pointer may leave the bar, the press stays with it.
+        run(&mut m, &s, at(Pos2::new(r.center().x, 300.0)), true);
+        assert!(m.moving());
+        assert!(run(&mut m, &s, at(Pos2::new(r.center().x, 300.0)), false).is_empty(), "no click on the page");
+        assert!(!m.moving());
+        // A press on the page is no move.
+        let screens = m.rects["Screens: Two"];
+        run(&mut m, &s, at(screens.center()), true);
+        assert!(!m.moving());
     }
 
     #[test]
