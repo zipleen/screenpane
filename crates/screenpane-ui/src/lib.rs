@@ -376,11 +376,17 @@ pub const MAX_SIDE_ANGLE_DEG: f32 = 90.0;
 pub const MAX_CARDS: usize = 6;
 
 /// Colours: an accent for the main action and the chosen option, red for errors, grey for help.
-const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
-const ACCENT_DARK: Color32 = Color32::from_rgb(28, 74, 128);
+/// Taken from the look of SteamVR's dashboard and Steam: dark blue-grey panels, flat buttons with round corners, and
+/// Steam's bright blue for the main action and the chosen option (so the menu does not feel like another app).
+const ACCENT: Color32 = Color32::from_rgb(26, 159, 255);
+const ACCENT_DARK: Color32 = Color32::from_rgb(26, 112, 200);
+/// A button at rest and under the ray, and the panel under them.
+const BUTTON: Color32 = Color32::from_rgb(61, 68, 80);
+const BUTTON_HOVER: Color32 = Color32::from_rgb(84, 94, 110);
+const PANEL: Color32 = Color32::from_rgb(23, 26, 33);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 100);
 const HELP: Color32 = Color32::from_rgb(160, 166, 176);
-const CARD: Color32 = Color32::from_rgb(38, 42, 50);
+const CARD: Color32 = Color32::from_rgb(30, 36, 46);
 const POINTER: Color32 = Color32::from_rgb(255, 255, 255);
 
 /// The page before a session.
@@ -468,13 +474,23 @@ pub(crate) fn set_visuals(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.selection.bg_fill = ACCENT_DARK;
     v.selection.stroke = Stroke::new(1.5, ACCENT);
-    v.panel_fill = Color32::from_rgb(24, 26, 31);
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(14, 17, 23);
+    // SteamVR buttons are flat and rounded, with no outline at rest.
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(8);
+        w.corner_radius = CornerRadius::same(10);
     }
-    // Aimed with a ray: a clear hover colour shows which button the trigger will press.
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(70, 78, 92);
+    v.widgets.inactive.weak_bg_fill = BUTTON;
+    v.widgets.inactive.bg_fill = BUTTON;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    // Aimed with a ray: a clear hover colour and a blue edge show which button the trigger will press.
+    v.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
+    v.widgets.hovered.bg_fill = BUTTON_HOVER;
     v.widgets.hovered.bg_stroke = Stroke::new(2.0, ACCENT);
+    v.widgets.active.weak_bg_fill = ACCENT_DARK;
+    v.widgets.active.bg_fill = ACCENT_DARK;
+    v.widgets.active.bg_stroke = Stroke::new(2.0, ACCENT);
     ctx.set_visuals(v);
 }
 
@@ -604,7 +620,7 @@ fn button(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, selecte
 /// The main action of a page: filled with the accent colour. True when clicked (and enabled).
 fn primary(ui: &mut egui::Ui, rects: &mut Rects, name: &str, label: &str, enabled: bool, size: [f32; 2]) -> bool {
     let b = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(ACCENT_DARK)
-        .stroke(Stroke::new(1.5, ACCENT));
+        .stroke(Stroke::NONE);
     let r = ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, b)).inner;
     rects.insert(name.to_owned(), r.rect);
     r.clicked()

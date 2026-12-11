@@ -52,10 +52,11 @@ pub fn choose_high(on_ui: bool, was_high: bool, holding: bool) -> bool {
 }
 
 /// The trigger clicks at `CLICK_ON` and lets go below `CLICK_OFF`. The Frame's own trigger click comes only at the very
-/// end of the pull (user, 2026-12-08). 0.7 is SteamVR's value for a trigger used as a button
-/// (`resources/input/remapping_templates.json`).
-const CLICK_ON: f32 = 0.7;
-const CLICK_OFF: f32 = 0.55;
+/// end of the pull (user, 2026-12-08). The first fix used 0.7 (SteamVR's value for a trigger used as a button,
+/// `resources/input/remapping_templates.json`); the user asked for 0.6 on 2026-12-11. The menu, the keyboard and the
+/// PIN pad all get their click from this value (`Hand::select`), so one number is enough.
+const CLICK_ON: f32 = 0.6;
+const CLICK_OFF: f32 = 0.45;
 
 /// Is the trigger clicked at this pull (0..1)? `was`: it was clicked in the last frame.
 pub fn trigger_clicked(was: bool, pull: f32) -> bool {
@@ -292,10 +293,10 @@ mod tests {
 
     #[test]
     fn the_trigger_clicks_before_the_end_of_the_pull() {
-        assert!(!trigger_clicked(false, 0.6));
-        assert!(trigger_clicked(false, 0.8), "80% is enough (user, 2026-12-08)");
-        assert!(trigger_clicked(true, 0.6), "a small slip does not let go");
-        assert!(!trigger_clicked(true, 0.5));
+        assert!(!trigger_clicked(false, 0.55));
+        assert!(trigger_clicked(false, 0.6), "60% is enough (user, 2026-12-11)");
+        assert!(trigger_clicked(true, 0.5), "a small slip does not let go");
+        assert!(!trigger_clicked(true, 0.4));
     }
 
     #[test]

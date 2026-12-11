@@ -102,7 +102,8 @@ The user: no artifacts any more; menu, curve, grip move and resize work; a heavy
 well" (headset at 80 Hz). Problems and fixes. The user tried the fixes the same day: "it's perfect" (log: one and two
 screens, our keyboard, 6 GHz Wi-Fi, loop median 81 turns/s):
 - The trigger clicked only at the very end of the pull. Now it clicks at 0.7 and lets go at 0.55, from the analog value
-  (`trigger_clicked`).
+  (`trigger_clicked`). 2026-12-11 (user): 0.6 and 0.45. The menu, the keyboard and the PIN pad take their click from the
+  same value.
 - The pointer and held screens shook, and a click landed beside the target. Changes: the hand pose is the pose now, not
   a predicted one; one pull of the trigger freezes the pointer once (a resting finger froze it again and again); the
   freeze distances are angles seen from the hand (2 degrees before the click, 1.3 with a button held; before: 3 cm on
