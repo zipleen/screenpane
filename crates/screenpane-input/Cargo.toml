@@ -1,6 +1,6 @@
 [package]
 name = "screenpane-input"
-version = "0.1.0"
+version = "0.2.0"
 description = "Controller ray to Mac pointer: ray/quad hit, buttons, scroll (pure logic, unit tested)"
 publish = false
 edition.workspace = true

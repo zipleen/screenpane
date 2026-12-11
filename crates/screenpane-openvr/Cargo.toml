@@ -1,6 +1,6 @@
 [package]
 name = "screenpane-openvr"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenVR client (static, from Valve's SDK) with a safe Runtime and Overlay, and Vulkan setup for SteamVR overlays"
 publish = false
 edition.workspace = true

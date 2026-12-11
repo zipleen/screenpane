@@ -1,6 +1,6 @@
 [package]
 name = "screenpane-decode"
-version = "0.1.0"
+version = "0.2.0"
 description = "Latest picture per tile, CPU pinning, and a clip player that decodes test files like the live stream"
 publish = false
 edition.workspace = true

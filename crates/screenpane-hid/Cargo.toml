@@ -1,6 +1,6 @@
 [package]
 name = "screenpane-hid"
-version = "0.1.0"
+version = "0.2.0"
 description = "Keyboards and mice on the Frame (evdev), mapped to X11 keysyms with xkbcommon, for the Mac session"
 publish = false
 edition.workspace = true

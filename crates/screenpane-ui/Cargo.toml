@@ -1,6 +1,6 @@
 [package]
 name = "screenpane-ui"
-version = "0.1.0"
+version = "0.2.0"
 description = "The in-XR menu (egui): settings and actions, without any Vulkan or OpenXR code"
 publish = false
 edition.workspace = true
