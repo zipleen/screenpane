@@ -24,7 +24,8 @@ fn menu_draws_on_the_gpu() {
     let state = MenuState { status: "test".into(), dual: false,
         resolution: Default::default(), width_m: 1.8, distance_m: 1.5, height_m: 0.0, side_angle_deg: None,
         arc_angle_deg: 62.5, cursor_scale: 2.0,
-        scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false, layouts: vec!["US"], layout: Some(0), connect: None, mic: Default::default(),
+        scroll_speed: 1.0, scroll_reverse: false, stats_panel: false, debug_log: false, full_canvas_copy: false, smear_after_loss: false,
+        measure: false, mac_fps_30: false, layouts: vec!["US"], layout: Some(0), connect: None, mic: Default::default(),
         macs: Vec::new(), can_add_mac: false, keyboard_panel: false, curve: 0.0 };
     // Two frames: the first one uploads the font texture.
     for _ in 0..2 {

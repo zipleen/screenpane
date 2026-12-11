@@ -181,3 +181,14 @@ screens, our keyboard, 6 GHz Wi-Fi, loop median 81 turns/s):
 - Keyboard fix: each SteamVR keyboard gets a number as its user value (`ShowKeyboardForOverlay`, `uUserValue`).
   `stale_keyboard_event` drops an event whose value is not the current one (0 counts as current). A late Closed
   event of the first keyboard no longer turns the button off after a quick hide and show.
+
+## SteamVR keyboard with SteamVR's laser on the screens: tried, removed (2026-12-11)
+- Research: normal apps on the Frame (gamescope windows) get text from Steam's keyboard through gamescope's input
+  method (https://github.com/ValveSoftware/SteamVR-for-Linux/issues/1080; https://github.com/Izimzizi/frame-keyboard,
+  `src/output-plan.js`). An OpenVR overlay is not a gamescope window; for it the path is `ShowKeyboardForOverlay` and
+  `VREvent_KeyboardCharInput`, which we use.
+- Tried: while the keyboard was open, the screen overlays took mouse input from SteamVR's laser
+  (`VROverlayInputMethod_Mouse`, scale 1x1), turned into Mac pointer events; the keyboard was shown again when a
+  click on a screen closed it; Done key on; the SteamVR keyboard as the default. It built and passed the tests.
+- Headset test (user, 2026-12-11): it did not work ("it still does something weird"). Removed. Our own keyboard panel
+  stays the default; `--steamvr-keyboard` is unchanged.

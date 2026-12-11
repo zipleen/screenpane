@@ -56,14 +56,15 @@ fn xr_app_shows_the_test_streams() {
     let snap = dir.join("snap.ppm");
     let out = Command::new(env!("CARGO_BIN_EXE_screenpane"))
         .args(["xr", "--clip-dir"]).arg(root.join("fixtures/tiles-1080p"))
-        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open", "--no-settings", "--stats-panel"])
+        .args(["--seconds", "6", "--always-draw", "--snapshot-after", "3", "--keyboard", "off", "--menu-open", "--no-settings", "--stats-panel",
+            "--measure"])
         .arg("--snapshot").arg(&snap)
         .env("NO_COLOR", "1")
         .output()
         .expect("running screenpane");
     let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "screenpane failed ({}):\n{log}", out.status);
-    for want in ["OpenVR started as an overlay application", "dashboard tab", "canvas layout", "canvas image",
+    for want in ["OpenVR started as an overlay application", "dashboard tab", "canvas layout", "screen image",
         "snapshot saved", "done after", "menu image", "stats image"] {
         assert!(log.contains(want), "no \"{want}\" in the log:\n{log}");
     }
